@@ -19,7 +19,7 @@ func TestStartupOperationLogsBoundedMetadataWithoutErrorContent(t *testing.T) {
 	var out bytes.Buffer
 	timer := &startupTimer{logger: slog.New(slog.NewJSONHandler(&out, nil))}
 	want := errors.New("secret-token SQL customer-name /private/evidence")
-	if got := timer.snapshotOperation(t.Context(), "snapshot_copy", "main", func() error { return want }); got != want {
+	if got := timer.snapshotOperation(t.Context(), "snapshot_copy", "main", func() error { return want }); !errors.Is(got, want) {
 		t.Fatalf("diagnostic wrapper changed operation error: %v", got)
 	}
 	if strings.Contains(out.String(), "secret-token") || strings.Contains(out.String(), "customer-name") || strings.Contains(out.String(), "/private") {

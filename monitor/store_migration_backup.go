@@ -631,10 +631,6 @@ func readPreMigrationPlanReference(dir, mainPath, factsPath string) (preMigratio
 	return reference, true, nil
 }
 
-func reusePreMigrationPlanSnapshot(ctx context.Context, dir, mainPath, factsPath, planID string, timer *startupTimer) (preMigrationSnapshotResult, bool, error) {
-	return reusePreMigrationPlanSnapshotWithWindow(ctx, dir, mainPath, factsPath, planID, timer, releaseWindowPlan{})
-}
-
 func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath, factsPath, planID string, timer *startupTimer, window releaseWindowPlan) (preMigrationSnapshotResult, bool, error) {
 	result := preMigrationSnapshotResult{checked: make(map[string]bool)}
 	reference, found, err := readPreMigrationPlanReference(dir, mainPath, factsPath)
