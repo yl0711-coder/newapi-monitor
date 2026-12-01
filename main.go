@@ -58,21 +58,25 @@ func main() {
 // run 把所有需要优雅释放的资源放在同一调用栈中；main 仅在 run 返回后才
 // os.Exit，确保监听失败、配置失败都不会跳过 stop/Shutdown 等 defer。
 func run() error {
+	// Initialization may spend minutes validating snapshots. Register shutdown
+	// before New, not only after the HTTP runtime becomes available.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	s := monitor.LoadSettings()
 	generationConfig, err := monthlyGenerationConfig(os.Getenv, s)
 	if err != nil {
 		return err
 	}
-	m, err := monitor.New(s)
+	m, err := monitor.NewWithContext(ctx, s)
 	if err != nil {
 		return fmt.Errorf("启动失败: %w", err)
 	}
 	defer m.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.StartupMark("monitor_new_rest")
 
-	// 收到 SIGINT/SIGTERM 时取消 ctx:采样器退出 + HTTP 优雅关停。
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	var simpleGeneration *monitor.SimpleMonthlyGeneration
 	var generation *monthlydraft.Deployment
 	if generationConfig.mode == "simple" {

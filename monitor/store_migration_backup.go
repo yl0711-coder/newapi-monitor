@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -95,6 +96,9 @@ type preMigrationSnapshotManifest struct {
 	MigrationPlan string                      `json:"migration_plan"`
 	CreatedAt     string                      `json:"created_at"`
 	Stores        []preMigrationSnapshotStore `json:"stores"`
+	// "deferred": bytes were hashed in the outage window; quick_check and
+	// row inventory of the copy run after start. Older readers ignore it.
+	IntegrityVerification string `json:"integrity_verification,omitempty"`
 }
 
 type preMigrationPlanReference struct {
@@ -108,6 +112,8 @@ type preMigrationSnapshotResult struct {
 	SnapshotDir string
 	Reused      bool
 	checked     map[string]bool
+	// Snapshot whose logical SQLite verification still has to run after start.
+	pendingVerify string
 }
 
 func (r preMigrationSnapshotResult) checkedPath(path string) bool {
@@ -123,6 +129,8 @@ type preMigrationSource struct {
 	db           *sql.DB
 	conn         *sql.Conn
 	inventory    sqliteLogicalInventory
+	// Set only from a validated release window marker (see startup_release_window.go).
+	integrityTrusted bool
 }
 
 func preMigrationSources(mainPath, factsPath string) []*preMigrationSource {
@@ -290,14 +298,24 @@ func compareSQLiteInventories(want, got sqliteLogicalInventory) error {
 }
 
 func fileSHA256(path string) (string, int64, error) {
+	return fileSHA256Context(context.Background(), path)
+}
+
+func fileSHA256Context(ctx context.Context, path string) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, snapshotDigestReader{ctx: ctx, Reader: f})
 	if err != nil {
+		return "", 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
@@ -345,7 +363,7 @@ func existingRegularStore(path string) (bool, error) {
 	return true, nil
 }
 
-func lockPreMigrationSource(ctx context.Context, source *preMigrationSource) error {
+func lockPreMigrationSource(ctx context.Context, source *preMigrationSource, timer *startupTimer) error {
 	present, err := existingRegularStore(source.path)
 	if err != nil {
 		return err
@@ -364,21 +382,48 @@ func lockPreMigrationSource(ctx context.Context, source *preMigrationSource) err
 		_ = db.Close()
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := timer.snapshotOperation(ctx, "source_wal_checkpoint", source.role, func() error {
+		return checkpointSourceWAL(ctx, conn)
+	}); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		return fmt.Errorf("迁移前合并 WAL 失败（请先停止旧 Monitor）: %w", err)
+	}
+	if err := timer.snapshotOperation(ctx, "source_write_gate", source.role, func() error {
+		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+		return err
+	}); err != nil {
 		_ = conn.Close()
 		_ = db.Close()
 		return fmt.Errorf("获取迁移前写入闸门失败（请先停止旧 Monitor）: %w", err)
 	}
 	source.db = db
 	source.conn = conn
-	if err := sqliteQuickCheckQuery(ctx, conn); err != nil {
-		return fmt.Errorf("源库 quick_check 失败: %w", err)
+	// The snapshot is a byte copy of the main file, so no WAL/journal frame may
+	// exist while the gate is held.
+	if err := requireEmptySidecars(source.path); err != nil {
+		return fmt.Errorf("迁移前写入闸门校验失败: %w", err)
 	}
-	inventory, err := inspectSQLiteLogicalInventory(ctx, conn)
-	if err != nil {
+	if source.integrityTrusted {
+		timer.snapshotStep("source_integrity_release_preflight", time.Now(), nil)
+	} else {
+		warmStartupSQLite(ctx, source.path, timer, source.role)
+		if err := timer.snapshotOperation(ctx, "source_integrity", source.role, func() error {
+			return sqliteQuickCheckQuery(ctx, conn)
+		}); err != nil {
+			return fmt.Errorf("源库 quick_check 失败: %w", err)
+		}
+	}
+	var inventory sqliteLogicalInventory
+	if err := timer.snapshotOperation(ctx, "source_inventory", source.role, func() error {
+		var err error
+		inventory, err = inspectSQLiteLogicalInventory(ctx, conn)
+		return err
+	}); err != nil {
 		return fmt.Errorf("源库计数清单失败: %w", err)
 	}
 	source.inventory = inventory
+	releaseStartupSQLiteCache(ctx, source.path, timer, source.role)
 	return nil
 }
 
@@ -394,22 +439,27 @@ func releasePreMigrationSource(source *preMigrationSource) {
 	}
 }
 
-func vacuumSourceInto(ctx context.Context, sourcePath, targetPath string) error {
-	sourceDB, err := sql.Open("sqlite", sqliteReadOnlyDSN(sourcePath))
-	if err != nil {
-		return err
+func releasePreMigrationSources(sources []*preMigrationSource) {
+	for i := len(sources) - 1; i >= 0; i-- {
+		releasePreMigrationSource(sources[i])
 	}
-	sourceDB.SetMaxOpenConns(1)
-	escaped := strings.ReplaceAll(targetPath, "'", "''")
-	_, vacuumErr := sourceDB.ExecContext(ctx, "VACUUM INTO '"+escaped+"'")
-	closeErr := sourceDB.Close()
-	if vacuumErr != nil {
-		return vacuumErr
+}
+
+func lockPreMigrationSources(ctx context.Context, sources []*preMigrationSource, timer *startupTimer) error {
+	for _, source := range sources {
+		if err := lockPreMigrationSource(ctx, source, timer); err != nil {
+			releasePreMigrationSources(sources)
+			return fmt.Errorf("%s SQLite 迁移前检查失败: %w", source.role, err)
+		}
 	}
-	return closeErr
+	return nil
 }
 
 func verifySQLiteSnapshotFile(ctx context.Context, path string, want sqliteLogicalInventory) (string, int64, error) {
+	return verifySQLiteSnapshotFileTimed(ctx, path, want, nil, "")
+}
+
+func verifySQLiteSnapshotFileTimed(ctx context.Context, path string, want sqliteLogicalInventory, timer *startupTimer, role string) (string, int64, error) {
 	if _, err := checkSealedSnapshotSidecars(path); err != nil {
 		return "", 0, err
 	}
@@ -427,11 +477,19 @@ func verifySQLiteSnapshotFile(ctx context.Context, path string, want sqliteLogic
 		return "", 0, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := sqliteQuickCheckQuery(ctx, db); err != nil {
+	warmStartupSQLite(ctx, path, timer, role)
+	if err := timer.snapshotOperation(ctx, "snapshot_integrity", role, func() error {
+		return sqliteQuickCheckQuery(ctx, db)
+	}); err != nil {
 		_ = db.Close()
 		return "", 0, fmt.Errorf("快照 quick_check 失败: %w", err)
 	}
-	got, err := inspectSQLiteLogicalInventory(ctx, db)
+	var got sqliteLogicalInventory
+	err = timer.snapshotOperation(ctx, "snapshot_inventory", role, func() error {
+		var err error
+		got, err = inspectSQLiteLogicalInventory(ctx, db)
+		return err
+	})
 	closeErr := db.Close()
 	if err != nil {
 		return "", 0, fmt.Errorf("快照计数清单失败: %w", err)
@@ -442,7 +500,13 @@ func verifySQLiteSnapshotFile(ctx context.Context, path string, want sqliteLogic
 	if err := compareSQLiteInventories(want, got); err != nil {
 		return "", 0, err
 	}
-	hash, size, err := fileSHA256(path)
+	var hash string
+	var size int64
+	err = timer.snapshotOperation(ctx, "snapshot_digest", role, func() error {
+		var err error
+		hash, size, err = fileSHA256Context(ctx, path)
+		return err
+	})
 	if err != nil {
 		return "", 0, err
 	}
@@ -568,6 +632,10 @@ func readPreMigrationPlanReference(dir, mainPath, factsPath string) (preMigratio
 }
 
 func reusePreMigrationPlanSnapshot(ctx context.Context, dir, mainPath, factsPath, planID string, timer *startupTimer) (preMigrationSnapshotResult, bool, error) {
+	return reusePreMigrationPlanSnapshotWithWindow(ctx, dir, mainPath, factsPath, planID, timer, releaseWindowPlan{})
+}
+
+func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath, factsPath, planID string, timer *startupTimer, window releaseWindowPlan) (preMigrationSnapshotResult, bool, error) {
 	result := preMigrationSnapshotResult{checked: make(map[string]bool)}
 	reference, found, err := readPreMigrationPlanReference(dir, mainPath, factsPath)
 	if err != nil || !found {
@@ -579,31 +647,55 @@ func reusePreMigrationPlanSnapshot(ctx context.Context, dir, mainPath, factsPath
 		return result, false, nil
 	}
 	snapshotDir := filepath.Join(dir, reference.SnapshotDir)
-	verificationBegan := time.Now()
-	manifest, _, err := loadPreMigrationSnapshot(ctx, snapshotDir, reference.ManifestSHA256)
-	timer.snapshotStep("pinned_snapshot_verification", verificationBegan, err)
+	var manifest preMigrationSnapshotManifest
+	err = timer.snapshotOperation(ctx, "pinned_snapshot_verification", "pair", func() error {
+		var err error
+		manifest, _, err = loadPreMigrationSnapshot(ctx, snapshotDir, reference.ManifestSHA256)
+		return err
+	})
 	if err != nil {
 		return result, true, fmt.Errorf("已固定的迁移前快照不可用: %w", err)
 	}
 	if manifest.MigrationPlan != planID {
 		return result, true, errors.New("迁移计划引用与快照 manifest 不一致")
 	}
+	// A pinned snapshot whose deferred logical check never completed (for
+	// example a restart within minutes of a release) is re-queued in the
+	// background; the pinned digest above already proved its bytes.
+	if manifest.IntegrityVerification == snapshotIntegrityDeferred &&
+		!snapshotVerificationPassed(dir, reference.SnapshotDir) {
+		result.pendingVerify = snapshotDir
+	}
 	manifestStores := make(map[string]preMigrationSnapshotStore, len(manifest.Stores))
 	for _, store := range manifest.Stores {
 		manifestStores[store.Role] = store
+		if store.Present {
+			releaseStartupSQLiteCache(ctx, filepath.Join(snapshotDir, store.SnapshotFile), timer, store.Role)
+		}
 	}
 	sources := preMigrationSources(mainPath, factsPath)
 	if len(sources) != len(manifest.Stores) {
 		return result, true, errors.New("迁移计划引用的数据库集合与当前配置不一致")
 	}
-	for _, source := range sources {
+	for i, source := range sources {
 		store, ok := manifestStores[source.role]
 		if !ok || store.SourceFile != source.sourceFile {
 			return result, true, fmt.Errorf("迁移计划引用缺少当前 %s 数据库", source.role)
 		}
-		started := time.Now()
-		checked, err := preflightStartupStoreIntegrity(ctx, source.path)
-		timer.snapshotStep("live_"+source.role+"_integrity", started, err)
+		var checked bool
+		var err error
+		if window.integrityTrusted(source.path) {
+			// The release controller proved this exact inode with quick_check
+			// minutes ago; presence is still checked here.
+			checked, err = existingRegularStore(source.path)
+		} else {
+			warmStartupSQLite(ctx, source.path, timer, source.role)
+			err = timer.snapshotOperation(ctx, "live_"+source.role+"_integrity", source.role, func() error {
+				var err error
+				checked, err = preflightStartupStoreIntegrity(ctx, source.path)
+				return err
+			})
+		}
 		if err != nil {
 			return result, true, fmt.Errorf("当前 %s SQLite 完整性检查失败: %w", source.role, err)
 		}
@@ -612,6 +704,9 @@ func reusePreMigrationPlanSnapshot(ctx context.Context, dir, mainPath, factsPath
 		}
 		if checked {
 			result.checked[normalizedStorePath(source.path)] = true
+		}
+		if i+1 < len(sources) {
+			releaseStartupSQLiteCache(ctx, source.path, timer, source.role)
 		}
 	}
 	result.SnapshotDir = snapshotDir
@@ -639,12 +734,11 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 	if err != nil {
 		return result, err
 	}
-	if reused, found, err := reusePreMigrationPlanSnapshot(ctx, dir, mainPath, factsPath, planID, m.startupTimer); err != nil {
-		return result, fmt.Errorf("复核已固定迁移前快照失败: %w", err)
-	} else if found {
-		return reused, nil
+	window, reused, found, err := m.applyReleaseWindowOrReuse(ctx, dir, mainPath, factsPath, planID, sources, now)
+	if err != nil || found {
+		return reused, err
 	}
-	// VACUUM INTO temporarily needs another full copy of both stores. Refuse
+	// The sequential snapshot temporarily needs another full copy of both stores. Refuse
 	// migration before taking SQLite locks when the shared filesystem cannot
 	// hold source+WAL plus the established 20%/2GiB safety reserve.
 	if sourceBytes, err := storeBackupSourceBytes(mainPath, factsPath); err != nil {
@@ -654,26 +748,14 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 			return result, fmt.Errorf("迁移前备份空间不足: %w", err)
 		}
 	}
-	for _, source := range sources {
-		if err := lockPreMigrationSource(ctx, source); err != nil {
-			for i := len(sources) - 1; i >= 0; i-- {
-				releasePreMigrationSource(sources[i])
-			}
-			return result, fmt.Errorf("%s SQLite 迁移前检查失败: %w", source.role, err)
-		}
-		if source.present {
-			result.checked[normalizedStorePath(source.path)] = true
-		}
+	if err := lockPreMigrationSources(ctx, sources, m.startupTimer); err != nil {
+		return result, err
 	}
-	defer func() {
-		for i := len(sources) - 1; i >= 0; i-- {
-			releasePreMigrationSource(sources[i])
-		}
-	}()
-
+	defer releasePreMigrationSources(sources)
 	present := 0
 	for _, source := range sources {
 		if source.present {
+			result.checked[normalizedStorePath(source.path)] = true
 			present++
 		}
 	}
@@ -699,41 +781,25 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 	}()
 
 	manifest := preMigrationSnapshotManifest{
-		FormatVersion: preMigrationSnapshotVersion,
-		MigrationPlan: planID,
-		CreatedAt:     now.UTC().Format(time.RFC3339Nano),
-		Stores:        make([]preMigrationSnapshotStore, 0, len(sources)),
+		FormatVersion:         preMigrationSnapshotVersion,
+		MigrationPlan:         planID,
+		CreatedAt:             now.UTC().Format(time.RFC3339Nano),
+		Stores:                make([]preMigrationSnapshotStore, 0, len(sources)),
+		IntegrityVerification: snapshotIntegrityDeferred,
 	}
 	for _, source := range sources {
-		store := preMigrationSnapshotStore{
-			Role:       source.role,
-			SourceFile: source.sourceFile,
-			Present:    source.present,
-		}
-		if source.present {
-			targetPath := filepath.Join(tmpDir, source.snapshotFile)
-			if err := vacuumSourceInto(ctx, source.path, targetPath); err != nil {
-				return result, fmt.Errorf("%s SQLite 一致性快照失败: %w", source.role, err)
-			}
-			if err := os.Chmod(targetPath, 0o600); err != nil {
-				return result, err
-			}
-			fileHash, size, err := verifySQLiteSnapshotFile(ctx, targetPath, source.inventory)
-			if err != nil {
-				return result, fmt.Errorf("%s SQLite 快照校验失败: %w", source.role, err)
-			}
-			if err := syncFile(targetPath); err != nil {
-				return result, fmt.Errorf("%s SQLite 快照落盘失败: %w", source.role, err)
-			}
-			store.SnapshotFile = source.snapshotFile
-			store.SizeBytes = size
-			store.FileSHA256 = fileHash
-			store.SchemaSHA256 = source.inventory.SchemaSHA256
-			store.TableRows = source.inventory.TableRows
+		store, err := m.preparePreMigrationMember(ctx, tmpDir, source)
+		if err != nil {
+			return result, err
 		}
 		manifest.Stores = append(manifest.Stores, store)
 	}
-	manifestData, err := marshalAndSyncSnapshotManifest(tmpDir, manifest)
+	var manifestData []byte
+	err = m.startupTimer.snapshotOperation(ctx, "snapshot_manifest_sync", "pair", func() error {
+		var err error
+		manifestData, err = marshalAndSyncSnapshotManifest(tmpDir, manifest)
+		return err
+	})
 	if err != nil {
 		return result, fmt.Errorf("写入迁移前 manifest 失败: %w", err)
 	}
@@ -742,23 +808,32 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 	if err := syncDirectory(tmpDir); err != nil {
 		return result, fmt.Errorf("迁移前快照目录落盘失败: %w", err)
 	}
-	if err := os.Rename(tmpDir, finalDir); err != nil {
-		return result, fmt.Errorf("发布迁移前快照失败: %w", err)
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
-	published = true
-	result.SnapshotDir = finalDir
-	if err := syncDirectory(dir); err != nil {
-		return result, fmt.Errorf("迁移前快照发布目录落盘失败: %w", err)
-	}
-	if err := writePreMigrationPlanReference(dir, mainPath, factsPath, finalName, manifestHash, planID); err != nil {
-		return result, fmt.Errorf("固定迁移前回滚点失败: %w", err)
-	}
-	if err := prunePreMigrationSnapshots(dir, m.storeMigrationBackupRetention()); err != nil {
-		// The new set is already durable and atomically published. Do not discard
-		// a valid rollback point merely because retention cleanup needs attention.
-		return result, fmt.Errorf("迁移前快照已完成，但清理旧快照失败: %w", err)
-	}
-	return result, nil
+	err = m.startupTimer.snapshotOperation(ctx, "snapshot_publish", "pair", func() error {
+		if err := os.Rename(tmpDir, finalDir); err != nil {
+			return fmt.Errorf("发布迁移前快照失败: %w", err)
+		}
+		published = true
+		result.SnapshotDir = finalDir
+		if err := syncDirectory(dir); err != nil {
+			return fmt.Errorf("迁移前快照发布目录落盘失败: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := writePreMigrationPlanReference(dir, mainPath, factsPath, finalName, manifestHash, planID); err != nil {
+			return fmt.Errorf("固定迁移前回滚点失败: %w", err)
+		}
+		m.afterPreMigrationSnapshotPublished(dir, finalDir, window)
+		if err := prunePreMigrationSnapshots(dir, m.storeMigrationBackupRetention()); err != nil {
+			// Keep the durable new rollback point even if retention cleanup fails.
+			return fmt.Errorf("迁移前快照已完成，但清理旧快照失败: %w", err)
+		}
+		return nil
+	})
+	return result, err
 }
 
 func (m *Monitor) startupPreMigrationPlan(ctx context.Context, mainPath string) (string, error) {
@@ -874,6 +949,37 @@ func prunePreMigrationSnapshots(dir string, retention int) error {
 			return fmt.Errorf("清理旧迁移前快照 %s 失败: %w", filepath.Base(paths[removeAt]), err)
 		}
 		paths = append(paths[:removeAt], paths[removeAt+1:]...)
+	}
+	return pruneSnapshotLeftovers(dir, paths)
+}
+
+// pruneSnapshotLeftovers runs only while createPreMigrationSnapshot still holds
+// both stores' write gates, so no live process can own an unpublished
+// ".pre-migrate-*.tmp" directory: any that remain are crash leftovers.
+// Verification records whose snapshot directory is gone are removed too.
+func pruneSnapshotLeftovers(dir string, kept []string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	keep := make(map[string]bool, len(kept))
+	for _, path := range kept {
+		keep[filepath.Base(path)] = true
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case entry.IsDir() && strings.HasPrefix(name, "."+preMigrationSnapshotPrefix) && strings.HasSuffix(name, ".tmp"):
+			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+				return fmt.Errorf("清理中断遗留的迁移前临时快照 %s 失败: %w", name, err)
+			}
+			slog.Info("已清理中断遗留的迁移前临时快照", "dir", name)
+		case entry.Type().IsRegular() && strings.HasPrefix(name, snapshotVerificationPrefix) && strings.HasSuffix(name, ".json"):
+			snapshot := strings.TrimSuffix(strings.TrimPrefix(name, snapshotVerificationPrefix), ".json")
+			if !keep[snapshot] {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
 	}
 	return nil
 }

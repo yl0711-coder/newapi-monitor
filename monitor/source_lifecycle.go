@@ -142,6 +142,13 @@ func (m *Monitor) sourceAccessAllowed() bool {
 }
 
 func (m *Monitor) initializeSource() error {
+	return m.initializeSourceWithContext(context.Background())
+}
+
+func (m *Monitor) initializeSourceWithContext(parent context.Context) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	dsn := strings.TrimSpace(m.cfg.ProdDSN)
 	if dsn == "" {
 		m.setSourceState(sourceStateBlockedConfig)
@@ -202,9 +209,14 @@ func (m *Monitor) initializeSource() error {
 	conn.SetConnMaxLifetime(5 * time.Minute)
 	m.prodDB = conn
 	m.setSourceState(sourceStateConnecting)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	err = m.probeSource(ctx)
 	cancel()
+	// Explicit shutdown is not a transient network failure: do not report a
+	// successfully initialized degraded instance to a canceled caller.
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	if err != nil {
 		class := classifySourceError(err)
 		m.recordSourceFailure(class)

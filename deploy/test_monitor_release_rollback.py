@@ -199,6 +199,36 @@ class ComposeRollbackTest(unittest.TestCase):
         self.probe_healthy = [True, False, True, True, True]
         self.assertEqual(self.run_phase()["elapsed_ms"], 41000)
 
+    def test_late_recovery_can_finish_separate_stability_without_extending_outage(self):
+        # Stop/verify/warm/start take 33 seconds; the first proof arrives at
+        # second 176 of a 180-second recovery window, like the production case.
+        self.probe_delays = [143]
+        result = self.run_phase(seconds=180, stable_seconds=24, stability_budget_seconds=54)
+        self.assertEqual(result["entry_restored_ms"], 176000)
+        self.assertEqual(result["elapsed_ms"], 200000)
+        self.assertTrue(result["separate_stability_budget"])
+        self.assertEqual(sum(isinstance(item[0], list) for item in self.history), 2)
+
+    def test_separate_stability_does_not_allow_first_recovery_after_deadline(self):
+        self.probe_delays = [148]
+        with self.assertRaisesRegex(TimeoutError, "readiness result"):
+            self.run_phase(seconds=180, stable_seconds=24, stability_budget_seconds=54)
+        self.assertEqual(self.current["Config"]["Image"], self.old)
+
+    def test_lost_entry_during_separate_stability_uses_original_deadline(self):
+        self.probe_delays = [143, 3]
+        self.probe_healthy = [True, False]
+        with self.assertRaises(TimeoutError):
+            self.run_phase(seconds=180, stable_seconds=24, stability_budget_seconds=54)
+        self.assertEqual(self.now, 181)
+        self.assertEqual(sum(isinstance(item[0], list) for item in self.history), 2)
+
+    def test_invalid_separate_budget_does_not_mutate_container(self):
+        for budget in [0, 3, float("nan"), float("inf"), 301]:
+            with self.subTest(budget=budget), self.assertRaises(ValueError):
+                self.run_phase(stability_budget_seconds=budget)
+        self.assertFalse(self.history)
+
     def test_rejects_cross_project_and_tagged_image_before_mutations(self):
         for opts in ({"old_compose": ["docker", "compose", "-p", "other-project"]},
                      {"old_digest": "registry/test:latest"}):

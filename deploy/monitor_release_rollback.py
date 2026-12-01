@@ -111,13 +111,22 @@ class ImageRollback:
 
 
 def rollback_image(steps, *, seconds=300, stable_seconds=24, polling_seconds=2,
-                   clock=time.monotonic, sleep=time.sleep):
-    """Use one deadline from before stopping the writer through stable readiness."""
+                   clock=time.monotonic, sleep=time.sleep, stability_budget_seconds=None):
+    """Bound recovery; optionally observe already-restored entry separately.
+
+    Existing callers retain their single deadline. A release with an explicit
+    unavailability target can give stable observation its own bounded budget,
+    but only after the first usable proof arrived before the recovery deadline.
+    Losing availability returns to that original deadline, never a fresh one.
+    """
     if (not all(isfinite(x) for x in (seconds, stable_seconds, polling_seconds))
             or not 0 < stable_seconds < seconds or polling_seconds <= 0):
         raise ValueError("invalid rollback window")
+    if stability_budget_seconds is not None and not (
+            isfinite(stability_budget_seconds) and stable_seconds <= stability_budget_seconds <= 300):
+        raise ValueError("invalid rollback stability budget")
     started = clock()
-    deadline = started + seconds
+    deadline = entry_deadline = started + seconds
 
     def remaining(phase, cap):
         left = deadline - clock()
@@ -135,7 +144,7 @@ def rollback_image(steps, *, seconds=300, stable_seconds=24, polling_seconds=2,
         # are mandatory. Do not rerun the helper or widen the deadline.
         warming = {"status": "interrupted", "reason": type(exc).__name__}
     steps.start_previous(remaining("old image start", 68))
-    healthy_since = None
+    healthy_since = first_ready = None
     while True:
         remaining("old image readiness", polling_seconds)
         proof = steps.probe_previous(deadline)
@@ -147,11 +156,17 @@ def rollback_image(steps, *, seconds=300, stable_seconds=24, polling_seconds=2,
                 raise TypeError("old readiness probe must return a proof or None")
             if healthy_since is None:
                 healthy_since = observed
+                if first_ready is None:
+                    first_ready = observed
+                if stability_budget_seconds is not None:
+                    deadline = observed + stability_budget_seconds
             if observed - healthy_since >= stable_seconds:
                 return {"elapsed_ms": round((observed - started) * 1000), "read_ahead": warming,
-                        "readiness": proof}
+                        "readiness": proof, "entry_restored_ms": round((first_ready-started)*1000),
+                        "separate_stability_budget": stability_budget_seconds is not None}
         else:
             healthy_since = None
+            deadline = entry_deadline
         sleep(remaining("next readiness sample", polling_seconds))
 
 
@@ -159,7 +174,8 @@ def rollback_compose_monitor(*, active_compose, old_compose, project, container_
                              active_digest, old_digest, inspect_container, assert_no_other_writer,
                              checked, probe_ready, data_root, backup_root, store_paths,
                              seconds=300, stable_seconds=24, polling_seconds=2,
-                             clock=time.monotonic, sleep=time.sleep, warmer=warm_stopped_mounts):
+                             clock=time.monotonic, sleep=time.sleep, warmer=warm_stopped_mounts,
+                             stability_budget_seconds=None):
     """Concrete service adapter. Both Compose commands must already be audited.
 
     Use under the release lock. inspect_container must return None only if the
@@ -244,7 +260,7 @@ def rollback_compose_monitor(*, active_compose, old_compose, project, container_
 
     return rollback_image(ImageRollback(stop, verify, warm, start, probe), seconds=seconds,
                           stable_seconds=stable_seconds, polling_seconds=polling_seconds,
-                          clock=clock, sleep=sleep)
+                          clock=clock, sleep=sleep, stability_budget_seconds=stability_budget_seconds)
 
 
 if __name__ == "__main__":

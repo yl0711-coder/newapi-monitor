@@ -62,7 +62,6 @@ monitor Monitor.computeFollowUpsCompleteWindow 156 27
 monitor Monitor.computeSnapshotForScope 181 26
 monitor Monitor.computeUsageStats 157 23
 monitor Monitor.computeUsageStatsFromFacts 159 25
-monitor Monitor.createPreMigrationSnapshot 135 30
 monitor Monitor.createStoreBackupSet 131 23
 monitor Monitor.decideChannelPricingProposalHandler 193 38
 monitor Monitor.enqueueUsageFactHistoryRepairWithRequest 199 35
