@@ -21,10 +21,120 @@ function fixture(handler=()=>ok({})){
     URLSearchParams,AbortController,
     setTimeout:(fn,ms)=>{const id=++timerID;timers.set(id,{fn,ms});return id},clearTimeout:id=>timers.delete(id),atob:s=>Buffer.from(s,'base64').toString('binary'),
     fetch:(url,options={})=>{calls.push({url,options});return handler(url,options)}});
-  vm.runInContext(source.replace('window.usageLogsActivate=activate;',`globalThis.api={st,activate,deactivate,search,prepareSearch,loadMeta,loadList,loadCount,loadStat,cancelQueries,openUser,openDetail,openModal,closeModal,cellCost,queryParams,fmtQuota,detailSegments,loadShortcuts,renderShortcuts,onShortcutBarClick,onShortcutModalClick,saveShortcut,openShortcutManage,scApply,rejectionReason,cellRejection,renderTable,readHash,onPagerClick};window.usageLogsActivate=activate;`),context);
+  vm.runInContext(source.replace('window.usageLogsActivate=activate;',`globalThis.api={st,activate,deactivate,search,prepareSearch,loadMeta,loadList,loadCount,loadStat,cancelQueries,openUser,openDetail,openModal,closeModal,cellCost,queryParams,fmtQuota,detailSegments,loadShortcuts,renderShortcuts,onShortcutBarClick,onShortcutModalClick,saveShortcut,openShortcutManage,scApply,rejectionReason,cellRejection,requestProtocolInfo,cellProtocol,cellReasoning,renderColsPop,renderTable,readHash,onPagerClick};window.usageLogsActivate=activate;`),context);
   const api=context.api;api.st.meta={...meta};api.st.applied={startTime:1794400000000,endTime:1794500000000};api.st.pageSize=100;
   return{...api,el,calls,timers,context};
 }
+
+test('protocol column names known endpoints but preserves the logged client path',()=>{
+  const v=fixture();
+  for(const [path,label] of [
+    ['/v1/responses','Responses'],['/v1/responses/compact','Responses'],
+    ['/v1/chat/completions','Chat Completions'],['/pg/chat/completions','Chat Completions'],
+    ['/v1/messages','Messages'],['/v1/completions','Completions'],['/v1/embeddings','Embeddings'],
+    ['/v1/images/generations','其他接口'],['/custom/future-endpoint','其他接口'],
+  ]){
+    const it={...row,other:JSON.stringify({request_path:path})};
+    assert.equal(v.requestProtocolInfo(it).label,label,path);
+    assert.equal(v.requestProtocolInfo(it).path,path);
+    assert.match(v.cellProtocol(it),new RegExp('>'+label+'<'));
+    assert.ok(v.cellProtocol(it).includes(path));
+  }
+  const it={...row,model_name:'claude-or-gpt-cannot-prove-the-protocol',other:'{}'};
+  assert.match(v.cellProtocol(it),/未记录/);
+});
+
+test('protocol column removes URL secrets and escapes unknown paths and conversion records',()=>{
+  const v=fixture();
+  for(const raw of ['/v1/responses?api_key=SECRET_QUERY#SECRET_FRAGMENT','https://user:SECRET_PASSWORD@private.example/v1/responses?api_key=SECRET_QUERY#SECRET_FRAGMENT']){
+    const it={...row,other:JSON.stringify({request_path:raw})},html=v.cellProtocol(it);
+    assert.equal(v.requestProtocolInfo(it).path,'/v1/responses');
+    assert.match(html,/>Responses</);assert.doesNotMatch(html,/SECRET_|private\.example|user:/);
+  }
+  const it={...row,other:JSON.stringify({request_path:'/<img>',request_conversion:['responses','messages<img>']})};
+  const html=v.cellProtocol(it);assert.match(html,/有转换/);assert.match(html,/&lt;img&gt;/);assert.doesNotMatch(html,/<img/);
+});
+
+test('protocol column does not confuse upstream conversion with the client protocol',()=>{
+  const v=fixture(),it={...row,other:JSON.stringify({request_path:'/v1/responses',request_conversion:['responses','chat_completions']})};
+  const info=v.requestProtocolInfo(it);
+  assert.equal(info.label,'Responses');assert.equal(info.converted,true);assert.equal(info.conversion,'responses → chat_completions');
+  assert.match(v.cellProtocol(it),/>Responses</);assert.match(v.cellProtocol(it),/有转换/);
+  const native={...row,other:'{"request_path":"/v1/messages","request_conversion":["messages"]}'};
+  assert.equal(v.requestProtocolInfo(native).conversion,'原生格式');assert.doesNotMatch(v.cellProtocol(native),/有转换/);
+  const missing={...row,other:'{"request_path":"/v1/messages"}'};
+  assert.equal(v.requestProtocolInfo(missing).conversion,'转换信息未记录');assert.doesNotMatch(v.cellProtocol(missing),/原生格式/);
+  const onlyChain={...row,other:'{"request_conversion":["responses","messages"]}'};
+  assert.equal(v.requestProtocolInfo(onlyChain).label,'未记录');
+});
+
+test('protocol metadata tolerates missing, invalid and future source values without guessing',()=>{
+  const v=fixture();
+  for(const other of ['', 'invalid', 'null','[]','{}','{"request_path":123}',
+    '{"request_path":[]}','{"request_path":{}}','{"request_path":"POST /v1/responses"}',
+    '{"request_path":"//private.example/path"}','{"request_path":"/v1/responses invalid"}']){
+    assert.equal(v.requestProtocolInfo({...row,other}).path,'',other);
+    assert.match(v.cellProtocol({...row,other}),/未记录/);
+  }
+  for(const request_path of ['/v1/responses\u0000','/v1/\nresponses','/v1/\u007fresponses'])
+    assert.match(v.cellProtocol({...row,other:JSON.stringify({request_path})}),/未记录/);
+  for(const chain of [null,{},'responses',[null],['responses',{}],[],Array(17).fill('responses')]){
+    const info=v.requestProtocolInfo({...row,other:JSON.stringify({request_path:'/v1/responses',request_conversion:chain})});
+    assert.equal(info.converted,false);assert.equal(info.conversion,'转换信息未记录');
+  }
+});
+
+test('reasoning column preserves none, ultra and future recorded values without inferring defaults',()=>{
+  const v=fixture();
+  for(const reasoning_effort of ['none','minimal','low','medium','high','xhigh','max','ultra','future_value']){
+    const html=v.cellReasoning({...row,other:JSON.stringify({reasoning_effort})});
+    assert.ok(html.includes('>'+reasoning_effort+'</span>'),reasoning_effort);
+    assert.match(html,/不代表上游一定接受或执行/);
+  }
+  for(const other of ['', 'invalid','null','[]','{}','{"reasoning_effort":null}','{"reasoning_effort":false}',
+    '{"reasoning_effort":0}','{"reasoning_effort":[]}','{"reasoning_effort":{}}','{"reasoning_effort":"  "}']){
+    assert.match(v.cellReasoning({...row,other}),/未记录/);assert.doesNotMatch(v.cellReasoning({...row,other}),/>low</);
+  }
+  const unsafe=v.cellReasoning({...row,other:JSON.stringify({reasoning_effort:'<img src=x onerror="bad()">'})});
+  assert.doesNotMatch(unsafe,/<img/);assert.match(unsafe,/&lt;img/);
+  const long=v.cellReasoning({...row,other:JSON.stringify({reasoning_effort:'x'.repeat(1000)})});
+  assert.ok(long.length<700);assert.match(long,/…/);
+});
+
+test('new request metadata columns distinguish non-request records and keep error metadata visible',()=>{
+  const v=fixture(),other='{"request_path":"/v1/responses","reasoning_effort":"none"}';
+  for(const type of [0,2,5]){
+    assert.match(v.cellProtocol({...row,type,other}),/>Responses</);
+    assert.match(v.cellReasoning({...row,type,other}),/>none</);
+  }
+  for(const type of [1,3,4,6,7,99]){
+    assert.match(v.cellProtocol({...row,type,other}),/>—</);
+    assert.match(v.cellReasoning({...row,type,other}),/>—</);
+  }
+});
+
+test('both new columns default visible after model and can independently hide without fetching',()=>{
+  const v=fixture();v.st.items=[{...row,other:'{"request_path":"/v1/responses","reasoning_effort":"high"}'}];
+  const before=v.queryParams(true).toString();v.renderTable();v.renderColsPop();
+  const html=v.el('ulTableWrap').innerHTML,order=['model','protocol','reasoning','stream'].map(k=>html.indexOf('<th class="ul-c-'+k+'"'));
+  assert.ok(order.every(x=>x>=0));assert.deepEqual([...order].sort((a,b)=>a-b),order);
+  assert.match(v.el('ulColsPop').innerHTML,/data-col="protocol" checked/);
+  assert.match(v.el('ulColsPop').innerHTML,/data-col="reasoning" checked/);
+  v.st.cols.protocol=false;v.renderTable();assert.doesNotMatch(v.el('ulTableWrap').innerHTML,/<th class="ul-c-protocol"/);
+  assert.match(v.el('ulTableWrap').innerHTML,/<th class="ul-c-reasoning"/);
+  v.st.cols.reasoning=false;v.renderTable();assert.doesNotMatch(v.el('ulTableWrap').innerHTML,/<th class="ul-c-reasoning"/);
+  assert.equal(v.queryParams(true).toString(),before);assert.equal(v.calls.length,0);
+});
+
+test('full-page metadata rendering reuses one JSON parse per row and makes no extra requests',()=>{
+  const v=fixture();let parsed=0;
+  v.context.JSON={parse:raw=>{parsed++;return JSON.parse(raw)},stringify:JSON.stringify};
+  v.st.items=Array.from({length:100},(_,i)=>({...row,id:i+1,other:JSON.stringify({request_path:'/v1/responses',reasoning_effort:i%2?'none':'high'})}));
+  v.renderTable();assert.equal(parsed,100);assert.equal(v.calls.length,0);
+  v.renderTable();assert.equal(parsed,100);assert.equal(v.calls.length,0);
+  assert.equal((v.el('ulTableWrap').innerHTML.match(/<td class="ul-c-protocol"/g)||[]).length,100);
+  assert.equal((v.el('ulTableWrap').innerHTML.match(/<td class="ul-c-reasoning"/g)||[]).length,100);
+});
 
 test('explicit rejection is visible without changing consumption type or cost; text is escaped',()=>{
   const v=fixture(),it={...row,other:JSON.stringify({admin_info:{reject_reason:'claude_stop_reason=refusal <img src=x onerror=alert(1)>'}})};

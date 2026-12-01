@@ -61,6 +61,15 @@ func TestUsageLogsDiagnosticPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
+		// Synthetic cases for the protocol/reasoning display columns. All data
+		// stays in this test's local fake source; no production DSN is loaded.
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/responses','$.reasoning_effort','high') WHERE id<=30 AND id%3=1`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/chat/completions','$.reasoning_effort','none') WHERE id<=30 AND id%3=2`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/messages','$.reasoning_effort','xhigh') WHERE id<=30 AND id%3=0`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/responses','$.reasoning_effort','max','$.request_conversion',json_array('responses','chat_completions')) WHERE id=101`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/messages','$.request_conversion',json_array('messages')) WHERE id=102`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/responses','$.reasoning_effort','ultra') WHERE id=103`,
+		`UPDATE logs SET other=json_set(other,'$.request_path','/v1/chat/completions') WHERE id=104`,
 		`UPDATE logs SET content='status_code=400, Invalid value: ultra. 演示参数错误' WHERE id=103`,
 		`UPDATE logs SET content='status_code=429, rate_limit_exceeded. 演示上游限流' WHERE id=104`,
 		`UPDATE users SET username='demo-user',display_name='演示账号A' WHERE id=31`,

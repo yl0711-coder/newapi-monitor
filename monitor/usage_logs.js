@@ -14,7 +14,7 @@ const TYPE_LABELS={0:'未知',1:'充值',2:'消耗',3:'管理',4:'系统',5:'错
 const TYPE_CLASS={0:'grey',1:'cyan',2:'green',3:'orange',4:'purple',5:'red',6:'blue',7:'teal'};
 const DISPLAYABLE=new Set([0,2,5,6]);
 const TIMING=new Set([2,5]);
-const COLUMNS=[['channel','渠道'],['user','用户'],['token','令牌'],['model','模型'],['stream','流'],['tokens','Token'],['cost','费用'],['time','耗时'],['rejection','拒绝原因'],['detail','详情']];
+const COLUMNS=[['channel','渠道'],['user','用户'],['token','令牌'],['model','模型'],['protocol','请求协议'],['reasoning','推理强度'],['stream','流'],['tokens','Token'],['cost','费用'],['time','耗时'],['rejection','拒绝原因'],['detail','详情']];
 const COLS_KEY='usage-logs:common:root:column-visibility';
 const PAGE_SIZE_KEY='page-size';
 const MOBILE=()=>window.matchMedia('(max-width:640px)').matches;
@@ -680,6 +680,39 @@ function cellModel(it,i){
   if(info&&info.mismatch)html+=`<div><button type="button" class="ul-warn" data-model="${i}" title="响应模型与请求模型不一致">${svg(ICON.alert)}<span class="ul-ellip">响应模型：${esc(info.returned)}</span></button></div>`;
   return html;
 }
+// Display-only metadata from the same page's cached other JSON. Never fetch
+// details/CloudWatch or add JSON predicates to the list/count/stat queries.
+function requestProtocolInfo(it){
+  const o=parseOther(it)||{};
+  const raw=typeof o.request_path==='string'?o.request_path.trim():'';
+  // Only show the path, never URL credentials, query parameters or fragments.
+  const endpoint=raw.split(/[?#]/,1)[0];
+  const match=/[\u0000-\u001f\u007f]/.test(endpoint)?null:endpoint.match(/^(?:https?:\/\/[^/?#\s]+)?(\/[^\s]*)$/i);
+  const path=match&&!match[1].startsWith('//')?match[1].slice(0,512):'';
+  const labels={'/v1/responses':'Responses','/v1/responses/compact':'Responses',
+    '/v1/chat/completions':'Chat Completions','/pg/chat/completions':'Chat Completions',
+    '/v1/messages':'Messages','/v1/completions':'Completions','/v1/embeddings':'Embeddings'};
+  const chain=Array.isArray(o.request_conversion)&&o.request_conversion.length>0&&o.request_conversion.length<=16
+    &&o.request_conversion.every(v=>typeof v==='string'&&v.trim()&&v.length<=128)
+    ?o.request_conversion.map(v=>v.trim()):[];
+  const conversion=chain.length>1?chain.join(' → '):chain.length===1?'原生格式':'转换信息未记录';
+  return{path,label:path?(labels[path]||'其他接口'):'未记录',converted:chain.length>1,conversion};
+}
+function cellProtocol(it){
+  if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
+  const p=requestProtocolInfo(it),tip=[p.path,p.conversion].filter(Boolean).join('\n');
+  return`<div class="ul-protocol-line" title="${esc(tip)}"><span class="${p.path?'ul-badge grey':'muted'}">${esc(p.label)}</span>${p.converted?'<span class="ul-badge grey">有转换</span>':''}</div>${p.path?`<div class="ul-sub ul-mono ul-protocol-path" title="${esc(p.path)}">${esc(p.path)}</div>`:''}`;
+}
+function cellReasoning(it){
+  if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
+  const raw=(parseOther(it)||{}).reasoning_effort;
+  const value=typeof raw==='string'?raw.trim():'';
+  if(!value)return'<span class="muted">未记录</span>';
+  // Keep explicit none, ultra and future values; a recorded value is not a
+  // claim that the client supplied it unchanged or that the upstream accepted it.
+  const text=value.length>128?value.slice(0,128)+'…':value;
+  return`<span class="ul-badge grey ul-mono ul-reasoning-value" title="${esc(text)} · 日志记录值，不代表上游一定接受或执行该强度">${esc(text)}</span>`;
+}
 function cellStream(it){
   if(!TIMING.has(it.type))return'';
   const o=parseOther(it)||{};let l1;
@@ -738,7 +771,7 @@ function renderTable(){
     else wrap.innerHTML='<div class="ul-empty"><b>未找到日志</b><div class="muted">暂无使用日志。发起 API 调用后日志将显示在此处。</div></div>';
     return;
   }
-  const cols=[['time','时间',cellTime]].concat([['channel','渠道',cellChannel],['user','用户',cellUser],['token','令牌',cellToken],['model','模型',cellModel],['stream','流',cellStream],['tokens','Token',cellTokens],['cost','费用',cellCost],['time2','耗时',cellTime2],['rejection','拒绝原因',cellRejection],['detail','详情',cellDetail]].filter(([k])=>colOn(k==='time2'?'time':k)));
+  const cols=[['time','时间',cellTime]].concat([['channel','渠道',cellChannel],['user','用户',cellUser],['token','令牌',cellToken],['model','模型',cellModel],['protocol','请求协议',cellProtocol],['reasoning','推理强度',cellReasoning],['stream','流',cellStream],['tokens','Token',cellTokens],['cost','费用',cellCost],['time2','耗时',cellTime2],['rejection','拒绝原因',cellRejection],['detail','详情',cellDetail]].filter(([k])=>colOn(k==='time2'?'time':k)));
   wrap.innerHTML=(boundedDiagnosticSearch()&&st.scanPending?`<div class="ul-empty"><b>本页未完成 · 已暂存 ${fmtInt(st.items.length)} 条</b><div class="muted">请恢复查询，补齐本页或查到范围末尾后再翻页。</div></div>`:'')+`<table class="ul-table"><thead><tr>${cols.map(c=>`<th class="ul-c-${c[0]}">${c[1]}</th>`).join('')}</tr></thead><tbody>${st.items.map((it,i)=>`<tr class="${rowClass(it)}">${cols.map(c=>`<td class="ul-c-${c[0]}">${c[2](it,i)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
 function pageStrip(cur,last){
