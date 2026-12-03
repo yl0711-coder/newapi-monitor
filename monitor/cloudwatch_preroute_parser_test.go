@@ -369,3 +369,30 @@ func TestCloudWatchPreRouteParserExcludesExplicitUpstreamErrors(t *testing.T) {
 }
 
 func cloudWatchPtrInt64(value int64) *int64 { return &value }
+
+// NewAPI masks a model it considers sensitive as [REDACTED]. Seven such rows
+// (2026-12-02 20:44 CST) were judged malformed and stalled the whole
+// pre-route window for 14 hours. They are complete rejections with an unknown
+// model; other bracketed model values stay malformed.
+func TestCloudWatchPreRouteParserAcceptsRedactedModel(t *testing.T) {
+	parser := newCloudWatchParserForTest(t, false)
+	message := "[ERR] 2026/12/02 - 20:44:43 | 202612021244438525556148268d9d6Test | user 166 | No available channel for model [REDACTED] under group claude-0.5x (distributor) "
+	evidence, err := parser.parse(cloudWatchEvidenceInput{
+		Source: cwSourceWorkerNewAPI, EventID: "redacted-model", TimestampMS: time.Now().UnixMilli(),
+		Message: message, Fields: map[string]string{"@message": message},
+	})
+	if err != nil {
+		t.Fatalf("redacted model rejected: %v", err)
+	}
+	if evidence.Category != "route_no_channel" || evidence.Model != "" || evidence.Group != "claude-0.5x" ||
+		evidence.UserID == nil || *evidence.UserID != 166 {
+		t.Fatalf("evidence=%+v", evidence)
+	}
+	other := strings.Replace(message, "[REDACTED]", "[gpt-x]", 1)
+	if _, err := parser.parse(cloudWatchEvidenceInput{
+		Source: cwSourceWorkerNewAPI, EventID: "bracketed-model", TimestampMS: time.Now().UnixMilli(),
+		Message: other, Fields: map[string]string{"@message": other},
+	}); err == nil {
+		t.Fatal("other bracketed model accepted")
+	}
+}

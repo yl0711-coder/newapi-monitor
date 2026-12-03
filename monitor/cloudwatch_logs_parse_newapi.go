@@ -324,6 +324,13 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
+	if strings.TrimSpace(model) == cwNewAPIRedactedModel {
+		// NewAPI masks a model name it considers sensitive. The request is still
+		// a complete pre-route rejection; its model is unknown, not malformed.
+		// Treating it as malformed stalled the whole CloudWatch window for
+		// 14 hours (2026-12-02 20:44 CST).
+		model = ""
+	}
 	out.Model, ok = cwBusinessLabel(model, 128)
 	if !ok {
 		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
@@ -344,6 +351,9 @@ func cwUnquoteLogModel(model string) string {
 	}
 	return model
 }
+
+// cwNewAPIRedactedModel is NewAPI's own log placeholder for a masked model.
+const cwNewAPIRedactedModel = "[REDACTED]"
 
 func cwNewAPINoChannelContext(message string) (model, group string, ok bool) {
 	if match := cwNoChannelContext.FindStringSubmatch(message); len(match) == 3 {
