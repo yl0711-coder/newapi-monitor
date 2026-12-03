@@ -268,6 +268,25 @@ func upstreamUsageFailureRetryAt(s Settings, domain string, now int64, failures 
 	return nextUpstreamUsageScheduledAt(s, domain+":"+scheduleKey+":other", now, max(1, failures))
 }
 
+// upstreamUsageRateLimited reports a supplier 429: the account and host are
+// healthy, the supplier only asks for fewer log queries. It must not consume
+// the incident budget, whose last stages wait 30 min/2 h/6 h; Retry-After of a
+// minute or two burned that budget in ~10 minutes and then left the account
+// four to six hours behind (bcai.online, 2026-12-02).
+func upstreamUsageRateLimited(err error) bool {
+	var statusErr *upstreamHTTPError
+	return errors.As(err, &statusErr) && statusErr.Status == http.StatusTooManyRequests
+}
+
+// applyUpstreamUsageRateLimit backs off 2/5/15/30/60 minutes (Retry-After is a
+// lower bound) and keeps the counter below the recovery-probe stage, so a
+// rate-limited account is retried at most hourly but never parked for hours.
+func applyUpstreamUsageRateLimit(failures *int, status *string, next *int64, err error, now int64) {
+	*failures = min(*failures+1, upstreamRecoveryProbeThreshold-1)
+	*status = upstreamStatusError
+	*next = max(upstreamRetryAt(err), now+int64(upstreamUsageRetryDelay(upstreamUsageTransientRetryDelays[:], *failures)/time.Second))
+}
+
 func upstreamUsageOperationTimeout(s Settings) time.Duration {
 	// Leave enough wall-clock budget for a fast upstream to consume the full
 	// guarded request allowance. Slow responses are still bounded by the hard
@@ -2870,6 +2889,10 @@ func applyUpstreamUsageResult(row *ChannelUpstreamAccount, result upstreamUsageR
 		return
 	}
 	row.UsageLastError = sanitizeUpstreamErrorWithSecrets(err, secrets...)
+	if upstreamUsageRateLimited(err) {
+		applyUpstreamUsageRateLimit(&row.UsageConsecutiveFails, &row.UsageStatus, &row.UsageNextSyncAt, err, now)
+		return
+	}
 	row.UsageConsecutiveFails++
 	var authErr *upstreamAuthError
 	if errors.As(err, &authErr) {
@@ -3015,6 +3038,11 @@ func applyUpstreamUsageBackfillResult(row *ChannelUpstreamAccount, err error, no
 	if !hasSub2PendingCloseout(*row) {
 		row.UsageBackfillProgress = ""
 	}
+	if upstreamUsageRateLimited(err) {
+		historyStatus := upstreamStatusError
+		applyUpstreamUsageRateLimit(&row.UsageBackfillConsecutiveFails, &historyStatus, &row.UsageBackfillNextSyncAt, err, now)
+		return
+	}
 	row.UsageBackfillConsecutiveFails++
 	if upstreamProvenAuthenticationFailure(err) {
 		// Tail and history share one account credential. Once either lane proves
@@ -3112,6 +3140,31 @@ func (m *Monitor) persistUpstreamUsageTail(ctx context.Context, row ChannelUpstr
 		return err
 	}
 	return nil
+}
+
+// switchNewAPITailToHourly handles a single-window NewAPI tail that no longer
+// fits one bounded round: the account moves to hourly commits. That is a
+// scheduling decision, not an upstream failure: counting it pushed the next
+// (hourly) attempt behind the failure backoff for hours (xiaoyaoxx.cn,
+// 2026-12-02). Nothing was published; the caller resumes shortly.
+func switchNewAPITailToHourly(row *ChannelUpstreamAccount, err error) bool {
+	if row.Provider != upstreamProviderNewAPI || !upstreamUsageRunBudgetWasExhausted(err) {
+		return false
+	}
+	row.UsageTailMode = upstreamUsageTailModeHourly
+	return true
+}
+
+// applyUpstreamUsageTailOutcome records a tail run. A budget switch keeps the
+// watermark, status and failure count exactly as they were; the hourly run
+// moments from now reports the real outcome.
+func (m *Monitor) applyUpstreamUsageTailOutcome(row *ChannelUpstreamAccount, result upstreamUsageResult, err error, yielded, budgetSwitch bool, now int64, secrets ...string) {
+	if budgetSwitch {
+		row.UsageLastAttemptAt = now
+		row.UsageNextSyncAt = now + 15
+		return
+	}
+	m.applyUpstreamUsageTailProgress(row, result, err, yielded, now, secrets...)
 }
 
 func (m *Monitor) applyUpstreamUsageTailProgress(row *ChannelUpstreamAccount, result upstreamUsageResult, err error, yielded bool, now int64, secrets ...string) {
@@ -3319,6 +3372,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	tailRan := plan.tailTo > plan.tailFrom
 	tailPersisted := false
 	tailYielded := false
+	tailBudgetSwitch := false
 	historyRan := false
 	if tailRan {
 		// NewAPI 先用单窗口查询保持低流量账户每轮只请求一次。仅当水位
@@ -3343,15 +3397,15 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 				// incremental path reports committed progress with an error.
 				result.DataUntil = 0
 			}
-			if row.Provider == upstreamProviderNewAPI && upstreamUsageRunBudgetWasExhausted(err) {
-				row.UsageTailMode = upstreamUsageTailModeHourly
+			if switchNewAPITailToHourly(&row, err) {
+				err, tailBudgetSwitch = nil, true
 			}
 		}
 		if errors.Is(err, context.Canceled) {
 			return row, err
 		}
 		operationRetryAt = upstreamRetryAt(err)
-		if err == nil && !tailPersisted && !tailYielded {
+		if err == nil && !tailPersisted && !tailYielded && !tailBudgetSwitch {
 			err = m.persistUpstreamUsageTail(ctx, row, plan, &result, now)
 		}
 		if errors.Is(err, context.Canceled) {
@@ -3359,9 +3413,9 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		}
 	}
 	if tailRan {
-		m.applyUpstreamUsageTailProgress(&row, result, err, tailYielded, now, secrets...)
+		m.applyUpstreamUsageTailOutcome(&row, result, err, tailYielded, tailBudgetSwitch, now, secrets...)
 	}
-	if err == nil && !tailYielded && plan.backfillTo > plan.backfillFrom &&
+	if err == nil && !tailYielded && !tailBudgetSwitch && plan.backfillTo > plan.backfillFrom &&
 		(pacer.maxRequests <= 0 || pacer.calls < pacer.maxRequests) {
 		historyRan = true
 		if row.Provider == upstreamProviderSub2API && plan.recentOnly {
