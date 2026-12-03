@@ -3195,6 +3195,39 @@ func (m *Monitor) syncStoredUpstreamUsageLaneBackground(ctx context.Context, dom
 	return m.syncStoredUpstreamUsageWithPriority(ctx, domain, true, lane)
 }
 
+// saveRotatedUpstreamCredential stores a refreshed Sub2API/TokenForce
+// credential as soon as the refresh returns. The provider has already
+// consumed the previous refresh token; the end-of-run write is skipped when the
+// run is cancelled (release restart, closed admin page), which used to leave
+// only the consumed token and isolate the account. Only the credential columns
+// are written here, and row is updated in memory so a later full-row write
+// keeps the new credential. The write is detached from cancellation and
+// bounded, like the funds path.
+// keepRotatedUpstreamCredential saves updated when the call rotated the
+// credential and passes the call's own result through otherwise.
+func (m *Monitor) keepRotatedUpstreamCredential(ctx context.Context, row *ChannelUpstreamAccount, previous, updated any, result upstreamUsageResult, syncErr error) (upstreamUsageResult, error) {
+	if previous == updated {
+		return result, syncErr
+	}
+	if err := m.saveRotatedUpstreamCredential(ctx, row, updated); err != nil {
+		return upstreamUsageResult{}, err
+	}
+	return result, syncErr
+}
+
+func (m *Monitor) saveRotatedUpstreamCredential(ctx context.Context, row *ChannelUpstreamAccount, credential any) error {
+	sealed, err := m.sealUpstreamCredential(row.Domain, row.Provider, credential)
+	if err != nil {
+		return err
+	}
+	row.Credential, row.CredentialVersion = sealed, upstreamCredentialVersion
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamCredentialLocalWriteTimeout)
+	defer cancel()
+	return m.queuedWriteStore().WithContext(writeCtx).Model(&ChannelUpstreamAccount{}).
+		Where("domain = ? AND provider = ?", row.Domain, row.Provider).
+		Updates(map[string]any{"credential": sealed, "credential_version": upstreamCredentialVersion}).Error
+}
+
 func upstreamUsageLocalCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		// The read budget is exhausted, but durable checkpoints and the next local
@@ -3295,6 +3328,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		adapter := row.UsageAdapter
 		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			result, updated, syncErr := syncSub2APIUsage(callCtx, m.channelUpstreamUsageHTTPClient(), row, current, from, to, pacer, adapter)
+			result, syncErr = m.keepRotatedUpstreamCredential(callCtx, &row, current, updated, result, syncErr)
 			current = updated
 			credential = current
 			secrets = upstreamCredentialSecrets(current)
@@ -3310,6 +3344,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		current := cred
 		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			result, updated, syncErr := syncTokenForceUsage(callCtx, m.channelUpstreamUsageHTTPClient(), row, current, from, to, pacer)
+			result, syncErr = m.keepRotatedUpstreamCredential(callCtx, &row, current, updated, result, syncErr)
 			current = updated
 			credential = current
 			secrets = upstreamCredentialSecrets(current)
