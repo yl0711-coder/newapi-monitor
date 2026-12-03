@@ -1605,6 +1605,9 @@ func (m *Monitor) syncNewAPIUsageBackfillWindow(ctx context.Context, row Channel
 }
 
 func (m *Monitor) syncNewAPIUsage(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
+	if newAPIUsesQuotaData(row) {
+		return fetchNewAPIQuotaDataWindow(ctx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
+	}
 	return fetchNewAPIUsageWindowWithPacer(ctx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
 }
 
@@ -3148,7 +3151,7 @@ func (m *Monitor) persistUpstreamUsageTail(ctx context.Context, row ChannelUpstr
 // (hourly) attempt behind the failure backoff for hours (xiaoyaoxx.cn,
 // 2026-12-02). Nothing was published; the caller resumes shortly.
 func switchNewAPITailToHourly(row *ChannelUpstreamAccount, err error) bool {
-	if row.Provider != upstreamProviderNewAPI || !upstreamUsageRunBudgetWasExhausted(err) {
+	if row.Provider != upstreamProviderNewAPI || newAPIUsesQuotaData(*row) || !upstreamUsageRunBudgetWasExhausted(err) {
 		return false
 	}
 	row.UsageTailMode = upstreamUsageTailModeHourly
@@ -3223,6 +3226,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	}
 	now := time.Now().Unix()
 	normalizeLegacyNewAPIBackfillBudgetState(&row, now)
+	selectNewAPIUsageAdapter(m.cfg, &row)
 	if row.Provider != upstreamProviderNewAPI && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderTokenForce && row.Provider != upstreamProviderOpenOx && row.Provider != upstreamProviderOrion && row.Provider != upstreamProviderVolcengine {
 		err := fmt.Errorf("%s 暂未验证公开使用日志接口，未自动读取日志", upstreamProviderName(row.Provider))
 		row.UsageStatus = upstreamStatusUnsupported
@@ -3334,6 +3338,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		}
 	}
 	plan := planUpstreamUsageSyncForLane(row, now, backfillDays, lane)
+	planNewAPIQuotaDataWindows(row, &plan, now)
 	plan, err = m.prioritizeSub2RecentUsage(ctx, row, now, plan)
 	if err == nil {
 		plan, err = m.prioritizeVolcengineSettlement(ctx, row, now, plan)
@@ -3383,7 +3388,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 			err = probeErr
 		} else if orionCred, ok := credential.(orionCredential); ok && row.Provider == upstreamProviderOrion {
 			result, tailYielded, err = m.syncOrionUsageCheckpoint(ctx, row, orionCred, "tail", plan.tailFrom, plan.tailTo, pacer)
-		} else if newAPICred, ok := credential.(newAPICredential); ok && row.Provider == upstreamProviderNewAPI && newAPITailNeedsIncrementalSync(row, now) {
+		} else if newAPICred, ok := credential.(newAPICredential); ok && row.Provider == upstreamProviderNewAPI && !newAPIUsesQuotaData(row) && newAPITailNeedsIncrementalSync(row, now) {
 			var enterPaged bool
 			result, tailYielded, enterPaged, err = m.syncNewAPITailIncremental(ctx, row, newAPICred, plan.tailFrom, plan.tailTo, now, pacer)
 			tailPersisted = err == nil
@@ -3426,7 +3431,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		if probeErr := upstreamProbeBeforeRetry(ctx, m, row, "usage_history", upstreamStatusError, row.UsageBackfillConsecutiveFails); probeErr != nil {
 			applyUpstreamUsageBackfillResult(&row, probeErr, now, m.cfg, secrets...)
 			err = probeErr
-		} else if row.Provider == upstreamProviderNewAPI {
+		} else if row.Provider == upstreamProviderNewAPI && !newAPIUsesQuotaData(row) {
 			cursor := plan.backfillFrom
 			today := cstDayStart(now)
 			for cursor < today {

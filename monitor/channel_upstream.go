@@ -558,6 +558,8 @@ func upstreamUsageAdapterName(provider, adapter string) string {
 	switch adapter {
 	case upstreamUsageAdapterNewAPILog:
 		return "NewAPI 分页日志"
+	case upstreamUsageAdapterNewAPIQuotaData:
+		return "NewAPI 数据看板小时汇总（请求数含 0 额度调用）"
 	case upstreamUsageAdapterSub2Trend:
 		return "Sub2API 小时汇总"
 	case upstreamUsageAdapterSub2Stats:

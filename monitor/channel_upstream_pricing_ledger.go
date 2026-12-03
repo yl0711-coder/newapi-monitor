@@ -885,7 +885,9 @@ func pricingLedgerAccountSupported(account ChannelUpstreamAccount) bool {
 	if account.Provider == upstreamProviderSub2API {
 		return account.UsageAdapter == upstreamUsageAdapterSub2Trend
 	}
-	return true
+	// Hourly dashboard totals carry no per-request evidence, and their request
+	// count includes zero-quota calls, so they could never reconcile.
+	return !newAPIUsesQuotaData(account)
 }
 
 func pricingLedgerCapabilityLabel(provider string) string {
