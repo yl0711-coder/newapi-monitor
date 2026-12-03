@@ -440,16 +440,14 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 	if pageNumber < 0 || row.UserID <= 0 {
 		return newAPIUsagePage[tokenForceUsageItem]{}, fmt.Errorf("TokenForce 使用日志查询参数无效")
 	}
-	query := url.Values{}
-	query.Set("orgId", strconv.FormatInt(row.UserID, 10))
-	query.Set("beginTime", time.Unix(from, 0).UTC().Format(time.RFC3339))
-	query.Set("endTime", time.Unix(to, 0).UTC().Format(time.RFC3339))
-	query.Set("page", strconv.Itoa(pageNumber))
-	query.Set("size", strconv.Itoa(upstreamUsagePageSize))
-	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, "/api/usages/detail")+"?"+query.Encode(), map[string]string{
-		"Authorization": "Bearer " + cred.AccessToken,
+	query, path := tokenForceUsageQuery(row, cred, from, to, pageNumber)
+	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, path)+"?"+query.Encode(), map[string]string{
+		"Authorization": "Bearer " + cred.bearer(),
 	}, nil)
 	if err != nil {
+		if cred.usesOpenAPI() {
+			return newAPIUsagePage[tokenForceUsageItem]{}, tokenForceOpenAPIAuthError(err)
+		}
 		var statusErr *upstreamHTTPError
 		if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized || statusErr.Status == http.StatusForbidden) {
 			return newAPIUsagePage[tokenForceUsageItem]{}, &upstreamAuthError{err: err}
@@ -484,6 +482,11 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 	}
 	page := newAPIUsagePage[tokenForceUsageItem]{Items: make([]tokenForceUsageItem, 0, len(data.Content)), Total: int64(total), Fingerprint: fingerprint}
 	for _, raw := range data.Content {
+		if cred.usesOpenAPI() {
+			if orgErr := tokenForceCheckUsageOrg(raw, row.UserID); orgErr != nil {
+				return newAPIUsagePage[tokenForceUsageItem]{}, orgErr
+			}
+		}
 		item, decodeErr := decodeTokenForceUsageItem(raw)
 		if decodeErr != nil {
 			return newAPIUsagePage[tokenForceUsageItem]{}, decodeErr
@@ -491,6 +494,42 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 		page.Items = append(page.Items, item)
 	}
 	return page, nil
+}
+
+// tokenForceCheckUsageOrg rejects an open-API detail row of another
+// organization. The API key itself carries no org id, so the configured org
+// is otherwise unverified: a key pasted from a different org would silently
+// book that org's spend under this domain. A row without orgId is accepted.
+func tokenForceCheckUsageOrg(raw json.RawMessage, want int64) error {
+	var row struct {
+		OrgID json.RawMessage `json:"orgId"`
+	}
+	if json.Unmarshal(raw, &row) != nil || len(row.OrgID) == 0 || string(row.OrgID) == "null" {
+		return nil
+	}
+	got, err := tokenForceUsageNumber(row.OrgID, "orgId", true)
+	if err != nil || int64(got) != want {
+		return &upstreamAuthError{err: fmt.Errorf("TokenForce API Key 所属组织与配置的组织 ID %d 不一致，请确认 Key 和组织 ID", want)}
+	}
+	return nil
+}
+
+// tokenForceUsageQuery builds the detail query for either mode. The open API
+// (/api/open-apis/usages/detail) is organization-wide for an admin key, takes
+// no orgId and rejects timestamps without milliseconds (HTTP 400).
+func tokenForceUsageQuery(row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pageNumber int) (url.Values, string) {
+	query := url.Values{}
+	path, layout := "/api/usages/detail", time.RFC3339
+	if cred.usesOpenAPI() {
+		path, layout = "/api/open-apis/usages/detail", "2006-01-02T15:04:05.000Z"
+	} else {
+		query.Set("orgId", strconv.FormatInt(row.UserID, 10))
+	}
+	query.Set("beginTime", time.Unix(from, 0).UTC().Format(layout))
+	query.Set("endTime", time.Unix(to, 0).UTC().Format(layout))
+	query.Set("page", strconv.Itoa(pageNumber))
+	query.Set("size", strconv.Itoa(upstreamUsagePageSize))
+	return query, path
 }
 
 func fetchTokenForceUsageItems(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) ([]tokenForceUsageItem, error) {
@@ -592,7 +631,7 @@ func mergeTokenForceUsageItems(items, extra []tokenForceUsageItem) []tokenForceU
 }
 
 func fetchTokenForceUsageWindow(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
-	if cred.AccessToken == "" {
+	if cred.bearer() == "" {
 		return upstreamUsageResult{}, &upstreamAuthError{err: fmt.Errorf("TokenForce 访问令牌为空，请重新连接")}
 	}
 	if to <= from || to-from > 26*3600 {
@@ -726,6 +765,10 @@ func fetchTokenForceUsageWindow(ctx context.Context, client *http.Client, row Ch
 }
 
 func syncTokenForceUsage(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, tokenForceCredential, error) {
+	if cred.usesOpenAPI() {
+		result, err := fetchTokenForceUsageWindow(ctx, client, row, cred, from, to, pacer)
+		return result, cred, err
+	}
 	refreshed := false
 	if cred.AccessToken == "" || cred.ExpiresAt <= time.Now().Add(2*time.Minute).Unix() {
 		var err error

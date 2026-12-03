@@ -1646,7 +1646,7 @@ async function openUpstream(domainKey){
   $('cmUpstreamSubtitle').textContent='正在读取当前配置…';
   $('cmUpstreamStatus').hidden=true;$('cmUpstreamFunds').hidden=true;
   $('cmUpstreamProvider').value='newapi';$('cmUpstreamBaseURL').value=`https://${domain.domain}`;if($('cmUpstreamCrossDomain'))$('cmUpstreamCrossDomain').checked=false;
-  $('cmUpstreamUserID').value='';$('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamEmail').value='';$('cmUpstreamAuthMode').value='password';$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamOrgID').value='';$('cmUpstreamUnitPerUSD').value='';$('cmUpstreamTokenForceRefreshToken').value='';resetAICodeWithKeyInputs();updateAICodeWithKeyHelp(null);$('cmUpstreamEnabled').checked=true;$('cmUpstreamUsageEnabled').checked=false;
+  $('cmUpstreamUserID').value='';$('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamEmail').value='';$('cmUpstreamAuthMode').value='password';$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamOrgID').value='';$('cmUpstreamUnitPerUSD').value='';$('cmUpstreamTokenForceRefreshToken').value='';$('cmUpstreamTokenForceAPIKey').value='';resetAICodeWithKeyInputs();updateAICodeWithKeyHelp(null);$('cmUpstreamEnabled').checked=true;$('cmUpstreamUsageEnabled').checked=false;
   $('cmUpstreamSync').hidden=true;$('cmUpstreamUsageSync').hidden=true;$('cmUpstreamFundsSync').hidden=true;showUpstreamMessage('');syncUpstreamFields();
   $('cmUpstreamMask').hidden=false;$('cmUpstreamDialog').classList.add('show');$('cmUpstreamDialog').setAttribute('aria-hidden','false');
   document.body.classList.add('cm-dialog-open');
@@ -1704,7 +1704,7 @@ function closeUpstream(){
   resetUpstreamDiagnostic();renderDomainAlias(null,false);
   if(!cm.upstreamDomain)return;
   cm.upstreamDomain=null;cm.upstreamConfig=null;cm.upstreamFunds=null;renderUpstreamFunds(null);
-  $('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';resetAICodeWithKeyInputs();updateAICodeWithKeyHelp(null);
+  $('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';$('cmUpstreamTokenForceAPIKey').value='';resetAICodeWithKeyInputs();updateAICodeWithKeyHelp(null);
   $('cmUpstreamMask').hidden=true;$('cmUpstreamDialog').classList.remove('show');$('cmUpstreamDialog').setAttribute('aria-hidden','true');
   document.body.classList.remove('cm-dialog-open');showUpstreamMessage('');
 }
@@ -1738,15 +1738,16 @@ async function saveUpstream(){
     if(payload.add_api_key_slots.some(item=>!item.api_key)){showUpstreamMessage('填写 Key 名称后，还需要填写对应的 AICodeWith API Key。',true);return}
     if(payload.add_api_key_slots.some(item=>!item.api_key.startsWith('sk-acw-'))){showUpstreamMessage('AICodeWith API Key 格式应为 sk-acw-...，请每把 Key 单独填写一行。',true);return}
   }else{
-    payload.user_id=Number($('cmUpstreamOrgID').value);payload.unit_per_usd=1;payload.refresh_token=$('cmUpstreamTokenForceRefreshToken').value.trim();
+    payload.user_id=Number($('cmUpstreamOrgID').value);payload.unit_per_usd=1;payload.refresh_token=$('cmUpstreamTokenForceRefreshToken').value.trim();payload.api_key=$('cmUpstreamTokenForceAPIKey').value.trim();
     if(!Number.isInteger(payload.user_id)||payload.user_id<=0){showUpstreamMessage('请填写有效的 TokenForce 组织 ID（orgId）。',true);return}
-    if(!payload.refresh_token&&!cm.upstreamConfig?.account?.configured){showUpstreamMessage('首次连接时请填写上游浏览器会话中的 Refresh Token。',true);return}
+    if(payload.api_key&&payload.refresh_token){showUpstreamMessage('API Key 与 Refresh Token 只填写其中一项。',true);return}
+    if(!payload.api_key&&!payload.refresh_token&&!cm.upstreamConfig?.account?.configured){showUpstreamMessage('首次连接时请填写组织管理员 API Key（推荐）或 Refresh Token。',true);return}
   }
   const button=$('cmUpstreamSave');button.disabled=true;$('cmUpstreamSync').disabled=true;$('cmUpstreamUsageSync').disabled=true;showUpstreamMessage(payload.enabled?'正在安全连接并读取余额…':'正在停用自动同步…');
   try{
     const res=await fetch('/channels/upstream',{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify(payload)});
     $('cmUpstreamOpenOxToken').value='';$('cmUpstreamOrionKey').value='';$('cmUpstreamVolcAK').value='';$('cmUpstreamVolcSK').value='';payload.access_key_id='';payload.secret_access_key='';
-    $('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';payload.access_token='';payload.session_id='';payload.password='';payload.refresh_token='';payload.add_api_key_slots=[];payload.rename_api_key_slots=[];payload.remove_api_key_ids=[];
+    $('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';$('cmUpstreamTokenForceAPIKey').value='';payload.access_token='';payload.session_id='';payload.password='';payload.refresh_token='';payload.api_key='';payload.add_api_key_slots=[];payload.rename_api_key_slots=[];payload.remove_api_key_ids=[];
     if(res.status===401){location.href='/login';return}
     const data=await res.json();if(!res.ok)throw new Error(data.error||`HTTP ${res.status}`);
     cm.upstreamConfig={...(cm.upstreamConfig||{}),provider,base_url:baseURL,enabled:payload.enabled,account:data.account};
@@ -1755,7 +1756,7 @@ async function saveUpstream(){
     cm.loaded=false;await loadReport();
     if(data.sync_error){showUpstreamMessage(`配置已保存，但本次同步失败：${data.sync_error}`,true);return}
     closeUpstream();
-  }catch(error){$('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';if(provider==='aicodewith')renderAICodeWithKeySlots(cm.upstreamConfig?.account?.api_key_slots||[]);showUpstreamMessage(error.message||'保存失败，请稍后重试。',true)}finally{$('cmUpstreamOpenOxToken').value='';$('cmUpstreamOrionKey').value='';$('cmUpstreamVolcAK').value='';$('cmUpstreamVolcSK').value='';payload.access_token='';payload.access_key_id='';payload.secret_access_key='';button.disabled=false;$('cmUpstreamSync').disabled=false;$('cmUpstreamUsageSync').disabled=false}
+  }catch(error){$('cmUpstreamAccessToken').value='';$('cmUpstreamSessionID').value='';if($('cmUpstreamClearSession'))$('cmUpstreamClearSession').checked=false;$('cmUpstreamPassword').value='';$('cmUpstreamRefreshToken').value='';$('cmUpstreamTokenForceRefreshToken').value='';$('cmUpstreamTokenForceAPIKey').value='';if(provider==='aicodewith')renderAICodeWithKeySlots(cm.upstreamConfig?.account?.api_key_slots||[]);showUpstreamMessage(error.message||'保存失败，请稍后重试。',true)}finally{$('cmUpstreamOpenOxToken').value='';$('cmUpstreamOrionKey').value='';$('cmUpstreamVolcAK').value='';$('cmUpstreamVolcSK').value='';payload.access_token='';payload.access_key_id='';payload.secret_access_key='';button.disabled=false;$('cmUpstreamSync').disabled=false;$('cmUpstreamUsageSync').disabled=false}
 }
 async function syncUpstreamNow(){
   if(!cm.upstreamDomain)return;

@@ -451,6 +451,32 @@ type tokenForceCredential struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	ExpiresAt    int64  `json:"expires_at"`
+	// APIKey is an organization-admin API key for the documented
+	// /api/open-apis endpoints. When set, the console session fields are
+	// unused and nothing is ever refreshed.
+	APIKey string `json:"api_key,omitempty"`
+}
+
+// usesOpenAPI reports the API-key mode (/api/open-apis, no session refresh).
+func (c tokenForceCredential) usesOpenAPI() bool { return strings.TrimSpace(c.APIKey) != "" }
+
+// bearer is the Authorization token for either mode.
+func (c tokenForceCredential) bearer() string {
+	if c.usesOpenAPI() {
+		return strings.TrimSpace(c.APIKey)
+	}
+	return c.AccessToken
+}
+
+// tokenForceOpenAPIAuthError marks a rejected API key as a credential error:
+// the open APIs answer 401 (missing), 422 (invalid) or 403 (not an org admin).
+func tokenForceOpenAPIAuthError(err error) error {
+	var statusErr *upstreamHTTPError
+	if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized ||
+		statusErr.Status == http.StatusForbidden || statusErr.Status == http.StatusUnprocessableEntity) {
+		return &upstreamAuthError{err: err}
+	}
+	return err
 }
 
 type aiCodeWithCredential struct {
@@ -982,10 +1008,10 @@ func upstreamCredentialSecrets(credential any) []string {
 			return []string{cred.AccessToken, cred.RefreshToken}
 		}
 	case tokenForceCredential:
-		return []string{cred.AccessToken, cred.RefreshToken}
+		return []string{cred.AccessToken, cred.RefreshToken, cred.APIKey}
 	case *tokenForceCredential:
 		if cred != nil {
-			return []string{cred.AccessToken, cred.RefreshToken}
+			return []string{cred.AccessToken, cred.RefreshToken, cred.APIKey}
 		}
 	case aiCodeWithCredential:
 		keys, _ := aiCodeWithCredentialKeys(cred)
@@ -2579,6 +2605,26 @@ func refreshTokenForce(ctx context.Context, client *http.Client, row ChannelUpst
 	}, nil
 }
 
+// upstreamSaveSubmitsCredential reports a save that carries new credential
+// material. Only such a save, once verified, reopens isolated sync tasks.
+// in.APIKey counts only for TokenForce: AICodeWith moves it into APIKeys
+// during validation and the other providers reject it.
+func upstreamSaveSubmitsCredential(in *channelUpstreamSaveInput) bool {
+	return in.AccessToken != "" || in.SessionID != "" || len(in.APIKeys) > 0 || len(in.AddAPIKeys) > 0 ||
+		len(in.AddAPIKeySlots) > 0 || len(in.RemoveAPIKeyIDs) > 0 || in.Password != "" || in.RefreshToken != "" ||
+		in.AccessKeyID != "" || (in.Provider == upstreamProviderTokenForce && in.APIKey != "")
+}
+
+// newTokenForceCredential builds a submitted TokenForce credential. An API
+// key is stored as is (no request; the first sync verifies it); a refresh
+// token is exchanged for a console session.
+func (m *Monitor) newTokenForceCredential(ctx context.Context, row ChannelUpstreamAccount, apiKey, refreshToken string) (tokenForceCredential, error) {
+	if apiKey != "" {
+		return tokenForceCredential{APIKey: apiKey}, nil
+	}
+	return importTokenForceSession(ctx, m.channelUpstreamHTTPClient(), row, refreshToken)
+}
+
 func importTokenForceSession(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, refreshToken string) (tokenForceCredential, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
@@ -2591,10 +2637,16 @@ func tokenForceBalance(ctx context.Context, client *http.Client, row ChannelUpst
 	if row.UserID <= 0 {
 		return upstreamBalanceResult{}, fmt.Errorf("TokenForce 组织 ID 无效")
 	}
-	body, err := doUpstreamJSON(ctx, client, http.MethodGet,
-		upstreamEndpoint(row.BaseURL, fmt.Sprintf("/api/orgs/%d/balance", row.UserID)),
-		map[string]string{"Authorization": "Bearer " + cred.AccessToken}, nil)
+	path := fmt.Sprintf("/api/orgs/%d/balance", row.UserID)
+	if cred.usesOpenAPI() {
+		path = "/api/open-apis/projects/balance"
+	}
+	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, path),
+		map[string]string{"Authorization": "Bearer " + cred.bearer()}, nil)
 	if err != nil {
+		if cred.usesOpenAPI() {
+			return upstreamBalanceResult{}, tokenForceOpenAPIAuthError(err)
+		}
 		return upstreamBalanceResult{}, err
 	}
 	var balance struct {
@@ -2615,6 +2667,10 @@ func tokenForceBalance(ctx context.Context, client *http.Client, row ChannelUpst
 }
 
 func syncTokenForceBalance(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential) (upstreamBalanceResult, tokenForceCredential, error) {
+	if cred.usesOpenAPI() {
+		result, err := tokenForceBalance(ctx, client, row, cred)
+		return result, cred, err
+	}
 	refreshed := false
 	if cred.AccessToken == "" || cred.ExpiresAt <= time.Now().Add(2*time.Minute).Unix() {
 		var err error
@@ -3293,6 +3349,12 @@ func validateChannelUpstreamInput(in *channelUpstreamSaveInput) error {
 		if in.RefreshToken == "" && in.AccessToken != "" {
 			return fmt.Errorf("TokenForce 只接受可轮换的 Refresh Token，不接受短期 Access Token")
 		}
+		if in.APIKey != "" && in.RefreshToken != "" {
+			return fmt.Errorf("TokenForce 请只填写 API Key 或 Refresh Token 其中一项")
+		}
+		if len(in.APIKey) > 4096 {
+			return fmt.Errorf("TokenForce API Key 过长")
+		}
 		if len(in.RefreshToken) > 16<<10 {
 			return fmt.Errorf("TokenForce Refresh Token 过长")
 		}
@@ -3451,7 +3513,7 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 	var credential any
 	var existingAICodeWithCredential *aiCodeWithCredential
 	preserveSealedCredential := false
-	credentialUpdated := in.AccessToken != "" || in.SessionID != "" || len(in.APIKeys) > 0 || len(in.AddAPIKeys) > 0 || len(in.AddAPIKeySlots) > 0 || len(in.RemoveAPIKeyIDs) > 0 || in.Password != "" || in.RefreshToken != "" || in.AccessKeyID != ""
+	credentialUpdated := upstreamSaveSubmitsCredential(&in)
 	credentialMetadataChanged := len(in.RenameAPIKeySlots) > 0
 	sameIdentity := existingErr == nil && existing.Provider == in.Provider && existing.BaseURL == in.BaseURL
 	credentialSetChanged := false
@@ -3630,15 +3692,15 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 		row.Account = "org:" + strconv.FormatInt(in.UserID, 10)
 		row.BalanceUnit = in.UnitPerUSD
 		sameIdentity = sameIdentity && existing.UserID == in.UserID
-		if in.RefreshToken != "" {
-			credential, err = importTokenForceSession(ctx, m.channelUpstreamHTTPClient(), row, in.RefreshToken)
+		if in.APIKey != "" || in.RefreshToken != "" {
+			credential, err = m.newTokenForceCredential(ctx, row, in.APIKey, in.RefreshToken)
 		} else if sameIdentity && !row.Enabled {
 			row.Credential, row.CredentialVersion = existing.Credential, existing.CredentialVersion
 			preserveSealedCredential = true
 		} else if sameIdentity {
 			credential, err = m.credentialForAccount(existing)
 		} else {
-			err = fmt.Errorf("首次连接或变更 TokenForce 组织时必须填写 Refresh Token")
+			err = fmt.Errorf("首次连接或变更 TokenForce 组织时必须填写 API Key 或 Refresh Token")
 		}
 	}
 	if sameIdentity {

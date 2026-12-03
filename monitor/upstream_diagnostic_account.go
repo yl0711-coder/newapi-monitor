@@ -66,7 +66,7 @@ func (m *Monitor) probeSavedUpstream(ctx context.Context, client *http.Client, r
 		if m.openUpstreamCredential(row, &cred) != nil {
 			return fmt.Errorf("凭据无效")
 		}
-		if diagnosticSessionUnavailable(cred.AccessToken, cred.ExpiresAt, report) {
+		if !cred.usesOpenAPI() && diagnosticSessionUnavailable(cred.AccessToken, cred.ExpiresAt, report) {
 			return nil
 		}
 		balance = func() error { _, err := tokenForceBalance(ctx, client, row, cred); return err }

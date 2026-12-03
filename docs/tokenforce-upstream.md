@@ -8,7 +8,8 @@
 
 - 站点地址：`https://maas.hainahn.com`
 - 组织 ID：当前登录组织的 `orgId`。不是公开租户配置里的 `tenantId: 8`，也不是 API Key ID、API Key 名称或本地令牌名。
-- Refresh Token：优先使用对方提供的只读服务账号或正式管理 API Token。若只能使用网页会话，先在上游网站完成人机验证，再把该会话的 Refresh Token 直接填入 Monitor；不要粘贴到聊天、日志或工单。
+- API Key（推荐，2026-12 起）：组织管理员账号创建的 API Key，走上游文档公开的开放接口（`/api/open-apis`），不需要续期。建议单独建一把只给 Monitor 用，并在上游限制额度。与 Refresh Token 只填其一。
+- Refresh Token（旧方式）：优先使用对方提供的只读服务账号或正式管理 API Token。若只能使用网页会话，先在上游网站完成人机验证，再把该会话的 Refresh Token 直接填入 Monitor；不要粘贴到聊天、日志或工单。
 - 人民币结算换算：每 1 USD 对应多少 CNY。余额和调用日志的原始金额是人民币，Monitor 用该值归一到现有美元报表。
 - 使用日志同步：余额验证成功、币种口径确认后再开启。
 
@@ -28,6 +29,20 @@ Monitor 不保存上游登录密码，也不自动绕过阿里云验证码。保
 修改 CNY/每 USD 会改变历史金额语义，因此 Monitor 会保留旧数据的归档证据、清空当前发布水位，并按新口径重新拉取最多 7 天数据。不能在同一数据集中混用两个汇率。
 
 ## 同步与数据保护
+
+### API Key 方式（开放接口）
+
+上游文档：<https://maas.hainahn.com/docs/zh/component/API_manage.html>。
+
+- 余额：`GET /api/open-apis/projects/balance`，使用 `currentBalance`（所属组织余额）。
+- 用量：`GET /api/open-apis/usages/detail`，组织级行级明细，不带 `orgId`；须为组织管理员的 Key，否则返回 403。字段与控制台接口同名（`requestId`、`requestTime`、`inputTokens`、`outputTokens`、`costInCny`），其余规则（分页核对、去重、跨小时晚完成请求）与下文相同。
+- 时间参数必须带毫秒，如 `2026-12-01T08:00:00.000Z`，不带毫秒返回 400。起止时间按请求完成时间筛选。
+- 401（未带 Key）、403（非组织管理员）、422（Key 无效）都按凭据失效处理，不重试、不续期。
+- 只能查询当月与上月；单次时间窗最长 7 天，每页最多 100 条。
+- 频率：与其他上游相同，同一主机的请求由全局节流保证至少间隔 1 秒（另加最多 0.25 秒抖动）；开放接口单页响应约 2 秒，实际约 3 秒一次。余额每 5 分钟一次，用量每 30 分钟一轮。
+- 2026-12-03 实测：12-01 16:00–19:00 共 413 条，逐小时请求数、Token、金额与旧接口同步结果一致。
+
+### 控制台会话方式（旧）
 
 - 余额：`GET /api/orgs/{orgId}/balance`，使用 `currentBalance`；充值余额、赠送余额、信用额度和欠款暂不混入“当前余额”。
 - 用量：`GET /api/usages/detail`，按 `orgId`、起止时间、页码和每页数量读取明细。
