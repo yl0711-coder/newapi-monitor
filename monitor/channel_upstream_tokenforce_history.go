@@ -23,6 +23,20 @@ const tokenForceHistoryMinRequestsPerWindow = 3
 // covers hours of roughly 1000 requests; the pacer interval still spaces them.
 const tokenForceHistoryWindowMaxRequests = 60
 
+// tokenForceHistoryWindowTooLarge turns "this round ran out before the first
+// window finished" into an ordinary history failure. As a local queue timeout
+// it was booked as a pause (retry in 10 s, no failure count), so an hour too
+// large for one round restarted every ~10 s with a full round of requests and
+// never backed off. As a failure it enters the normal exponential backoff and
+// shows the reason. Budget exhaustion is already a failure; other errors are
+// returned unchanged.
+func tokenForceHistoryWindowTooLarge(err error) error {
+	if !isUpstreamLocalQueueTimeout(err) {
+		return err
+	}
+	return fmt.Errorf("TokenForce 历史窗口在一轮时限内未能读完，按失败退避后重试: %v", err)
+}
+
 // syncTokenForceHistoryWindows imports closed one-hour history windows in
 // order until the run's request budget or operation deadline is used up.
 // A typical hour needs two or three requests, so importing only one hour per
@@ -63,6 +77,9 @@ func (m *Monitor) syncTokenForceHistoryWindows(ctx context.Context, row *Channel
 		if err != nil {
 			if completed > 0 && (upstreamUsageRunBudgetWasExhausted(err) || errors.Is(err, context.DeadlineExceeded)) {
 				break
+			}
+			if completed == 0 {
+				err = tokenForceHistoryWindowTooLarge(err)
 			}
 			if retryAt := upstreamRetryAt(err); retryAt > *operationRetryAt {
 				*operationRetryAt = retryAt

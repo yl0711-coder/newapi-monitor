@@ -3065,50 +3065,95 @@ func (m *Monitor) computeUsageStatsFromFacts(ctx context.Context, ids []int64, f
 	if err != nil {
 		return nil, err
 	}
-	// 每个查询各自拥有本地 SQLite 的短超时。趋势页需依次读取每日、维度、模型
-	// 三类事实，不能让前一次慢查询耗尽后续正常查询的完整预算。
-	readRows := func(q string, queryArgs ...any) (*sql.Rows, context.CancelFunc, error) {
-		qctx, cancel := usageFactQueryContext(ctx)
-		rows, err := m.usageFactsInteractiveReadStore().WithContext(qctx).Raw(q, queryArgs...).Rows()
-		if err != nil {
-			cancel()
-			return nil, nil, err
-		}
-		return rows, cancel, nil
-	}
-	closeRows := func(rows *sql.Rows, cancel context.CancelFunc) error {
-		rowErr := rows.Err()
-		closeErr := rows.Close()
-		cancel()
-		if rowErr != nil {
-			return rowErr
-		}
-		return closeErr
-	}
-
-	dailyRows, cancelDaily, err := readRows(cte+`SELECT bucket_ts,
+	// One pass over the facts CTE at day × group × model grain; the daily,
+	// group, model and daily-by-model views are derived from it in memory.
+	// The CTE (daily facts UNION hour facts with publication checks) used to be
+	// evaluated once per view, four times per page load. The derivation keeps
+	// the SQL semantics exactly: NULL and '' are distinct groups that both show
+	// as '', ties order by key with NULL first, and a NULL model never matches
+	// a top-model name.
+	qctx, cancel := usageFactQueryContext(ctx)
+	defer cancel()
+	rows, err := m.usageFactsInteractiveReadStore().WithContext(qctx).Raw(cte+`SELECT bucket_ts, grp, model_name,
  COALESCE(SUM(requests),0),COALESCE(SUM(refund_records),0),
  COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0),
  COALESCE(SUM(consume_quota),0),COALESCE(SUM(refund_quota),0)
- FROM facts GROUP BY bucket_ts ORDER BY bucket_ts`, args...)
+ FROM facts GROUP BY bucket_ts, grp, model_name`, args...).Rows()
 	if err != nil {
-		return nil, fmt.Errorf("读取本地每日事实失败: %w", err)
+		return nil, fmt.Errorf("读取本地用量事实失败: %w", err)
 	}
-	for dailyRows.Next() {
-		var dayTs int64
-		var row UsageDaily
-		if err := dailyRows.Scan(&dayTs, &row.Requests, &row.RefundRecords, &row.PromptTokens, &row.CompletionTokens, &row.ConsumeQuota, &row.RefundQuota); err != nil {
-			_ = dailyRows.Close()
-			cancelDaily()
+	var cells []usageStatsCell
+	for rows.Next() {
+		var c usageStatsCell
+		if err := rows.Scan(&c.day, &c.grp, &c.model, &c.requests, &c.refundRecords, &c.prompt, &c.completion, &c.consume, &c.refund); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		row.Date = time.Unix(dayTs, 0).In(usageCST).Format("2006-01-02")
+		cells = append(cells, c)
+	}
+	rowErr := rows.Err()
+	if closeErr := rows.Close(); rowErr == nil {
+		rowErr = closeErr
+	}
+	if rowErr != nil {
+		return nil, rowErr
+	}
+	deriveUsageStats(st, cells)
+	return st, nil
+}
+
+type usageStatsCell struct {
+	day                                                          int64
+	grp, model                                                   sql.NullString
+	requests, refundRecords, prompt, completion, consume, refund int64
+}
+
+type usageStatsSum struct{ requests, refundRecords, prompt, completion, consume, refund int64 }
+
+func (s *usageStatsSum) add(c usageStatsCell) {
+	s.requests += c.requests
+	s.refundRecords += c.refundRecords
+	s.prompt += c.prompt
+	s.completion += c.completion
+	s.consume += c.consume
+	s.refund += c.refund
+}
+
+func deriveUsageStats(st *UsageStats, cells []usageStatsCell) {
+	daily := map[int64]*usageStatsSum{}
+	groups := map[sql.NullString]*usageStatsSum{}
+	models := map[sql.NullString]*usageStatsSum{}
+	sumOf := func(m map[sql.NullString]*usageStatsSum, k sql.NullString) *usageStatsSum {
+		if s := m[k]; s != nil {
+			return s
+		}
+		s := &usageStatsSum{}
+		m[k] = s
+		return s
+	}
+	for _, c := range cells {
+		d := daily[c.day]
+		if d == nil {
+			d = &usageStatsSum{}
+			daily[c.day] = d
+		}
+		d.add(c)
+		sumOf(groups, c.grp).add(c)
+		sumOf(models, c.model).add(c)
+	}
+	days := make([]int64, 0, len(daily))
+	for day := range daily {
+		days = append(days, day)
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i] < days[j] })
+	for _, day := range days {
+		s := daily[day]
+		row := UsageDaily{Date: time.Unix(day, 0).In(usageCST).Format("2006-01-02"),
+			PromptTokens: s.prompt, CompletionTokens: s.completion}
+		row.Requests, row.RefundRecords, row.ConsumeQuota, row.RefundQuota = s.requests, s.refundRecords, s.consume, s.refund
 		row.Tokens = row.PromptTokens + row.CompletionTokens
 		row.finalize()
 		st.Daily = append(st.Daily, row)
-	}
-	if err := closeRows(dailyRows, cancelDaily); err != nil {
-		return nil, err
 	}
 	for _, day := range st.Daily {
 		st.Summary.Requests += day.Requests
@@ -3118,97 +3163,96 @@ func (m *Monitor) computeUsageStatsFromFacts(ctx context.Context, ids []int64, f
 		st.Summary.RefundQuota += day.RefundQuota
 	}
 	st.Summary.finalize()
-
-	dims := []struct {
-		col       string
-		dst       *[]UsageDim
-		truncated *bool
-		desc      string
-	}{
-		{"grp", &st.ByGroup, &st.ByGroupTruncated, "分组"},
-		{"model_name", &st.ByModel, &st.ByModelTruncated, "模型"},
-	}
-	for _, dim := range dims {
-		rows, cancelRows, err := readRows(cte+`SELECT COALESCE(`+dim.col+`,''),
- COALESCE(SUM(requests),0),COALESCE(SUM(refund_records),0),
- COALESCE(SUM(prompt_tokens),0)+COALESCE(SUM(completion_tokens),0),
- COALESCE(SUM(consume_quota),0),COALESCE(SUM(refund_quota),0)
- FROM facts GROUP BY `+dim.col+` ORDER BY COALESCE(SUM(consume_quota),0) DESC, `+dim.col+` LIMIT `+strconv.Itoa(maxUsageDimRows+1), args...)
-		if err != nil {
-			return nil, fmt.Errorf("读取本地%s事实失败: %w", dim.desc, err)
-		}
-		for rows.Next() {
-			var row UsageDim
-			if err := rows.Scan(&row.Key, &row.Requests, &row.RefundRecords, &row.Tokens, &row.ConsumeQuota, &row.RefundQuota); err != nil {
-				_ = rows.Close()
-				cancelRows()
-				return nil, err
-			}
-			row.finalize()
-			*dim.dst = append(*dim.dst, row)
-		}
-		if err := closeRows(rows, cancelRows); err != nil {
-			return nil, err
-		}
-		if len(*dim.dst) > maxUsageDimRows {
-			*dim.truncated = true
-			*dim.dst = (*dim.dst)[:maxUsageDimRows]
-		}
-	}
+	st.ByGroup, st.ByGroupTruncated = usageStatsDims(groups)
+	st.ByModel, st.ByModelTruncated = usageStatsDims(models)
 
 	const topDailyModels = 6
 	const otherModelSentinel = "__newapi_monitor_other_models__"
-	topModels := make([]string, 0, topDailyModels)
-	for _, row := range st.ByModel {
-		if len(topModels) == topDailyModels {
+	// Count entries, not distinct names: a NULL and an '' model are two
+	// entries that both show as '', exactly as the SQL top list did.
+	top := map[string]bool{}
+	for i, row := range st.ByModel {
+		if i == topDailyModels {
 			break
 		}
-		topModels = append(topModels, row.Key)
+		top[row.Key] = true
 	}
-	if len(topModels) == 0 {
-		return st, nil
+	if len(top) == 0 {
+		return
 	}
-	ph := make([]string, len(topModels))
-	modelArgs := append([]any(nil), args...)
-	for i, model := range topModels {
-		ph[i] = "?"
-		modelArgs = append(modelArgs, model)
+	type dayModel struct {
+		day   int64
+		model string
 	}
-	modelExpr := "CASE WHEN model_name IN (" + strings.Join(ph, ",") + ") THEN model_name ELSE '" + otherModelSentinel + "' END"
-	// 先在子查询中计算模型桶，外层只按别名分组/排序。这样 CASE 的占位符只出现
-	// 一次，避免 SELECT、GROUP BY、ORDER BY 重复表达式造成参数错位。
-	rows, cancelModels, err := readRows(cte+`SELECT bucket_ts, model_bucket,
- COALESCE(SUM(requests),0),COALESCE(SUM(refund_records),0),
- COALESCE(SUM(prompt_tokens),0)+COALESCE(SUM(completion_tokens),0),
- COALESCE(SUM(consume_quota),0),COALESCE(SUM(refund_quota),0)
- FROM (
-  SELECT bucket_ts, `+modelExpr+` AS model_bucket,
-   requests,refund_records,prompt_tokens,completion_tokens,consume_quota,refund_quota
-  FROM facts
- ) model_facts
- GROUP BY bucket_ts, model_bucket ORDER BY bucket_ts, model_bucket`, modelArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("读取本地每日模型事实失败: %w", err)
-	}
-	for rows.Next() {
-		var dayTs int64
-		var row UsageDailyModel
-		if err := rows.Scan(&dayTs, &row.Model, &row.Requests, &row.RefundRecords, &row.Tokens, &row.ConsumeQuota, &row.RefundQuota); err != nil {
-			_ = rows.Close()
-			cancelModels()
-			return nil, err
+	byDayModel := map[dayModel]*usageStatsSum{}
+	for _, c := range cells {
+		k := dayModel{c.day, otherModelSentinel}
+		if c.model.Valid && top[c.model.String] {
+			k.model = c.model.String
 		}
-		row.Date = time.Unix(dayTs, 0).In(usageCST).Format("2006-01-02")
+		s := byDayModel[k]
+		if s == nil {
+			s = &usageStatsSum{}
+			byDayModel[k] = s
+		}
+		s.add(c)
+	}
+	keys := make([]dayModel, 0, len(byDayModel))
+	for k := range byDayModel {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].day != keys[j].day {
+			return keys[i].day < keys[j].day
+		}
+		return keys[i].model < keys[j].model
+	})
+	for _, k := range keys {
+		s := byDayModel[k]
+		row := UsageDailyModel{Date: time.Unix(k.day, 0).In(usageCST).Format("2006-01-02"), Model: k.model,
+			Tokens: s.prompt + s.completion}
+		row.Requests, row.RefundRecords, row.ConsumeQuota, row.RefundQuota = s.requests, s.refundRecords, s.consume, s.refund
 		if row.Model == otherModelSentinel {
 			row.Model, row.Other = "其他", true
 		}
 		row.finalize()
 		st.DailyByModel = append(st.DailyByModel, row)
 	}
-	if err := closeRows(rows, cancelModels); err != nil {
-		return nil, err
+}
+
+// usageStatsDims orders a dimension like
+// ORDER BY COALESCE(SUM(consume_quota),0) DESC, <col> LIMIT maxUsageDimRows+1
+// (SQLite: NULL sorts first, then binary text order) and truncates.
+func usageStatsDims(sums map[sql.NullString]*usageStatsSum) ([]UsageDim, bool) {
+	keys := make([]sql.NullString, 0, len(sums))
+	for k := range sums {
+		keys = append(keys, k)
 	}
-	return st, nil
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := sums[keys[i]].consume, sums[keys[j]].consume
+		if a != b {
+			return a > b
+		}
+		if keys[i].Valid != keys[j].Valid {
+			return !keys[i].Valid
+		}
+		return keys[i].String < keys[j].String
+	})
+	var out []UsageDim
+	for _, k := range keys {
+		if len(out) > maxUsageDimRows {
+			break
+		}
+		s := sums[k]
+		row := UsageDim{Key: k.String, Tokens: s.prompt + s.completion}
+		row.Requests, row.RefundRecords, row.ConsumeQuota, row.RefundQuota = s.requests, s.refundRecords, s.consume, s.refund
+		row.finalize()
+		out = append(out, row)
+	}
+	if len(out) > maxUsageDimRows {
+		return out[:maxUsageDimRows], true
+	}
+	return out, false
 }
 
 func (m *Monitor) computeUsageMatrixFromFacts(ctx context.Context, ids []int64, fromTs, toTs int64) (*UsageMatrix, error) {

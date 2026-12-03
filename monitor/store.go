@@ -1455,14 +1455,41 @@ func (m *Monitor) replaceChannelSnapsAuthoritativeOnce(ctx context.Context, rows
 }
 
 // replaceSelectablePairs 全量替换可选 (分组,模型) 对表(数量不大,清空+批量插简单可靠)。
+// replaceSelectablePairs replaces the table in one transaction, and only when
+// the set changed. It runs every minute; the old delete-then-insert rewrote
+// the whole table each time and, between the two statements, left it empty,
+// which selectableFilter reads as "no filter" (fail-open), so a concurrent
+// report could count unselectable (group, model) pairs.
 func (m *Monitor) replaceSelectablePairs(pairs []SelectablePair) error {
-	if err := m.storeDB.Where("1 = 1").Delete(&SelectablePair{}).Error; err != nil {
-		return err
+	want := make(map[SelectablePair]struct{}, len(pairs))
+	for _, p := range pairs {
+		want[p] = struct{}{}
 	}
-	if len(pairs) == 0 {
-		return nil
-	}
-	return m.storeDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(pairs, 300).Error
+	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+		var have []SelectablePair
+		if err := tx.Find(&have).Error; err != nil {
+			return err
+		}
+		if len(have) == len(want) {
+			same := true
+			for _, p := range have {
+				if _, ok := want[p]; !ok {
+					same = false
+					break
+				}
+			}
+			if same {
+				return nil
+			}
+		}
+		if err := tx.Where("1 = 1").Delete(&SelectablePair{}).Error; err != nil {
+			return err
+		}
+		if len(pairs) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(pairs, 300).Error
+	})
 }
 
 func (m *Monitor) pruneOlderThan(cutoffTs int64) (int64, error) {

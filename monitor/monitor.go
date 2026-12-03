@@ -1181,18 +1181,46 @@ func (m *Monitor) Enabled() bool { return m.prodDB != nil }
 
 // Close 释放来源库、本地两份 SQLite、可选缓存与 HTTP 空闲连接。
 // 独立事实库与主库可能指向同一连接（测试/兼容模式），因此只关闭一次。
+// monitorCloseBudget bounds Close. Compose gives 40 s (stop_grace_period) for
+// the 5 s HTTP shutdown plus Close; keep a margin for the final DB close.
+var monitorCloseBudget = 30 * time.Second
+
+func closeStageContext(deadline time.Time, limit time.Duration) (context.Context, context.CancelFunc) {
+	if d := time.Now().Add(limit); d.Before(deadline) {
+		deadline = d
+	}
+	return context.WithDeadline(context.Background(), deadline)
+}
+
+// waitGroupUntil waits for wg until the deadline. On timeout the waiting
+// goroutine stays until wg finishes; Close only runs once per process.
+func waitGroupUntil(wg *sync.WaitGroup, deadline time.Time) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return waitSourceDoneUntil(done, deadline)
+}
+
 func (m *Monitor) Close() {
 	m.closeOnce.Do(func() {
 		m.shuttingDown.Store(true)
 		close(m.shutdownSignal())
-		billStopCtx, billStopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// One budget for the whole sequence. The stages used to wait one after
+		// another (5+5+unbounded+35+20 s), past the 40 s stop grace that also
+		// covers the 5 s HTTP shutdown before Close; SIGKILL then skipped the
+		// orderly close. A stage that misses the deadline keeps the existing
+		// "leave DB/lease open until the process exits" behavior.
+		deadline := time.Now().Add(monitorCloseBudget)
+		billStopCtx, billStopCancel := closeStageContext(deadline, 5*time.Second)
 		billStopped := m.stopPortalBillTasks(billStopCtx)
 		billStopCancel()
 		if !billStopped {
 			slog.Error("客户账单生成任务未按时退出，保留数据库连接等待进程退出")
 			return
 		}
-		giftStopCtx, giftStopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		giftStopCtx, giftStopCancel := closeStageContext(deadline, 5*time.Second)
 		giftStopped := m.financeGiftTask.shutdown(giftStopCtx)
 		giftStopCancel()
 		if !giftStopped {
@@ -1206,15 +1234,18 @@ func (m *Monitor) Close() {
 			}
 		}
 		m.investigationMu.Unlock()
-		m.investigationWG.Wait()
-		financeStopCtx, financeStopCancel := context.WithTimeout(context.Background(), financeReportBuildTimeout+5*time.Second)
+		if !waitGroupUntil(&m.investigationWG, deadline) {
+			slog.Error("排障调查任务未按时退出，保留数据库连接等待进程退出")
+			return
+		}
+		financeStopCtx, financeStopCancel := closeStageContext(deadline, financeReportBuildTimeout+5*time.Second)
 		financeStopped := m.financeAsyncQueue.shutdown(financeStopCtx)
 		financeStopCancel()
 		if !financeStopped {
 			slog.Error("经营核算任务未按时退出，保留数据库连接等待进程退出")
 			return
 		}
-		if !m.stopAndWaitSource() {
+		if !m.stopAndWaitSourceUntil(deadline) {
 			// 有缺陷的 worker 忽略 cancel 时，不关闭它仍可能读写的
 			// DB/HTTP 对象，也不释放 lease。容器将在 stop grace 内退出，
 			// OS 统一回收；这比在进程尚活时制造跨 epoch/跨实例重叠安全。

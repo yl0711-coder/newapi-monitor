@@ -900,6 +900,28 @@ func (m *Monitor) runCloudWatchNginxRepairWindow(ctx context.Context, state *Clo
 	return m.runCloudWatchNginxWindowMode(ctx, state, from, to, target, true)
 }
 
+// loadCloudWatchNginxCursorWithRetry loads the lane cursor, retrying on
+// failure like the pre-route lane. Loading writes the local store; at startup
+// the writer is busiest (backup, migrations), and one SQLITE_BUSY used to end
+// the goroutine until the next restart. It returns false only on shutdown.
+func (m *Monitor) loadCloudWatchNginxCursorWithRetry(ctx context.Context) (CloudWatchNginxCursor, bool) {
+	retry := cloudWatchPreRouteInitRetry
+	if poll := time.Duration(m.cfg.CloudWatchNginxPollSeconds) * time.Second; poll > 0 && poll < retry {
+		retry = poll
+	}
+	for {
+		state, err := m.loadCloudWatchNginxCursor(time.Now())
+		if err == nil {
+			return state, true
+		}
+		m.recordCloudWatchNginxFailure(nil, err, time.Now().Unix())
+		slog.Error("初始化 CloudWatch Nginx 采集水位失败，将重试", "class", cloudWatchPreRouteErrorCode(err), "detail", cloudWatchNginxErrorDetail(err))
+		if !waitSourceLifecycle(ctx, retry) {
+			return state, false
+		}
+	}
+}
+
 func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 	if m == nil || !m.cfg.CloudWatchNginxEnabled || m.storeDB == nil || m.cloudWatchLogs == nil || !m.cloudWatchLogs.enabled {
 		return
@@ -907,10 +929,8 @@ func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 	go func() {
 		m.cloudWatchNginxRunning.Store(true)
 		defer m.cloudWatchNginxRunning.Store(false)
-		state, err := m.loadCloudWatchNginxCursor(time.Now())
-		if err != nil {
-			m.recordCloudWatchNginxFailure(nil, err, time.Now().Unix())
-			slog.Error("初始化 CloudWatch Nginx 采集水位失败", "class", cloudWatchPreRouteErrorCode(err), "detail", cloudWatchNginxErrorDetail(err))
+		state, ok := m.loadCloudWatchNginxCursorWithRetry(ctx)
+		if !ok {
 			return
 		}
 		m.cloudWatchNginxFrom.Store(state.CoverageFromTs)

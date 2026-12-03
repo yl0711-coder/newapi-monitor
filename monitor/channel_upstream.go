@@ -469,12 +469,23 @@ func (c tokenForceCredential) bearer() string {
 }
 
 // tokenForceOpenAPIAuthError marks a rejected API key as a credential error:
-// the open APIs answer 401 (missing), 422 (invalid) or 403 (not an org admin).
+// the open APIs answer 401 (missing), 403 (not an org admin) or 422 with
+// {"status":20012,"message":"请设置有效的ApiKey","error":{"code":"APIKEY_ERROR"}}
+// (invalid). 422 is also a generic validation status, so only a 422 whose
+// message names the API key isolates the account; any other 422 stays an
+// ordinary failure (backoff, error shown) instead of demanding a new key.
 func tokenForceOpenAPIAuthError(err error) error {
 	var statusErr *upstreamHTTPError
-	if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized ||
-		statusErr.Status == http.StatusForbidden || statusErr.Status == http.StatusUnprocessableEntity) {
+	if !errors.As(err, &statusErr) {
+		return err
+	}
+	switch statusErr.Status {
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return &upstreamAuthError{err: err}
+	case http.StatusUnprocessableEntity:
+		if strings.Contains(strings.ToLower(statusErr.Message), "apikey") {
+			return &upstreamAuthError{err: err}
+		}
 	}
 	return err
 }
@@ -2605,6 +2616,28 @@ func refreshTokenForce(ctx context.Context, client *http.Client, row ChannelUpst
 	}, nil
 }
 
+// upstreamLaneStartRetry spaces retries of the startup account count.
+var upstreamLaneStartRetry = 15 * time.Second
+
+// countUpstreamAccountsWithRetry counts configured accounts for the lane
+// start check. The lanes start once per source epoch (days to weeks), so one
+// failed local read used to leave every upstream lane stopped for the whole
+// epoch. It retries until the read succeeds and returns false only when the
+// epoch ends.
+func (m *Monitor) countUpstreamAccountsWithRetry(ctx context.Context) (int64, bool) {
+	for {
+		var configured int64
+		err := m.storeDB.WithContext(ctx).Model(&ChannelUpstreamAccount{}).Count(&configured).Error
+		if err == nil {
+			return configured, true
+		}
+		slog.Warn("读取上游账户配置失败，稍后重试启动上游同步", "err", err)
+		if !waitSourceLifecycle(ctx, upstreamLaneStartRetry) {
+			return 0, false
+		}
+	}
+}
+
 // upstreamSaveSubmitsCredential reports a save that carries new credential
 // material. Only such a save, once verified, reopens isolated sync tasks.
 // in.APIKey counts only for TokenForce: AICodeWith moves it into APIKeys
@@ -3951,9 +3984,8 @@ func (m *Monitor) startChannelUpstreamSync(ctx context.Context) {
 	}
 	releaseCancel()
 
-	var configured int64
-	if err := m.storeDB.Model(&ChannelUpstreamAccount{}).Count(&configured).Error; err != nil {
-		slog.Warn("读取上游账户配置失败，上游同步未启动", "err", err)
+	configured, ok := m.countUpstreamAccountsWithRetry(ctx)
+	if !ok {
 		return
 	}
 	if configured > 0 && !m.upstreamCredentialPersistent {

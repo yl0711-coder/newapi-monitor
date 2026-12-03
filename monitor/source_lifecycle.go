@@ -802,7 +802,16 @@ func waitSourceDoneUntil(done <-chan struct{}, deadline time.Time) bool {
 // stopAndWaitSource 与 Compose stop_grace_period 共用一个明确预算：
 // HTTP Shutdown 最多 5s，这里最多 20s，Compose 保留 40s。
 func (m *Monitor) stopAndWaitSource() bool {
+	return m.stopAndWaitSourceUntil(time.Now().Add(m.sourceDrainWithin()))
+}
+
+// stopAndWaitSourceUntil is stopAndWaitSource with an outer deadline: the
+// drain never runs past it even when sourceDrainWithin is longer.
+func (m *Monitor) stopAndWaitSourceUntil(limit time.Time) bool {
 	deadline := time.Now().Add(m.sourceDrainWithin())
+	if limit.Before(deadline) {
+		deadline = limit
+	}
 	m.sourceSupervisorCancelMu.Lock()
 	cancel := m.sourceSupervisorCancel
 	done := m.sourceSupervisorDone

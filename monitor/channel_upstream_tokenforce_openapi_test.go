@@ -216,3 +216,14 @@ func TestTokenForceAPIKeyRejectsAnotherOrganizationsRows(t *testing.T) {
 		t.Fatal("a row without orgId must stay accepted")
 	}
 }
+
+func TestTokenForceOpenAPIOtherUnprocessableIsNotCredentialError(t *testing.T) {
+	validation := &upstreamHTTPError{Status: http.StatusUnprocessableEntity, Message: "时间范围不能超过7天"}
+	if errors.As(tokenForceOpenAPIAuthError(validation), new(*upstreamAuthError)) {
+		t.Fatal("a 422 that is not about the key must not isolate the account")
+	}
+	invalid := &upstreamHTTPError{Status: http.StatusUnprocessableEntity, Message: "请设置有效的ApiKey"}
+	if !errors.As(tokenForceOpenAPIAuthError(invalid), new(*upstreamAuthError)) {
+		t.Fatal("the documented invalid-key 422 is a credential error")
+	}
+}
