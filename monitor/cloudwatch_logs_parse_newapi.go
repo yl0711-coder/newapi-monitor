@@ -324,20 +324,17 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	if strings.TrimSpace(model) == cwNewAPIRedactedModel {
-		// NewAPI masks a model name it considers sensitive. The request is still
-		// a complete pre-route rejection; its model is unknown, not malformed.
-		// Treating it as malformed stalled the whole CloudWatch window for
-		// 14 hours (2026-12-02 20:44 CST).
-		model = ""
+	// Model and group come from the client request (or are masked by NewAPI as
+	// [REDACTED]). A value that is not a safe label (brackets, braces, quotes,
+	// over-long, or secret-like) is recorded as unknown instead of storing it.
+	// It must not mark the whole row malformed: one such row used to fail the
+	// complete hour and stall the lane (2026-12-02, 15 hours). Timestamp,
+	// request ID and user ID are still validated strictly above.
+	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
+		out.Model = ""
 	}
-	out.Model, ok = cwBusinessLabel(model, 128)
-	if !ok {
-		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
-	}
-	out.Group, ok = cwBusinessGroupLabel(group, 64)
-	if !ok {
-		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+	if out.Group, ok = cwBusinessGroupLabel(group, 64); !ok {
+		out.Group = ""
 	}
 	return nil
 }
@@ -351,9 +348,6 @@ func cwUnquoteLogModel(model string) string {
 	}
 	return model
 }
-
-// cwNewAPIRedactedModel is NewAPI's own log placeholder for a masked model.
-const cwNewAPIRedactedModel = "[REDACTED]"
 
 func cwNewAPINoChannelContext(message string) (model, group string, ok bool) {
 	if match := cwNoChannelContext.FindStringSubmatch(message); len(match) == 3 {

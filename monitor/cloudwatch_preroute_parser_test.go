@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -296,8 +297,10 @@ func TestCloudWatchPreRouteQuotedModelContextKeepsStrictLabelValidation(t *testi
 				TimestampMS: time.Now().UnixMilli(), Message: prefix + tc.model + " does not exist",
 			})
 			if tc.wantMalformed {
-				if err == nil || cwParseErrorKind(err) != cwParseMalformed {
-					t.Fatalf("unsafe model was not rejected: err=%v", err)
+				// An unsafe label is recorded as unknown, never stored, and
+				// never fails the row (one such row used to stall the lane).
+				if err != nil || evidence.Model != "" || strings.Contains(fmt.Sprintf("%+v", evidence), "sensitive") {
+					t.Fatalf("unsafe model must be recorded as unknown: model=%q err=%v", evidence.Model, err)
 				}
 				return
 			}
@@ -372,9 +375,9 @@ func cloudWatchPtrInt64(value int64) *int64 { return &value }
 
 // NewAPI masks a model it considers sensitive as [REDACTED]. Seven such rows
 // (2026-12-02 20:44 CST) were judged malformed and stalled the whole
-// pre-route window for 14 hours. They are complete rejections with an unknown
-// model; other bracketed model values stay malformed.
-func TestCloudWatchPreRouteParserAcceptsRedactedModel(t *testing.T) {
+// pre-route window for 15 hours. Any unsafe client-supplied model label is a
+// complete rejection with an unknown model, not a malformed row.
+func TestCloudWatchPreRouteParserRecordsUnsafeModelAsUnknown(t *testing.T) {
 	parser := newCloudWatchParserForTest(t, false)
 	message := "[ERR] 2026/12/02 - 20:44:43 | 202612021244438525556148268d9d6Test | user 166 | No available channel for model [REDACTED] under group claude-0.5x (distributor) "
 	evidence, err := parser.parse(cloudWatchEvidenceInput{
@@ -388,11 +391,21 @@ func TestCloudWatchPreRouteParserAcceptsRedactedModel(t *testing.T) {
 		evidence.UserID == nil || *evidence.UserID != 166 {
 		t.Fatalf("evidence=%+v", evidence)
 	}
-	other := strings.Replace(message, "[REDACTED]", "[gpt-x]", 1)
+	for _, model := range []string{"claude-sonnet-4[1m]", "o1{high}", strings.Repeat("x", 300), "sk-private-value"} {
+		other := strings.Replace(message, "[REDACTED]", model, 1)
+		evidence, err := parser.parse(cloudWatchEvidenceInput{
+			Source: cwSourceWorkerNewAPI, EventID: cwTestEventID("model-" + model[:3]), TimestampMS: time.Now().UnixMilli(),
+			Message: other, Fields: map[string]string{"@message": other},
+		})
+		if err != nil || evidence.Model != "" || evidence.Group != "claude-0.5x" || strings.Contains(fmt.Sprintf("%+v", evidence), "private-value") {
+			t.Fatalf("model %.20q: must be recorded as unknown without storing it: model=%q err=%v", model, evidence.Model, err)
+		}
+	}
+	// A broken timestamp-free row is still malformed: only labels are relaxed.
 	if _, err := parser.parse(cloudWatchEvidenceInput{
-		Source: cwSourceWorkerNewAPI, EventID: "bracketed-model", TimestampMS: time.Now().UnixMilli(),
-		Message: other, Fields: map[string]string{"@message": other},
+		Source: cwSourceWorkerNewAPI, EventID: "bad-user", TimestampMS: time.Now().UnixMilli(),
+		Message: "x", Fields: map[string]string{"@message": "invalid token", "user_id": "abc"},
 	}); err == nil {
-		t.Fatal("other bracketed model accepted")
+		t.Fatal("malformed user id accepted")
 	}
 }
