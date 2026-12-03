@@ -17,7 +17,7 @@ func TestTokenForceHistoryFirstWindowTimeoutBacksOffInsteadOfPausing(t *testing.
 		t.Fatalf("an unfinished first window must enter normal backoff, got %v", converted)
 	}
 	other := errors.New("upstream 500")
-	if tokenForceHistoryWindowTooLarge(other) != other {
+	if tokenForceHistoryWindowTooLarge(other) != other { //nolint:errorlint // Identity check: other errors must be returned as the same value, not wrapped.
 		t.Fatal("other errors must be returned unchanged")
 	}
 }

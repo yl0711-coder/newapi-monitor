@@ -34,7 +34,7 @@ func tokenForceHistoryWindowTooLarge(err error) error {
 	if !isUpstreamLocalQueueTimeout(err) {
 		return err
 	}
-	return fmt.Errorf("TokenForce 历史窗口在一轮时限内未能读完，按失败退避后重试: %v", err)
+	return fmt.Errorf("TokenForce 历史窗口在一轮时限内未能读完，按失败退避后重试: %v", err) //nolint:errorlint // %w would keep the local queue timeout matchable and rebook it as a 10 s pause.
 }
 
 // syncTokenForceHistoryWindows imports closed one-hour history windows in
