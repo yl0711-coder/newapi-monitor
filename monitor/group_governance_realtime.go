@@ -70,6 +70,18 @@ var ggLegacyCopyEvery = 30 * time.Minute
 
 const ggPublicationMaxBytes = 16 << 20
 
+// ggCheckPublicationBound bounds each part on its own, exactly as
+// ggUnpackPublication reads it (also in v1.18.76/77 binaries, so a rollback can
+// read this row). The old combined check rejected every pass once
+// report+control together passed 16 MiB although each part was still readable
+// (2026-12-03).
+func ggCheckPublicationBound(report, control []byte) error {
+	if len(report) > ggPublicationMaxBytes || len(control) > ggPublicationMaxBytes {
+		return fmt.Errorf("governance publication write: report %d bytes, control %d bytes; a part exceeds 16 MiB bound", len(report), len(control))
+	}
+	return nil
+}
+
 func ggPackPublication(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
@@ -93,7 +105,7 @@ func ggUnpackPublication(packed []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(raw) > ggPublicationMaxBytes {
-		return nil, fmt.Errorf("governance publication exceeds 16 MiB bound")
+		return nil, fmt.Errorf("governance publication read: part exceeds 16 MiB bound")
 	}
 	return raw, nil
 }
@@ -167,7 +179,14 @@ func (m *Monitor) runGroupGovernanceRealtime(ctx context.Context) {
 				slog.Warn("分组治理近期指标延期", "err", err)
 				// Preserve the last publication and its real data cutoff.
 				cctx, cancel := context.WithTimeout(ctx, time.Second)
-				m.recordGroupGovernanceRealtimeDeferral(cctx, time.Now())
+				m.recordGroupGovernanceRealtimeDeferral(cctx, time.Now(), err)
+				cancel()
+			}
+			if ctx.Err() == nil {
+				cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if err := m.pruneGroupGovernanceErrorMinutes(cctx, time.Now()); err != nil && ctx.Err() == nil {
+					slog.Warn("分组治理错误分钟保留清理失败", "err", err)
+				}
 				cancel()
 			}
 			timer.Reset(time.Duration(groupGovernancePolicy().PollSeconds) * time.Second)
@@ -252,8 +271,8 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 	if err != nil {
 		return err
 	}
-	if len(b)+len(c) > ggPublicationMaxBytes {
-		return fmt.Errorf("governance publication exceeds 16 MiB bound")
+	if err := ggCheckPublicationBound(b, c); err != nil {
+		return err
 	}
 	reportGz, err := ggPackPublication(b)
 	if err != nil {
@@ -318,17 +337,43 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 				}
 			}
 		}
-		// This derived error cache is independent of retained request facts.
-		// Bounded deletion never touches unfinished Token or source cursors.
-		return tx.Exec("DELETE FROM group_governance_error_minutes WHERE rowid IN (SELECT rowid FROM group_governance_error_minutes WHERE bucket_ts < ? ORDER BY bucket_ts LIMIT 200)", nowUnix-86400).Error
+		return nil
 	})
+}
+
+// ggErrorMinuteRetentionBatch bounds one retention pass. At the 30-second
+// poll it removes up to 120k rows an hour, well above the current ~8k rows an
+// hour, so a backlog left by failed passes drains instead of growing.
+const ggErrorMinuteRetentionBatch = 1000
+
+// pruneGroupGovernanceErrorMinutes runs on every pass, independent of whether
+// the publication succeeded. It used to run only inside a successful
+// publication, so a failing publication stopped retention entirely.
+// This derived error cache is independent of retained request facts; the
+// bounded deletion never touches unfinished Token or source cursors.
+func (m *Monitor) pruneGroupGovernanceErrorMinutes(ctx context.Context, now time.Time) error {
+	if !m.cfg.GroupGovernanceEnabled || m.storeDB == nil {
+		return nil
+	}
+	return m.storeDB.WithContext(ctx).Exec("DELETE FROM group_governance_error_minutes WHERE rowid IN (SELECT rowid FROM group_governance_error_minutes WHERE bucket_ts < ? ORDER BY bucket_ts LIMIT ?)",
+		now.Unix()-86400, ggErrorMinuteRetentionBatch).Error
 }
 
 // recordGroupGovernanceRealtimeDeferral marks the current publication as not
 // refreshed. It updates the small compressed row when there is one; touching
 // the large plain row would rewrite all of it.
-func (m *Monitor) recordGroupGovernanceRealtimeDeferral(ctx context.Context, now time.Time) {
-	updates := map[string]any{"last_attempt_at": now.Unix(), "last_error": "本轮本地计算未完成；保留上次结果，等待有界重试"}
+func (m *Monitor) recordGroupGovernanceRealtimeDeferral(ctx context.Context, now time.Time, cause error) {
+	message := "本轮本地计算未完成；保留上次结果，等待有界重试"
+	if cause != nil {
+		// Keep the real cause visible: a cap that fails every pass is not a
+		// transient delay. Bounded so a long driver error cannot bloat the row.
+		detail := []rune(cause.Error())
+		if len(detail) > 300 {
+			detail = append(detail[:300], '…')
+		}
+		message += "（原因：" + string(detail) + "）"
+	}
+	updates := map[string]any{"last_attempt_at": now.Unix(), "last_error": message}
 	res := m.storeDB.WithContext(ctx).Model(&GroupGovernanceRealtimePublication{}).Where("id=?", 1).Updates(updates)
 	if res.Error == nil && res.RowsAffected == 0 {
 		m.storeDB.WithContext(ctx).Model(&GroupGovernanceRealtimeState{}).Where("id=?", 1).Updates(updates)

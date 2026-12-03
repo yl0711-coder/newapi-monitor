@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -182,7 +183,7 @@ func TestGroupGovernanceRealtimePlainCopyCadence(t *testing.T) {
 	}
 	// A deferral is recorded on the small row, not the large plain row.
 	plainBefore := ggPlainRow(t, m)
-	m.recordGroupGovernanceRealtimeDeferral(context.Background(), later.Add(2*time.Minute))
+	m.recordGroupGovernanceRealtimeDeferral(context.Background(), later.Add(2*time.Minute), errors.New("fixture cause"))
 	if p := ggPlainRow(t, m); p.LastAttemptAt != plainBefore.LastAttemptAt || p.LastError != "" {
 		t.Fatal("deferral rewrote the plain row")
 	}
