@@ -685,6 +685,23 @@ func (m *Monitor) acquirePortalExportStorage(maxBytes int64) (string, *portalExp
 	return dir, lease, nil
 }
 
+// portalRewindExportFile prepares a complete, re-authorized export for
+// delivery. Delivery needs only the open handle, so the caller releases the
+// single generation slot right after this: one slow download must not block
+// every other customer's export (and the bill tasks) for up to the delivery
+// budget. The written file still occupies disk, which the next acquire's
+// capacity check sees.
+func portalRewindExportFile(tmp *os.File) (int64, error) {
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
 func (m *Monitor) createPortalExportTempFile(maxBytes int64) (*os.File, *portalExportStorageLease, error) {
 	dir, lease, err := m.acquirePortalExportStorage(maxBytes)
 	if err != nil {
@@ -2106,11 +2123,7 @@ func (m *Monitor) portalLogsExportWithBudgets(c *gin.Context, maxBytes int64, wr
 		c.JSON(http.StatusConflict, gin.H{"error": "成员范围已变化，请重新导出"})
 		return
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "准备下载失败,请稍后重试"})
-		return
-	}
-	info, err := tmp.Stat()
+	size, err := portalRewindExportFile(tmp)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "准备下载失败,请稍后重试"})
 		return
@@ -2118,8 +2131,9 @@ func (m *Monitor) portalLogsExportWithBudgets(c *gin.Context, maxBytes int64, wr
 	if portalExportGenerationStopped(ctx, c) {
 		return
 	}
-	cancelGeneration() // Download only receives the remaining total budget; no database connection is retained.
-	if err := portalSendExport(c, tmp, info.Size(), fname, time.Until(deliveryDeadline)); err != nil {
+	cancelGeneration()     // Download only receives the remaining total budget; no database connection is retained.
+	storageLease.release() // see portalRewindExportFile: the slot is freed before delivery
+	if err := portalSendExport(c, tmp, size, fname, time.Until(deliveryDeadline)); err != nil {
 		slog.Warn("客户端 CSV 发送失败", "gid", gid, "err", err)
 		return
 	}

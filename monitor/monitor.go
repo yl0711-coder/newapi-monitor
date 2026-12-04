@@ -391,8 +391,11 @@ type Monitor struct {
 
 	// 本地 SQLite 是 Monitor 的事实源。完整性、备份与事实同步守护状态只写
 	// 原子值，健康接口读取时不会争用采样/页面查询锁。
-	storeIntegrityCheckedAt      atomic.Int64
-	storeIntegrityOK             atomic.Bool
+	storeIntegrityCheckedAt atomic.Int64
+	storeIntegrityOK        atomic.Bool
+	// 迁移前快照在停机窗口内只做字节复制与哈希，完整 SQLite 校验在服务恢复后补做。
+	pendingSnapshotVerifyMu      sync.Mutex
+	pendingSnapshotVerify        string
 	storeMaintenanceOnce         sync.Once
 	storeBackupMu                sync.Mutex
 	storeBackupLastSuccess       atomic.Int64
@@ -472,62 +475,23 @@ const snapCacheTTL = 15
 // New 创建监控实例:打开本地采样库;若配置了生产 DSN,则连库并校验连通。
 // 不自动启动采样器——需调用 Start 才开始后台采样。
 func New(s Settings) (*Monitor, error) {
-	if err := validateTokenDeliverySettings(s); err != nil {
+	return NewWithContext(context.Background(), s)
+}
+
+// NewWithContext permits cancellation of initialization without retaining the
+// startup context on runtime database handles or starting background workers.
+func NewWithContext(ctx context.Context, s Settings) (*Monitor, error) {
+	if ctx == nil {
+		return nil, errors.New("启动上下文不得为空")
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := validateTokenDetectionSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateTokenMeteringSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateECSArchiveSettings(s); err != nil {
-		return nil, err
-	}
-	ecsPolicies, err := parseECSLogPolicies(s)
+	s, ecsPolicies, err := validateMonitorStartupSettings(s)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(s.UsageFactsStorePath) == "" && storeUsesFile(s.StorePath) {
-		s.UsageFactsStorePath = filepath.Join(filepath.Dir(s.StorePath), "usage-facts.db")
-	}
-	if err := validateUsageFactsSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateUpstreamPricingLedgerSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateUpstreamFundsSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateChannelCostClosureSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateFinanceSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateLocalAuthBypassSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateStabilityProblemSourceSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateCustomerHealthSourceSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateCloudWatchLogsSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateCloudWatchPreRouteSettings(s); err != nil {
-		return nil, err
-	}
-	if err := validateCloudWatchNginxSettings(s); err != nil {
-		return nil, err
-	}
 	credentialSecretConfigured := strings.TrimSpace(s.UpstreamCredentialSecret) != "" || strings.TrimSpace(s.SessionSecret) != ""
-	if err := validateNginxSettings(s); err != nil {
-		return nil, err
-	}
 	if s.SessionSecret == "" {
 		s.SessionSecret = randomSecret() // 未配置则随机生成,重启后需重新登录
 		slog.Warn("未设置 MONITOR_SESSION_SECRET,已临时随机生成;重启后所有登录失效,生产建议固定配置一个长随机串")
@@ -548,28 +512,15 @@ func New(s Settings) (*Monitor, error) {
 		sourceFailureNotify:          make(chan struct{}, 1),
 	}
 	m.processStartedAt.Store(time.Now().Unix())
-	if err := m.openStore(s.StorePath); err != nil {
-		return nil, err
-	}
-	if err := m.validateChannelCostKeyRegistry(); err != nil {
-		return nil, err
-	}
-	if err := m.openTokenStore(); err != nil {
-		// Token storage failure cannot redirect writes or stop shared modules.
-		slog.Error("Token 本地库不可用，已隔离 Token 采集与检测", "err", err)
-	}
-	if err := m.openNginxEvidenceStore(); err != nil {
-		// 证据是旁路增强，不得让主 Monitor、Usage 或分钟聚合因其启动失败。
-		slog.Error("Nginx 请求证据库不可用，已仅关闭 evidence lane", "err", err)
-	}
-	m.probeLocalStores(context.Background())
-	m.sourceLifecycleInitialized.Store(true)
 	initialized := false
 	defer func() {
 		if !initialized {
 			m.Close()
 		}
 	}()
+	if err := m.openStartupStores(ctx); err != nil {
+		return nil, err
+	}
 	// 本机验收必须能在完全没有 NEWAPI_LOG_DSN 的情况下启动。这个模式不是
 	// “连接失败时退回本地”：它是显式隔离，确保页面验收不会意外读线上库。
 	if s.LocalSnapshotOnly {
@@ -587,11 +538,78 @@ func New(s Settings) (*Monitor, error) {
 		initialized = true
 		return m, nil
 	}
-	if err := m.initializeSource(); err != nil {
+	if err := m.initializeSourceWithContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	initialized = true
 	return m, nil
+}
+
+func validateMonitorStartupSettings(s Settings) (Settings, []ECSLogPolicy, error) {
+	for _, validate := range []func(Settings) error{
+		validateTokenDeliverySettings, validateTokenDetectionSettings,
+		validateTokenMeteringSettings, validateECSArchiveSettings,
+	} {
+		if err := validate(s); err != nil {
+			return s, nil, err
+		}
+	}
+	policies, err := parseECSLogPolicies(s)
+	if err != nil {
+		return s, nil, err
+	}
+	// Keep normalization after the original token/ECS validation, not before it.
+	if strings.TrimSpace(s.UsageFactsStorePath) == "" && storeUsesFile(s.StorePath) {
+		s.UsageFactsStorePath = filepath.Join(filepath.Dir(s.StorePath), "usage-facts.db")
+	}
+	// Preserve the existing validation order and optional-module policies.
+	for _, validate := range []func(Settings) error{
+		validateUsageFactsSettings, validateUpstreamPricingLedgerSettings,
+		validateUpstreamFundsSettings, validateChannelCostClosureSettings,
+		validateFinanceSettings, validateLocalAuthBypassSettings,
+		validateStabilityProblemSourceSettings, validateCustomerHealthSourceSettings,
+		validateCloudWatchLogsSettings, validateCloudWatchPreRouteSettings,
+		validateCloudWatchNginxSettings, validateNginxSettings,
+	} {
+		if err := validate(s); err != nil {
+			return s, nil, err
+		}
+	}
+	return s, policies, nil
+}
+
+func (m *Monitor) openStartupStores(ctx context.Context) error {
+	if err := m.openStore(m.cfg.StorePath, ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.validateChannelCostKeyRegistry(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.openTokenStore(); err != nil {
+		slog.Error("Token 本地库不可用，已隔离 Token 采集与检测", "err", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.openNginxEvidenceStore(); err != nil {
+		// Evidence remains optional, with the original degradation policy.
+		slog.Error("Nginx 请求证据库不可用，已仅关闭 evidence lane", "err", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.probeLocalStores(ctx)
+	m.sourceLifecycleInitialized.Store(true)
+	return ctx.Err()
 }
 
 func validateStabilityProblemSourceSettings(s Settings) error {
@@ -844,6 +862,8 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.ctxMu.Unlock()
 	// 告警发送协程须先于任何可能触发告警的后台循环启动。
 	m.startAlertOutbox(ctx)
+	// 只读取已发布的迁移前快照文件，不触碰线上库；延迟启动，避开发布验收期。
+	m.startDeferredSnapshotVerification(ctx)
 	// 备份只读取 Monitor 自己的 SQLite，与是否连接 NewAPI 来源库无关。
 	// 本机验收可用 MONITOR_STORE_BACKUP_ENABLED=false 显式关闭。
 	m.startStoreMaintenance(ctx)
@@ -1161,18 +1181,46 @@ func (m *Monitor) Enabled() bool { return m.prodDB != nil }
 
 // Close 释放来源库、本地两份 SQLite、可选缓存与 HTTP 空闲连接。
 // 独立事实库与主库可能指向同一连接（测试/兼容模式），因此只关闭一次。
+// monitorCloseBudget bounds Close. Compose gives 40 s (stop_grace_period) for
+// the 5 s HTTP shutdown plus Close; keep a margin for the final DB close.
+var monitorCloseBudget = 30 * time.Second
+
+func closeStageContext(deadline time.Time, limit time.Duration) (context.Context, context.CancelFunc) {
+	if d := time.Now().Add(limit); d.Before(deadline) {
+		deadline = d
+	}
+	return context.WithDeadline(context.Background(), deadline)
+}
+
+// waitGroupUntil waits for wg until the deadline. On timeout the waiting
+// goroutine stays until wg finishes; Close only runs once per process.
+func waitGroupUntil(wg *sync.WaitGroup, deadline time.Time) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return waitSourceDoneUntil(done, deadline)
+}
+
 func (m *Monitor) Close() {
 	m.closeOnce.Do(func() {
 		m.shuttingDown.Store(true)
 		close(m.shutdownSignal())
-		billStopCtx, billStopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// One budget for the whole sequence. The stages used to wait one after
+		// another (5+5+unbounded+35+20 s), past the 40 s stop grace that also
+		// covers the 5 s HTTP shutdown before Close; SIGKILL then skipped the
+		// orderly close. A stage that misses the deadline keeps the existing
+		// "leave DB/lease open until the process exits" behavior.
+		deadline := time.Now().Add(monitorCloseBudget)
+		billStopCtx, billStopCancel := closeStageContext(deadline, 5*time.Second)
 		billStopped := m.stopPortalBillTasks(billStopCtx)
 		billStopCancel()
 		if !billStopped {
 			slog.Error("客户账单生成任务未按时退出，保留数据库连接等待进程退出")
 			return
 		}
-		giftStopCtx, giftStopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		giftStopCtx, giftStopCancel := closeStageContext(deadline, 5*time.Second)
 		giftStopped := m.financeGiftTask.shutdown(giftStopCtx)
 		giftStopCancel()
 		if !giftStopped {
@@ -1186,15 +1234,18 @@ func (m *Monitor) Close() {
 			}
 		}
 		m.investigationMu.Unlock()
-		m.investigationWG.Wait()
-		financeStopCtx, financeStopCancel := context.WithTimeout(context.Background(), financeReportBuildTimeout+5*time.Second)
+		if !waitGroupUntil(&m.investigationWG, deadline) {
+			slog.Error("排障调查任务未按时退出，保留数据库连接等待进程退出")
+			return
+		}
+		financeStopCtx, financeStopCancel := closeStageContext(deadline, financeReportBuildTimeout+5*time.Second)
 		financeStopped := m.financeAsyncQueue.shutdown(financeStopCtx)
 		financeStopCancel()
 		if !financeStopped {
 			slog.Error("经营核算任务未按时退出，保留数据库连接等待进程退出")
 			return
 		}
-		if !m.stopAndWaitSource() {
+		if !m.stopAndWaitSourceUntil(deadline) {
 			// 有缺陷的 worker 忽略 cancel 时，不关闭它仍可能读写的
 			// DB/HTTP 对象，也不释放 lease。容器将在 stop grace 内退出，
 			// OS 统一回收；这比在进程尚活时制造跨 epoch/跨实例重叠安全。

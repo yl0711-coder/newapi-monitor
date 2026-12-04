@@ -68,32 +68,38 @@ func TestCloudWatchQuotedModelWindowRecoveryAndReplay(t *testing.T) {
 	if len(rows) != 1 || rows[0].Count != 1 || rows[0].Model != "gpt-example" || rows[0].Reason != "model_not_found" || state.ThroughTs != from+60 || state.LastError != "" {
 		t.Fatal("quoted rejection did not recover idempotently")
 	}
-	// A genuinely unsafe row must still block publication and retain old facts.
+	// An unsafe model label is counted with an unknown model: the window is
+	// published, coverage advances, and the label itself is never stored.
 	message = "Model not found: 'sk-sensitive'"
-	if _, err := m.runCloudWatchPreRouteWindow(context.Background(), &state, from, from+120, from+120); err == nil {
-		t.Fatal("unsafe row published")
+	if _, err := m.runCloudWatchPreRouteWindow(context.Background(), &state, from, from+120, from+120); err != nil {
+		t.Fatalf("unsafe label stalled the window: %v", err)
 	}
 	var persisted CloudWatchPreRouteCursor
 	if err := m.storeDB.First(&persisted, "id = ?", state.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if persisted.ThroughTs != from+60 {
-		t.Fatal("failed parse advanced durable coverage")
+	if persisted.ThroughTs != from+120 {
+		t.Fatal("unsafe label did not advance coverage")
+	}
+	var leaked int64
+	m.storeDB.Model(&RejectionSample{}).Where("model LIKE ?", "%sensitive%").Count(&leaked)
+	if leaked != 0 {
+		t.Fatal("unsafe label was stored")
 	}
 }
 
-func TestCloudWatchQuotedModelStillRejectsUnsafeContent(t *testing.T) {
+func TestCloudWatchQuotedModelRecordsUnsafeContentAsUnknown(t *testing.T) {
 	parser := newCloudWatchParserForTest(t, false)
 	for _, model := range []string{"'gpt-example", "gpt-example'", "'gpt'example'", "'sk-private-value'", "'api_key=value'", "'<script>'", "'" + strings.Repeat("x", 129) + "'"} {
-		_, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, TimestampMS: 1790596745805,
+		evidence, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, TimestampMS: 1790596745805,
 			Message: "Model not found: " + model})
-		if err == nil {
-			t.Fatal("unsafe or unbalanced quoted model accepted")
+		if err != nil || evidence.Model != "" {
+			t.Fatalf("unsafe or unbalanced quoted model must be recorded as unknown: model=%q err=%v", evidence.Model, err)
 		}
 	}
-	_, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, TimestampMS: 1790596745805,
+	evidence, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, TimestampMS: 1790596745805,
 		Fields: map[string]string{"@message": "invalid token", "model": "'gpt-example'"}})
-	if err == nil {
-		t.Fatal("structured field validation unexpectedly relaxed")
+	if err != nil || evidence.Model != "" {
+		t.Fatalf("unsafe structured model must be recorded as unknown: model=%q err=%v", evidence.Model, err)
 	}
 }

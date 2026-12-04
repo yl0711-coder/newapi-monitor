@@ -647,7 +647,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <link rel="stylesheet" href="/stability.css?v=19">
 <link rel="stylesheet" href="/capacity.css?v=3">
 <link rel="stylesheet" href="/group-governance.css?v=2">
-<link rel="stylesheet" href="/usage-logs.css?v=5">
+<link rel="stylesheet" href="/usage-logs.css?v=6">
 <link rel="stylesheet" href="/finance.css?v=15">
 <link rel="stylesheet" href="/model-statistics.css?v=7">
 <link rel="stylesheet" href="/model-frt.css?v=2">
@@ -1234,6 +1234,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
         <label class="cm-upstream-sub2api cm-upstream-sub2-refresh wide" hidden><span>Refresh Token</span><input id="cmUpstreamRefreshToken" type="password" autocomplete="new-password" placeholder="从上游浏览器已登录会话复制"><small>先在上游完成登录，再从浏览器开发者工具 → Application（应用）→ Local Storage → 当前站点复制 refresh_token；Monitor 只通过官方刷新接口验证，输入值不原样保存、不回显</small></label>
         <label class="cm-upstream-tokenforce"><span>组织 ID（orgId）</span><input id="cmUpstreamOrgID" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 123"><small>登录上游 → 浏览器开发者工具 Network → 刷新余额页，在 /api/orgs/数字/balance 中取该数字，或查看 usages 请求的 orgId。不是 tenantId、API Key ID 或令牌名。</small></label>
         <label class="cm-upstream-tokenforce"><span>账面单位（固定 1:1）</span><input id="cmUpstreamUnitPerUSD" type="number" value="1" readonly tabindex="-1"><small>余额与消费按接口账面数值展示；成本仅按倍率配置中的“该主域名的上游充值比例”换算，不额外换汇。美元为平台统一展示口径。</small></label>
+        <label class="cm-upstream-tokenforce wide"><span>API Key（推荐）</span><input id="cmUpstreamTokenForceAPIKey" type="password" autocomplete="new-password" placeholder="组织管理员账号创建的 API Key"><small>使用上游文档中的开放接口（/api/open-apis）读取余额和调用明细，不会过期续期。须由组织管理员账号创建，建议单独建一把只给 Monitor 用，并在上游限制额度。与 Refresh Token 只填其一；留空则保留已保存的凭据。</small></label>
         <label class="cm-upstream-tokenforce wide"><span>Refresh Token</span><input id="cmUpstreamTokenForceRefreshToken" type="password" autocomplete="new-password" placeholder="从上游已登录浏览器会话复制"><small>登录前打开 Network，查看 /api/sys/login/password 或 /api/sys/login/refresh 的响应，复制 refreshToken（不是 accessToken 或模型 API Key）。直接填入这里，不要贴到聊天；优先使用专用只读账号，避免个人浏览器与 Monitor 互相轮换会话。</small></label>
         <section class="cm-upstream-aicodewith wide cm-upstream-key-field">
           <div class="cm-upstream-key-head"><span>AICodeWith API Keys</span><button type="button" id="cmUpstreamAddAPIKey">+添加 Key</button></div>
@@ -1715,7 +1716,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/channel-pricing-observations.js?v=1"></script>
 <script src="/channel-management.js?v=22"></script>
 <script src="/logchain.js?v=20"></script>
-<script src="/usage-logs.js?v=4"></script>
+<script src="/usage-logs.js?v=9"></script>
 <script src="/customer-health.js?v=4"></script>
 <script src="/alerts.js?v=4"></script>
 <script src="/capacity.js?v=2"></script>

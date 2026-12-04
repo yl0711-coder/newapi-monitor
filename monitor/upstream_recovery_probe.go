@@ -104,7 +104,7 @@ func (m *Monitor) probeUpstreamRecovery(ctx context.Context, row ChannelUpstream
 			return errDiagnosticShape
 		}
 	case tokenForceCredential:
-		if cred.AccessToken == "" || cred.ExpiresAt <= now+30 {
+		if !cred.usesOpenAPI() && (cred.AccessToken == "" || cred.ExpiresAt <= now+30) {
 			return errUpstreamProbeRefreshRequired
 		}
 		switch task {

@@ -195,6 +195,9 @@ type Settings struct {
 	UpstreamPricingLedgerEnabled       bool     // MONITOR_UPSTREAM_PRICING_LEDGER_ENABLED，默认 false
 	UpstreamPricingLedgerDomains       []string // MONITOR_UPSTREAM_PRICING_LEDGER_DOMAINS，逗号分隔
 	UpstreamPricingBackfillHoursPerRun int      // MONITOR_UPSTREAM_PRICING_BACKFILL_HOURS_PER_RUN，默认 1，最大 6
+	// NewAPI 上游改用数据看板 /api/data/self 的小时汇总同步消费（逗号分隔域名）。
+	// 只给逐条日志追不上的账户开；请求数含 0 额度调用，不进计价账本。
+	UpstreamNewAPIQuotaDataDomains []string // MONITOR_UPSTREAM_NEWAPI_QUOTA_DATA_DOMAINS
 	// 渠道成本闭环是计价账本之上的独立影子层。第一阶段只消费已经拉取并核验的
 	// NewAPI 小时日志，不增加上游请求、不修改人工倍率，也不改变现有页面/告警口径。
 	ChannelCostClosureEnabled bool     // MONITOR_CHANNEL_COST_CLOSURE_ENABLED，默认 false
@@ -539,6 +542,7 @@ func LoadSettings() Settings {
 		UpstreamPricingLedgerEnabled:             env("MONITOR_UPSTREAM_PRICING_LEDGER_ENABLED", "false") == "true",
 		UpstreamPricingLedgerDomains:             envCSV("MONITOR_UPSTREAM_PRICING_LEDGER_DOMAINS"),
 		UpstreamPricingBackfillHoursPerRun:       envInt("MONITOR_UPSTREAM_PRICING_BACKFILL_HOURS_PER_RUN", 1),
+		UpstreamNewAPIQuotaDataDomains:           envCSV("MONITOR_UPSTREAM_NEWAPI_QUOTA_DATA_DOMAINS"),
 		ChannelCostClosureEnabled:                env("MONITOR_CHANNEL_COST_CLOSURE_ENABLED", "false") == "true",
 		ChannelCostClosureDomains:                envCSV("MONITOR_CHANNEL_COST_CLOSURE_DOMAINS"),
 		ChannelCostHMACKey:                       env("MONITOR_CHANNEL_COST_HMAC_KEY", ""),

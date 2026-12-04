@@ -248,9 +248,12 @@ func TestPortalExportSlowDownloadIsolationAndRecovery(t *testing.T) {
 		t.Fatalf("slow download blocked log page %d", page.Code)
 	}
 	pageTime := time.Since(start)
+	// The generation slot is released once the file is complete, so a slow
+	// download no longer blocks another customer's export (generation itself
+	// stays serialized: TestPortalExportStorageLeaseSerializesAndReleases).
 	other := billGet(otherHandler, otherCookie, "/api/logs/bill/v1?ticket="+otherTicket)
-	if other.Code != 429 {
-		t.Fatalf("global generation limit not respected: %d", other.Code)
+	if other.Code != 200 {
+		t.Fatalf("slow download blocked another customer's export: %d", other.Code)
 	}
 	release.Do(func() { close(w.release) })
 	select {
@@ -259,11 +262,8 @@ func TestPortalExportSlowDownloadIsolationAndRecovery(t *testing.T) {
 		t.Fatal("broken download did not exit")
 	}
 	portalLargeNoStaleFiles(t, m)
-	if retry := billGet(otherHandler, otherCookie, "/api/logs/bill/v1?ticket="+otherTicket); retry.Code != 200 {
-		t.Fatalf("other customer retry failed %d", retry.Code)
-	}
 	if retry := billGet(handler, cookie, "/api/logs/bill/v1?ticket="+ticket); retry.Code != 200 {
 		t.Fatalf("interrupted customer retry failed %d", retry.Code)
 	}
-	t.Logf("log page during blocked download=%s; other export=429; retry after disconnect=PASS", pageTime)
+	t.Logf("log page during blocked download=%s; other export=200; retry after disconnect=PASS", pageTime)
 }

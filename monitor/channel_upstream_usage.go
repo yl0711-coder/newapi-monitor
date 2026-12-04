@@ -268,6 +268,25 @@ func upstreamUsageFailureRetryAt(s Settings, domain string, now int64, failures 
 	return nextUpstreamUsageScheduledAt(s, domain+":"+scheduleKey+":other", now, max(1, failures))
 }
 
+// upstreamUsageRateLimited reports a supplier 429: the account and host are
+// healthy, the supplier only asks for fewer log queries. It must not consume
+// the incident budget, whose last stages wait 30 min/2 h/6 h; Retry-After of a
+// minute or two burned that budget in ~10 minutes and then left the account
+// four to six hours behind (bcai.online, 2026-12-02).
+func upstreamUsageRateLimited(err error) bool {
+	var statusErr *upstreamHTTPError
+	return errors.As(err, &statusErr) && statusErr.Status == http.StatusTooManyRequests
+}
+
+// applyUpstreamUsageRateLimit backs off 2/5/15/30/60 minutes (Retry-After is a
+// lower bound) and keeps the counter below the recovery-probe stage, so a
+// rate-limited account is retried at most hourly but never parked for hours.
+func applyUpstreamUsageRateLimit(failures *int, status *string, next *int64, err error, now int64) {
+	*failures = min(*failures+1, upstreamRecoveryProbeThreshold-1)
+	*status = upstreamStatusError
+	*next = max(upstreamRetryAt(err), now+int64(upstreamUsageRetryDelay(upstreamUsageTransientRetryDelays[:], *failures)/time.Second))
+}
+
 func upstreamUsageOperationTimeout(s Settings) time.Duration {
 	// Leave enough wall-clock budget for a fast upstream to consume the full
 	// guarded request allowance. Slow responses are still bounded by the hard
@@ -421,16 +440,14 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 	if pageNumber < 0 || row.UserID <= 0 {
 		return newAPIUsagePage[tokenForceUsageItem]{}, fmt.Errorf("TokenForce 使用日志查询参数无效")
 	}
-	query := url.Values{}
-	query.Set("orgId", strconv.FormatInt(row.UserID, 10))
-	query.Set("beginTime", time.Unix(from, 0).UTC().Format(time.RFC3339))
-	query.Set("endTime", time.Unix(to, 0).UTC().Format(time.RFC3339))
-	query.Set("page", strconv.Itoa(pageNumber))
-	query.Set("size", strconv.Itoa(upstreamUsagePageSize))
-	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, "/api/usages/detail")+"?"+query.Encode(), map[string]string{
-		"Authorization": "Bearer " + cred.AccessToken,
+	query, path := tokenForceUsageQuery(row, cred, from, to, pageNumber)
+	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, path)+"?"+query.Encode(), map[string]string{
+		"Authorization": "Bearer " + cred.bearer(),
 	}, nil)
 	if err != nil {
+		if cred.usesOpenAPI() {
+			return newAPIUsagePage[tokenForceUsageItem]{}, tokenForceOpenAPIAuthError(err)
+		}
 		var statusErr *upstreamHTTPError
 		if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized || statusErr.Status == http.StatusForbidden) {
 			return newAPIUsagePage[tokenForceUsageItem]{}, &upstreamAuthError{err: err}
@@ -465,6 +482,11 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 	}
 	page := newAPIUsagePage[tokenForceUsageItem]{Items: make([]tokenForceUsageItem, 0, len(data.Content)), Total: int64(total), Fingerprint: fingerprint}
 	for _, raw := range data.Content {
+		if cred.usesOpenAPI() {
+			if orgErr := tokenForceCheckUsageOrg(raw, row.UserID); orgErr != nil {
+				return newAPIUsagePage[tokenForceUsageItem]{}, orgErr
+			}
+		}
 		item, decodeErr := decodeTokenForceUsageItem(raw)
 		if decodeErr != nil {
 			return newAPIUsagePage[tokenForceUsageItem]{}, decodeErr
@@ -472,6 +494,42 @@ func fetchTokenForceUsagePage(ctx context.Context, client *http.Client, row Chan
 		page.Items = append(page.Items, item)
 	}
 	return page, nil
+}
+
+// tokenForceCheckUsageOrg rejects an open-API detail row of another
+// organization. The API key itself carries no org id, so the configured org
+// is otherwise unverified: a key pasted from a different org would silently
+// book that org's spend under this domain. A row without orgId is accepted.
+func tokenForceCheckUsageOrg(raw json.RawMessage, want int64) error {
+	var row struct {
+		OrgID json.RawMessage `json:"orgId"`
+	}
+	if json.Unmarshal(raw, &row) != nil || len(row.OrgID) == 0 || string(row.OrgID) == "null" {
+		return nil
+	}
+	got, err := tokenForceUsageNumber(row.OrgID, "orgId", true)
+	if err != nil || int64(got) != want {
+		return &upstreamAuthError{err: fmt.Errorf("TokenForce API Key 所属组织与配置的组织 ID %d 不一致，请确认 Key 和组织 ID", want)}
+	}
+	return nil
+}
+
+// tokenForceUsageQuery builds the detail query for either mode. The open API
+// (/api/open-apis/usages/detail) is organization-wide for an admin key, takes
+// no orgId and rejects timestamps without milliseconds (HTTP 400).
+func tokenForceUsageQuery(row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pageNumber int) (url.Values, string) {
+	query := url.Values{}
+	path, layout := "/api/usages/detail", time.RFC3339
+	if cred.usesOpenAPI() {
+		path, layout = "/api/open-apis/usages/detail", "2006-01-02T15:04:05.000Z"
+	} else {
+		query.Set("orgId", strconv.FormatInt(row.UserID, 10))
+	}
+	query.Set("beginTime", time.Unix(from, 0).UTC().Format(layout))
+	query.Set("endTime", time.Unix(to, 0).UTC().Format(layout))
+	query.Set("page", strconv.Itoa(pageNumber))
+	query.Set("size", strconv.Itoa(upstreamUsagePageSize))
+	return query, path
 }
 
 func fetchTokenForceUsageItems(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) ([]tokenForceUsageItem, error) {
@@ -573,7 +631,7 @@ func mergeTokenForceUsageItems(items, extra []tokenForceUsageItem) []tokenForceU
 }
 
 func fetchTokenForceUsageWindow(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
-	if cred.AccessToken == "" {
+	if cred.bearer() == "" {
 		return upstreamUsageResult{}, &upstreamAuthError{err: fmt.Errorf("TokenForce 访问令牌为空，请重新连接")}
 	}
 	if to <= from || to-from > 26*3600 {
@@ -707,6 +765,10 @@ func fetchTokenForceUsageWindow(ctx context.Context, client *http.Client, row Ch
 }
 
 func syncTokenForceUsage(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tokenForceCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, tokenForceCredential, error) {
+	if cred.usesOpenAPI() {
+		result, err := fetchTokenForceUsageWindow(ctx, client, row, cred, from, to, pacer)
+		return result, cred, err
+	}
 	refreshed := false
 	if cred.AccessToken == "" || cred.ExpiresAt <= time.Now().Add(2*time.Minute).Unix() {
 		var err error
@@ -836,7 +898,7 @@ func fetchNewAPILogPageWithType[T any](ctx context.Context, client *http.Client,
 	// 上游账户保存的是普通用户访问令牌，只能读取该账户自己的消费日志。
 	// /api/log/ 是管理员全站日志接口，普通用户凭据会得到 403；不得为了同步
 	// 上游账单而要求或保存管理员令牌。
-	body, err := doUpstreamJSON(ctx, client, http.MethodGet, upstreamEndpoint(row.BaseURL, "/api/log/self")+"?"+query.Encode(), headers, nil)
+	body, err := doUpstreamJSON(withUpstreamLogQuery(ctx, row), client, http.MethodGet, upstreamEndpoint(row.BaseURL, "/api/log/self")+"?"+query.Encode(), headers, nil)
 	if err != nil {
 		var statusErr *upstreamHTTPError
 		if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized || statusErr.Status == http.StatusForbidden) {
@@ -1205,7 +1267,8 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 	var first newAPIUsagePage[newAPIUsageItem]
 	firstLoaded := false
 	checkpointVerified := false
-	if hasCheckpoint {
+	deferProbe := slowUpstreamLogPace(ctx, client, row)
+	if hasCheckpoint && !deferProbe {
 		page, err := fetchNewAPIUsagePage(ctx, client, row, cred, from, to, 1, pacer)
 		if err != nil {
 			var exhausted *upstreamUsageRunBudgetExhausted
@@ -1267,7 +1330,7 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 			}
 			return upstreamUsageResult{}, "", false, err
 		}
-		if err := validateNewAPIUsagePage(page, checkpoint.Total, pageNumber, pageCount); err != nil {
+		if err := m.validateNewAPIUsageCheckpointPage(ctx, table, checkpoint, page, pageNumber, pageCount, deferProbe); err != nil {
 			return upstreamUsageResult{}, "", false, err
 		}
 		accumulateNewAPIBackfillPage(&checkpoint, page.Items)
@@ -1296,6 +1359,22 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 		}
 	}
 
+	return newAPIUsageCheckpointResult(row, checkpoint, from, to), "", true, nil
+}
+
+func (m *Monitor) validateNewAPIUsageCheckpointPage(ctx context.Context, table string, checkpoint NewAPIUsageBackfillCheckpoint, page newAPIUsagePage[newAPIUsageItem], pageNumber, pageCount int, deferProbe bool) error {
+	if err := validateNewAPIUsagePage(page, checkpoint.Total, pageNumber, pageCount); err != nil {
+		if deferProbe && page.Total != checkpoint.Total {
+			if deleteErr := m.storeDB.WithContext(ctx).Exec("DELETE FROM "+table+" WHERE domain = ?", checkpoint.Domain).Error; deleteErr != nil {
+				return deleteErr
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func newAPIUsageCheckpointResult(row ChannelUpstreamAccount, checkpoint NewAPIUsageBackfillCheckpoint, from, to int64) upstreamUsageResult {
 	unit := row.BalanceUnit
 	if unit <= 0 {
 		unit = defaultNewAPIQuotaPerUSD
@@ -1305,7 +1384,7 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 		Requests: checkpoint.Requests, Tokens: checkpoint.Tokens, Quota: checkpoint.Quota,
 		CostUSD: checkpoint.Quota / unit, UnitPerUSD: unit, Provider: row.Provider,
 	}
-	return upstreamUsageResult{Hours: []ChannelUpstreamUsageHour{hour}, DataUntil: to, Adapter: upstreamUsageAdapterNewAPILog}, "", true, nil
+	return upstreamUsageResult{Hours: []ChannelUpstreamUsageHour{hour}, DataUntil: to, Adapter: upstreamUsageAdapterNewAPILog}
 }
 
 const (
@@ -1569,6 +1648,9 @@ func (m *Monitor) syncNewAPIUsageBackfillWindow(ctx context.Context, row Channel
 }
 
 func (m *Monitor) syncNewAPIUsage(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
+	if newAPIUsesQuotaData(row) {
+		return fetchNewAPIQuotaDataWindow(ctx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
+	}
 	return fetchNewAPIUsageWindowWithPacer(ctx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
 }
 
@@ -2853,6 +2935,10 @@ func applyUpstreamUsageResult(row *ChannelUpstreamAccount, result upstreamUsageR
 		return
 	}
 	row.UsageLastError = sanitizeUpstreamErrorWithSecrets(err, secrets...)
+	if upstreamUsageRateLimited(err) {
+		applyUpstreamUsageRateLimit(&row.UsageConsecutiveFails, &row.UsageStatus, &row.UsageNextSyncAt, err, now)
+		return
+	}
 	row.UsageConsecutiveFails++
 	var authErr *upstreamAuthError
 	if errors.As(err, &authErr) {
@@ -2998,6 +3084,11 @@ func applyUpstreamUsageBackfillResult(row *ChannelUpstreamAccount, err error, no
 	if !hasSub2PendingCloseout(*row) {
 		row.UsageBackfillProgress = ""
 	}
+	if upstreamUsageRateLimited(err) {
+		historyStatus := upstreamStatusError
+		applyUpstreamUsageRateLimit(&row.UsageBackfillConsecutiveFails, &historyStatus, &row.UsageBackfillNextSyncAt, err, now)
+		return
+	}
 	row.UsageBackfillConsecutiveFails++
 	if upstreamProvenAuthenticationFailure(err) {
 		// Tail and history share one account credential. Once either lane proves
@@ -3085,12 +3176,99 @@ func coupleUpstreamUsageHistoryRetryToTail(row *ChannelUpstreamAccount) {
 	}
 }
 
+func (m *Monitor) persistUpstreamUsageTail(ctx context.Context, row ChannelUpstreamAccount, plan upstreamUsageSyncPlan, result *upstreamUsageResult, now int64) error {
+	publishTo := plan.tailTo
+	if row.Provider == upstreamProviderOrion {
+		publishTo = result.DataUntil // Pending open windows pin their own end.
+	}
+	if err := m.persistUpstreamUsageWindow(ctx, row.Domain, plan.tailFrom, publishTo, result.Hours, now); err != nil {
+		result.DataUntil = 0 // Failed commit must never advance the watermark.
+		return err
+	}
+	return nil
+}
+
+// switchNewAPITailToHourly handles a single-window NewAPI tail that no longer
+// fits one bounded round: the account moves to hourly commits. That is a
+// scheduling decision, not an upstream failure: counting it pushed the next
+// (hourly) attempt behind the failure backoff for hours (xiaoyaoxx.cn,
+// 2026-12-02). Nothing was published; the caller resumes shortly.
+func switchNewAPITailToHourly(row *ChannelUpstreamAccount, err error) bool {
+	if row.Provider != upstreamProviderNewAPI || newAPIUsesQuotaData(*row) || !upstreamUsageRunBudgetWasExhausted(err) {
+		return false
+	}
+	row.UsageTailMode = upstreamUsageTailModeHourly
+	return true
+}
+
+// applyUpstreamUsageTailOutcome records a tail run. A budget switch keeps the
+// watermark, status and failure count exactly as they were; the hourly run
+// moments from now reports the real outcome.
+func (m *Monitor) applyUpstreamUsageTailOutcome(row *ChannelUpstreamAccount, result upstreamUsageResult, err error, yielded, budgetSwitch bool, now int64, secrets ...string) {
+	if budgetSwitch {
+		row.UsageLastAttemptAt = now
+		row.UsageNextSyncAt = now + 15
+		return
+	}
+	m.applyUpstreamUsageTailProgress(row, result, err, yielded, now, secrets...)
+}
+
+func (m *Monitor) applyUpstreamUsageTailProgress(row *ChannelUpstreamAccount, result upstreamUsageResult, err error, yielded bool, now int64, secrets ...string) {
+	if row.Provider == upstreamProviderOrion && yielded {
+		// Durable staging is not a public success: retain the last watermark.
+		row.UsageLastAttemptAt = now
+		row.UsageStatus, row.UsageLastError = upstreamStatusPending, ""
+		row.UsageConsecutiveFails = 0
+	} else {
+		applyUpstreamUsageResult(row, result, err, now, m.cfg, secrets...)
+	}
+	if yielded || (row.Provider == upstreamProviderOrion && err == nil && result.DataUntil < now-60) {
+		row.UsageNextSyncAt = now + 15
+	} else if err != nil {
+		// Couple deadlines, not health counters; history cannot bypass tail.
+		coupleUpstreamUsageHistoryRetryToTail(row)
+	}
+}
+
 func (m *Monitor) syncStoredUpstreamUsage(ctx context.Context, domain string) (ChannelUpstreamAccount, error) {
 	return m.syncStoredUpstreamUsageWithPriority(ctx, domain, false, upstreamUsageLaneAuto)
 }
 
 func (m *Monitor) syncStoredUpstreamUsageLaneBackground(ctx context.Context, domain string, lane upstreamUsageLane) (ChannelUpstreamAccount, error) {
 	return m.syncStoredUpstreamUsageWithPriority(ctx, domain, true, lane)
+}
+
+// saveRotatedUpstreamCredential stores a refreshed Sub2API/TokenForce
+// credential as soon as the refresh returns. The provider has already
+// consumed the previous refresh token; the end-of-run write is skipped when the
+// run is cancelled (release restart, closed admin page), which used to leave
+// only the consumed token and isolate the account. Only the credential columns
+// are written here, and row is updated in memory so a later full-row write
+// keeps the new credential. The write is detached from cancellation and
+// bounded, like the funds path.
+// keepRotatedUpstreamCredential saves updated when the call rotated the
+// credential and passes the call's own result through otherwise.
+func (m *Monitor) keepRotatedUpstreamCredential(ctx context.Context, row *ChannelUpstreamAccount, previous, updated any, result upstreamUsageResult, syncErr error) (upstreamUsageResult, error) {
+	if previous == updated {
+		return result, syncErr
+	}
+	if err := m.saveRotatedUpstreamCredential(ctx, row, updated); err != nil {
+		return upstreamUsageResult{}, err
+	}
+	return result, syncErr
+}
+
+func (m *Monitor) saveRotatedUpstreamCredential(ctx context.Context, row *ChannelUpstreamAccount, credential any) error {
+	sealed, err := m.sealUpstreamCredential(row.Domain, row.Provider, credential)
+	if err != nil {
+		return err
+	}
+	row.Credential, row.CredentialVersion = sealed, upstreamCredentialVersion
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamCredentialLocalWriteTimeout)
+	defer cancel()
+	return m.queuedWriteStore().WithContext(writeCtx).Model(&ChannelUpstreamAccount{}).
+		Where("domain = ? AND provider = ?", row.Domain, row.Provider).
+		Updates(map[string]any{"credential": sealed, "credential_version": upstreamCredentialVersion}).Error
 }
 
 func upstreamUsageLocalCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -3124,6 +3302,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	}
 	now := time.Now().Unix()
 	normalizeLegacyNewAPIBackfillBudgetState(&row, now)
+	selectNewAPIUsageAdapter(m.cfg, &row)
 	if row.Provider != upstreamProviderNewAPI && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderTokenForce && row.Provider != upstreamProviderOpenOx && row.Provider != upstreamProviderOrion && row.Provider != upstreamProviderVolcengine {
 		err := fmt.Errorf("%s 暂未验证公开使用日志接口，未自动读取日志", upstreamProviderName(row.Provider))
 		row.UsageStatus = upstreamStatusUnsupported
@@ -3192,6 +3371,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		adapter := row.UsageAdapter
 		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			result, updated, syncErr := syncSub2APIUsage(callCtx, m.channelUpstreamUsageHTTPClient(), row, current, from, to, pacer, adapter)
+			result, syncErr = m.keepRotatedUpstreamCredential(callCtx, &row, current, updated, result, syncErr)
 			current = updated
 			credential = current
 			secrets = upstreamCredentialSecrets(current)
@@ -3207,6 +3387,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		current := cred
 		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			result, updated, syncErr := syncTokenForceUsage(callCtx, m.channelUpstreamUsageHTTPClient(), row, current, from, to, pacer)
+			result, syncErr = m.keepRotatedUpstreamCredential(callCtx, &row, current, updated, result, syncErr)
 			current = updated
 			credential = current
 			secrets = upstreamCredentialSecrets(current)
@@ -3235,6 +3416,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		}
 	}
 	plan := planUpstreamUsageSyncForLane(row, now, backfillDays, lane)
+	planNewAPIQuotaDataWindows(row, &plan, now)
 	plan, err = m.prioritizeSub2RecentUsage(ctx, row, now, plan)
 	if err == nil {
 		plan, err = m.prioritizeVolcengineSettlement(ctx, row, now, plan)
@@ -3273,6 +3455,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	tailRan := plan.tailTo > plan.tailFrom
 	tailPersisted := false
 	tailYielded := false
+	tailBudgetSwitch := false
 	historyRan := false
 	if tailRan {
 		// NewAPI 先用单窗口查询保持低流量账户每轮只请求一次。仅当水位
@@ -3281,7 +3464,9 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		// 整段失败和增量恢复之间震荡。
 		if probeErr := upstreamProbeBeforeRetry(ctx, m, row, "usage", row.UsageStatus, row.UsageConsecutiveFails); probeErr != nil {
 			err = probeErr
-		} else if newAPICred, ok := credential.(newAPICredential); ok && row.Provider == upstreamProviderNewAPI && newAPITailNeedsIncrementalSync(row, now) {
+		} else if orionCred, ok := credential.(orionCredential); ok && row.Provider == upstreamProviderOrion {
+			result, tailYielded, err = m.syncOrionUsageCheckpoint(ctx, row, orionCred, "tail", plan.tailFrom, plan.tailTo, pacer)
+		} else if newAPICred, ok := credential.(newAPICredential); ok && row.Provider == upstreamProviderNewAPI && !newAPIUsesQuotaData(row) && newAPITailNeedsIncrementalSync(row, now) {
 			var enterPaged bool
 			result, tailYielded, enterPaged, err = m.syncNewAPITailIncremental(ctx, row, newAPICred, plan.tailFrom, plan.tailTo, now, pacer)
 			tailPersisted = err == nil
@@ -3295,37 +3480,25 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 				// incremental path reports committed progress with an error.
 				result.DataUntil = 0
 			}
-			if row.Provider == upstreamProviderNewAPI && upstreamUsageRunBudgetWasExhausted(err) {
-				row.UsageTailMode = upstreamUsageTailModeHourly
+			if switchNewAPITailToHourly(&row, err) {
+				err, tailBudgetSwitch = nil, true
 			}
 		}
 		if errors.Is(err, context.Canceled) {
 			return row, err
 		}
 		operationRetryAt = upstreamRetryAt(err)
-		if err == nil && !tailPersisted {
-			if err = m.persistUpstreamUsageWindow(ctx, row.Domain, plan.tailFrom, plan.tailTo, result.Hours, now); err != nil {
-				// Nothing of this window was saved: the watermark must not move.
-				result.DataUntil = 0
-			}
+		if err == nil && !tailPersisted && !tailYielded && !tailBudgetSwitch {
+			err = m.persistUpstreamUsageTail(ctx, row, plan, &result, now)
 		}
 		if errors.Is(err, context.Canceled) {
 			return row, err
 		}
 	}
 	if tailRan {
-		applyUpstreamUsageResult(&row, result, err, now, m.cfg, secrets...)
-		if tailYielded || (row.Provider == upstreamProviderOrion && err == nil && plan.tailTo < now-60) {
-			// The source is healthy and at least one complete hour was committed.
-			// Resume quickly instead of waiting for the normal live-sync interval.
-			row.UsageNextSyncAt = now + 15
-		} else if err != nil {
-			// Couple only the retry deadline, not the health counters: a due
-			// history lane must not reselect this account before tail recovery.
-			coupleUpstreamUsageHistoryRetryToTail(&row)
-		}
+		m.applyUpstreamUsageTailOutcome(&row, result, err, tailYielded, tailBudgetSwitch, now, secrets...)
 	}
-	if err == nil && !tailYielded && plan.backfillTo > plan.backfillFrom &&
+	if err == nil && !tailYielded && !tailBudgetSwitch && plan.backfillTo > plan.backfillFrom &&
 		(pacer.maxRequests <= 0 || pacer.calls < pacer.maxRequests) {
 		historyRan = true
 		if row.Provider == upstreamProviderSub2API && plan.recentOnly {
@@ -3336,7 +3509,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		if probeErr := upstreamProbeBeforeRetry(ctx, m, row, "usage_history", upstreamStatusError, row.UsageBackfillConsecutiveFails); probeErr != nil {
 			applyUpstreamUsageBackfillResult(&row, probeErr, now, m.cfg, secrets...)
 			err = probeErr
-		} else if row.Provider == upstreamProviderNewAPI {
+		} else if row.Provider == upstreamProviderNewAPI && !newAPIUsesQuotaData(row) {
 			cursor := plan.backfillFrom
 			today := cstDayStart(now)
 			for cursor < today {
@@ -3376,6 +3549,11 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 			}
 		} else if row.Provider == upstreamProviderTokenForce {
 			err = m.syncTokenForceHistoryWindows(ctx, &row, plan, now, pacer, syncUsage, &operationRetryAt, func() []string { return secrets })
+			if errors.Is(err, context.Canceled) {
+				return row, err
+			}
+		} else if orionCred, ok := credential.(orionCredential); ok && row.Provider == upstreamProviderOrion {
+			err = m.syncOrionHistoryCheckpoint(ctx, &row, orionCred, plan, now, pacer, &operationRetryAt, secrets...)
 			if errors.Is(err, context.Canceled) {
 				return row, err
 			}

@@ -324,13 +324,17 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	out.Model, ok = cwBusinessLabel(model, 128)
-	if !ok {
-		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+	// Model and group come from the client request (or are masked by NewAPI as
+	// [REDACTED]). A value that is not a safe label (brackets, braces, quotes,
+	// over-long, or secret-like) is recorded as unknown instead of storing it.
+	// It must not mark the whole row malformed: one such row used to fail the
+	// complete hour and stall the lane (2026-12-02, 15 hours). Timestamp,
+	// request ID and user ID are still validated strictly above.
+	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
+		out.Model = ""
 	}
-	out.Group, ok = cwBusinessGroupLabel(group, 64)
-	if !ok {
-		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+	if out.Group, ok = cwBusinessGroupLabel(group, 64); !ok {
+		out.Group = ""
 	}
 	return nil
 }

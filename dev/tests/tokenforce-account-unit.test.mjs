@@ -71,3 +71,33 @@ test('TokenForce save ignores old FX field and clears credentials on failure',as
     assert.equal($('cmUpstreamUsageSync').disabled,false);
   }
 });
+
+test('TokenForce save sends the API key, rejects both credentials and clears the key',async()=>{
+  const run=async(apiKey,refresh)=>{
+    const $=fields(),messages=[];
+    $('cmUpstreamProvider').value='tokenforce';
+    $('cmUpstreamBaseURL').value='https://maas.hainahn.com';
+    $('cmUpstreamOrgID').value='236';
+    $('cmUpstreamTokenForceAPIKey').value=apiKey;
+    $('cmUpstreamTokenForceRefreshToken').value=refresh;
+    $('cmUpstreamEnabled').checked=true;
+    $('cmUpstreamUsageEnabled').checked=true;
+    let sent;
+    const context=vm.createContext({
+      $,cm:{upstreamDomain:{domain:'hainahn.com'},report:{finance:{can_edit:true}}},
+      resetUpstreamDiagnostic(){},showUpstreamMessage(text){messages.push(text)},
+      fetch:async(url,options)=>{sent=JSON.parse(options.body);throw Error('local simulated connection failure')},
+    });
+    vm.runInContext(extract('async function saveUpstream()','async function syncUpstreamNow()'),context);
+    await vm.runInContext('saveUpstream()',context);
+    return {$,sent,messages};
+  };
+  const ok=await run('fixture-api-key','');
+  assert.equal(ok.sent.api_key,'fixture-api-key');
+  assert.equal(ok.sent.refresh_token,'');
+  assert.equal(ok.$('cmUpstreamTokenForceAPIKey').value,'');
+  const both=await run('fixture-api-key','fixture-refresh-token');
+  assert.equal(both.sent,undefined);
+  assert.match(both.messages.join(' '),/只填写其中一项/);
+  assert.match(page,/id="cmUpstreamTokenForceAPIKey" type="password"/);
+});

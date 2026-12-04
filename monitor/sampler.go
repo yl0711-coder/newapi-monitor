@@ -44,6 +44,58 @@ func metricMinuteRetentionCutoff(now int64, days int) int64 {
 	return cutoff / 60 * 60
 }
 
+// metricMinuteRetentionHour is the whole-hour minute retention line used by
+// the hour rollup and minute pruning. Hour rollups overwrite whole rows, so a
+// cutoff inside an hour re-summed that hour from its remaining minutes on every
+// maintenance pass and kept only the last ~10 minutes of each hour older than
+// the minute retention (hour_samples, 2026-12-03). Pruning at the hour start
+// keeps at most 59 extra minutes; report lower bounds still use the exact
+// metricMinuteRetentionCutoff.
+func metricMinuteRetentionHour(now int64, days int) int64 {
+	return hourFloor(metricMinuteRetentionCutoff(now, days))
+}
+
+// maintainMinuteRetention rolls minute facts that are about to leave the
+// retention window into hour_samples, then prunes them. Roll up and prune at
+// the same whole hour: an hour's minutes stay until the cutoff passes the next
+// hour, so its last rollup (rows are overwritten) always sees all of them.
+func (m *Monitor) maintainMinuteRetention(now int64) {
+	d := m.cfg.RetentionDays
+	if d <= 0 {
+		return
+	}
+	cutoff := metricMinuteRetentionHour(now, d)
+	// 必须先把即将越过保留线的分钟事实汇总成功，再删除原始数据。
+	// 汇总失败时保留分钟事实供下轮重试，避免维护任务主动制造永久缺口。
+	if err := m.rollupHours(cutoff); err != nil {
+		slog.Warn("小时汇总失败(忽略)", "err", err)
+	} else if n, err := m.pruneOlderThan(cutoff); err != nil {
+		slog.Warn("清理过期采样失败(保留下轮重试)", "err", err)
+	} else if n > 0 {
+		slog.Info("清理过期采样", "rows", n)
+	}
+	if n, err := m.pruneRejectionsOlderThan(cutoff); err == nil && n > 0 {
+		slog.Info("清理过期被拒采样", "rows", n)
+	}
+}
+
+// rollupRecentStability re-sums the last two hours of stability facts from
+// minutes (late logs). Whole hours only: rows are overwritten, so a mid-hour
+// start replaced a complete hour with its last few minutes (2026-12-03).
+func (m *Monitor) rollupRecentStability(now int64) {
+	since := hourFloor(now - 2*3600)
+	if err := m.rollupStabilityHours(since); err != nil {
+		slog.Warn("稳定性维度汇总失败(忽略,不影响原监控)", "err", err)
+	}
+	if err := m.rollupStabilityRejections(since); err != nil {
+		slog.Warn("稳定性拒绝汇总失败(忽略,不影响原监控)", "err", err)
+	}
+}
+
+func hourFloor(ts int64) int64 { return ts - ts%3600 }
+
+func hourCeil(ts int64) int64 { return hourFloor(ts + 3599) }
+
 type metricRangeSampler func(context.Context, int64, int64) (int, error)
 type tokenRangeSampler func(context.Context, int64, int64) error
 
@@ -138,14 +190,16 @@ func (m *Monitor) startSampler(ctx context.Context) {
 				slog.Warn("token 维度启动缺口补齐失败(忽略,不影响主监控)", "err", err)
 			}
 		}
-		if err := m.rollupHours(metricMinuteRetentionCutoff(time.Now().Unix(), m.cfg.RetentionDays)); err != nil {
+		if err := m.rollupHours(metricMinuteRetentionHour(time.Now().Unix(), m.cfg.RetentionDays)); err != nil {
 			slog.Warn("启动小时汇总失败(忽略)", "err", err)
 		}
 	}
 	// 稳定性历史表只从已经存在的本地分钟桶生成。即使关闭了生产历史回填，
 	// 也把本地现有留存转成长期维度表；不会因此多查一次生产库。
 	if m.cfg.StabilityEnabled {
-		since := time.Now().Unix() - int64(m.cfg.RetentionDays)*86400
+		// The oldest retained hour may already be partly pruned; start at the
+		// next whole hour so a partial re-sum never overwrites a complete row.
+		since := hourCeil(time.Now().Unix() - int64(m.cfg.RetentionDays)*86400)
 		if err := m.rollupStabilityHours(since); err != nil {
 			slog.Warn("启动稳定性维度汇总失败(忽略,不影响原监控)", "err", err)
 		}
@@ -220,12 +274,7 @@ func (m *Monitor) loop(ctx context.Context, interval time.Duration) {
 				// 稳定性是历史报表而非秒级看板：每 5 分钟重算最近两小时已足够
 				// 覆盖迟到日志，同时避免每分钟重复扫描本地维度表。
 				if mainSampleOK && now >= nextStabilityRollup {
-					if err := m.rollupStabilityHours(now - 2*3600); err != nil {
-						slog.Warn("稳定性维度汇总失败(忽略,不影响原监控)", "err", err)
-					}
-					if err := m.rollupStabilityRejections(now - 2*3600); err != nil {
-						slog.Warn("稳定性拒绝汇总失败(忽略,不影响原监控)", "err", err)
-					}
+					m.rollupRecentStability(now)
 					nextStabilityRollup = now + 300
 				}
 				problemEvery := stabilityProblemIntervalSeconds(m.cfg.StabilityProblemSampleSec)
@@ -265,21 +314,7 @@ func (m *Monitor) loop(ctx context.Context, interval time.Duration) {
 				continue
 			}
 			if ticks%(int(600/interval.Seconds())+1) == 0 {
-				if d := m.cfg.RetentionDays; d > 0 {
-					cutoff := metricMinuteRetentionCutoff(now, d)
-					// 必须先把即将越过保留线的分钟事实汇总成功，再删除原始数据。
-					// 汇总失败时保留分钟事实供下轮重试，避免维护任务主动制造永久缺口。
-					if err := m.rollupHours(cutoff); err != nil {
-						slog.Warn("小时汇总失败(忽略)", "err", err)
-					} else if n, err := m.pruneOlderThan(cutoff); err != nil {
-						slog.Warn("清理过期采样失败(保留下轮重试)", "err", err)
-					} else if n > 0 {
-						slog.Info("清理过期采样", "rows", n)
-					}
-					if n, err := m.pruneRejectionsOlderThan(cutoff); err == nil && n > 0 {
-						slog.Info("清理过期被拒采样", "rows", n)
-					}
-				}
+				m.maintainMinuteRetention(now)
 				if hd := m.cfg.HourRetentionDays; hd > 0 {
 					if n, err := m.pruneHoursOlderThan(time.Now().Unix() - int64(hd)*86400); err == nil && n > 0 {
 						slog.Info("清理过期小时汇总", "rows", n)
@@ -1273,6 +1308,12 @@ func sampleWindowParseOtherOnce(q string) string { return logsParseOtherOnce(q) 
 // same placeholders. NO_MERGE keeps MySQL from folding the derived table back
 // into the outer query (which would re-inline the parsing).
 func logsParseOtherOnce(q string) string {
+	return logsParseOtherOnceWithColumns(q, logsAggregateSourceColumns)
+}
+
+// columns is a code-owned projection, never a request value. Smaller aggregate
+// shapes must not materialize unrelated wide columns just to reuse JSON parsing.
+func logsParseOtherOnceWithColumns(q, columns string) string {
 	i := strings.Index(q, "\nFROM logs\nWHERE ")
 	j := strings.Index(q, "\nGROUP BY ")
 	if i < 0 || j < i || !logsAggregateHint.MatchString(q[:i]) {
@@ -1284,7 +1325,7 @@ func logsParseOtherOnce(q string) string {
 	outer = outer[:loc[0]] + "MAX_EXECUTION_TIME(" + outer[loc[2]:loc[3]] + ") NO_MERGE(logs) */" + outer[loc[1]:]
 	outer = strings.ReplaceAll(outer, "JSON_VALID(other)", "other_valid")
 	outer = strings.ReplaceAll(outer, "JSON_EXTRACT(other,", "JSON_EXTRACT(other_json,")
-	return outer + "\nFROM (\n  SELECT " + logsAggregateSourceColumns +
+	return outer + "\nFROM (\n  SELECT " + columns +
 		",\n    JSON_VALID(other) AS other_valid,\n    CASE WHEN JSON_VALID(other) THEN JSON_EXTRACT(other,'$') END AS other_json\n  FROM logs\n  " +
 		strings.ReplaceAll(strings.TrimSpace(where), "\n", "\n  ") + "\n) logs" + q[j:]
 }
@@ -1443,11 +1484,11 @@ func (m *Monitor) backfillHoursLocked(ctx context.Context, hours int, metric, hi
 		}
 	}
 	if m.cfg.StabilityEnabled {
-		stabilityFrom := max(hourlyFrom, minuteCutoff)
+		stabilityFrom := hourCeil(max(hourlyFrom, minuteCutoff))
 		if err := m.rollupStabilityHours(stabilityFrom); err != nil {
 			slog.Warn("回填后稳定性维度汇总失败(忽略)", "err", err)
 		}
-		if err := m.rollupStabilityRejections(now - int64(m.cfg.RetentionDays)*86400); err != nil {
+		if err := m.rollupStabilityRejections(hourCeil(now - int64(m.cfg.RetentionDays)*86400)); err != nil {
 			slog.Warn("回填后稳定性拒绝汇总失败(忽略)", "err", err)
 		}
 	}
@@ -1544,6 +1585,11 @@ func (m *Monitor) sampleTokensRangeWithPriority(ctx context.Context, fromTs, toT
 // sampleTokenSQL remains a separate renderable function so tests can lock the
 // server-side execution ceiling as well as the shared classification predicate.
 func sampleTokenSQL() string {
+	return logsParseOtherOnceWithColumns(sampleTokenAggregateSQL(),
+		"created_at, type, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, content")
+}
+
+func sampleTokenAggregateSQL() string {
 	// 判据与 sampleWindow 保持一致(口径必须同源),但按令牌维度不拆明细,控制基数。
 	q := `
 SELECT /*+ MAX_EXECUTION_TIME(8000) */ (created_at DIV 60)*60 AS bucket, token_name,

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -923,54 +922,22 @@ var (
 )
 
 // openStore 打开本地采样库并迁移表结构。
-func (m *Monitor) openStore(path string) error {
-	m.cfg.StorePath = path
-	if m.startupTimer == nil {
-		m.startupTimer = newStartupTimer()
+func (m *Monitor) openStore(path string, startupContext ...context.Context) error {
+	// Compatibility callers retain the original background context. The
+	// startup-only parent is never attached to long-lived GORM handles.
+	ctx, err := storeStartupParent(startupContext)
+	if err != nil {
+		return err
+	}
+	snapshot, err := m.prepareStartupStore(ctx, path)
+	if err != nil {
+		return err
 	}
 	timer := m.startupTimer
-	// A runtime restore publishes two SQLite files separately, guarded by a
-	// durable IN_PROGRESS -> READY -> ACTIVATED protocol. Validate/activate that
-	// pair before the ordinary migration snapshot can mistake a crash-partial
-	// restore for a fresh facts database.
-	if err := m.preflightStoreRestoreActivation(context.Background(), path, m.cfg.UsageFactsStorePath); err != nil {
-		return fmt.Errorf("运行期备份集恢复门禁拒绝启动: %w", err)
-	}
-	// 必须在主库任何 Migrator 探测/AutoMigrate 之前，同时锁定并备份主库与
-	// facts 库。任意一库的 WAL 快照、quick_check、表计数或 manifest 发布
-	// 失败都会在这里终止启动，两库都不会进入迁移。
-	timer.mark("restore_preflight")
-	snapshot, err := m.createPreMigrationSnapshot(context.Background(), path, m.cfg.UsageFactsStorePath, time.Now())
-	timer.mark("pre_migration_snapshot")
 	prechecked := snapshot.checkedPath(path)
-	m.storeIntegrityCheckedAt.Store(time.Now().Unix())
-	m.storeIntegrityOK.Store(err == nil && prechecked)
-	factsPath := strings.TrimSpace(m.cfg.UsageFactsStorePath)
-	factsPrechecked := snapshot.checkedPath(factsPath)
-	if factsPath != "" && !sameStorePath(path, factsPath) {
-		m.usageFactsIntegrityCheckedAt.Store(time.Now().Unix())
-		m.usageFactsIntegrityOK.Store(err == nil && factsPrechecked)
-	}
-	if err != nil {
-		return fmt.Errorf("迁移前双库快照失败，已保留原文件且拒绝执行任何 AutoMigrate: %w", err)
-	}
-	if snapshot.SnapshotDir != "" {
-		if snapshot.Reused {
-			slog.Info("已复核并复用当前 migration plan 的固定迁移前快照", "snapshot", filepath.Base(snapshot.SnapshotDir))
-		} else {
-			slog.Info("迁移前双库快照已校验并原子发布", "snapshot", filepath.Base(snapshot.SnapshotDir))
-		}
-	}
-	// 文件在快照闸门执行时不存在，却在闸门释放后出现，说明仍有另一个
-	// 进程在操作该卷。宁可拒绝启动，也不能迁移一份未进入 manifest 的库。
-	if !prechecked && storeUsesFile(path) {
-		appeared, checkErr := preflightStoreIntegrity(path)
-		if checkErr != nil {
-			return fmt.Errorf("迁移闸门后本地采样库检查失败，拒绝迁移: %w", checkErr)
-		}
-		if appeared {
-			return errors.New("迁移闸门后本地采样库才出现，疑似仍有旧进程运行；拒绝未备份迁移")
-		}
+	factsPrechecked := snapshot.checkedPath(strings.TrimSpace(m.cfg.UsageFactsStorePath))
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// busy_timeout:采样写入与页面读取并发时,等锁而非立刻报 SQLITE_BUSY;WAL:提升读写并发。
 	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=temp_store(2)"
@@ -1028,6 +995,9 @@ func (m *Monitor) openStore(path string) error {
 		return err
 	}
 	timer.mark("main_key_rebuilds")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := db.AutoMigrate(
 		&PortalMonthlyBill{},
 		&PortalMonthlyBillWithdrawal{},
@@ -1039,7 +1009,7 @@ func (m *Monitor) openStore(path string) error {
 		&StabilityHourIngestState{}, &StabilityBackfillJob{},
 		&ChannelFinanceSetting{}, &ChannelSaleGroupRate{}, &ChannelBusinessGroupPolicy{}, &WebsiteGroupCatalog{}, &ChannelDomainCost{}, &ChannelDomainGroupCost{}, &ChannelFinanceChannelCost{}, &ChannelFinanceVersion{},
 		&FinanceInternalAccount{}, &FinanceInternalAccountAudit{}, &FinanceChannelDomainPeriod{},
-		&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{},
+		&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{}, &OrionUsageCheckpoint{}, &OrionUsagePage{},
 		&ChannelUpstreamPricingHourEvidence{}, &ChannelUpstreamPricingHourState{}, &ChannelUpstreamPricingObservedState{}, &ChannelUpstreamPricingChangeEvent{}, &ChannelUpstreamPricingSyncState{}, &ChannelUpstreamPricingPageCheckpoint{}, &AICodeWithPricingCheckpoint{},
 		&ChannelUpstreamCostHourEvidence{}, &ChannelUpstreamCostHourState{}, &ChannelCostPageCheckpoint{}, &ChannelCostSourceBinding{}, &ChannelCostDirtyHour{}, &ChannelCostKeyRegistry{},
 		&ChannelUpstreamTokenConfig{},
@@ -1077,6 +1047,9 @@ func (m *Monitor) openStore(path string) error {
 		}
 	}
 	timer.mark("main_auto_migrate")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := migrateLegacyCustomerHealthTables(db); err != nil {
 		return fmt.Errorf("客户维护名单迁移失败: %w", err)
 	}
@@ -1184,6 +1157,9 @@ func (m *Monitor) openStore(path string) error {
 		return fmt.Errorf("AICodeWith 账面单位迁移失败: %w", err)
 	}
 	timer.mark("main_data_migrations")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	factsErr := m.openUsageFactsStore(m.cfg.UsageFactsStorePath, factsPrechecked)
 	timer.mark("usage_facts_store")
 	if err := factsErr; err != nil {
@@ -1198,6 +1174,9 @@ func (m *Monitor) openStore(path string) error {
 		} else {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	slog.Info("本地采样库就绪", "path", path)
 	openedSuccessfully = true
@@ -1476,14 +1455,41 @@ func (m *Monitor) replaceChannelSnapsAuthoritativeOnce(ctx context.Context, rows
 }
 
 // replaceSelectablePairs 全量替换可选 (分组,模型) 对表(数量不大,清空+批量插简单可靠)。
+// replaceSelectablePairs replaces the table in one transaction, and only when
+// the set changed. It runs every minute; the old delete-then-insert rewrote
+// the whole table each time and, between the two statements, left it empty,
+// which selectableFilter reads as "no filter" (fail-open), so a concurrent
+// report could count unselectable (group, model) pairs.
 func (m *Monitor) replaceSelectablePairs(pairs []SelectablePair) error {
-	if err := m.storeDB.Where("1 = 1").Delete(&SelectablePair{}).Error; err != nil {
-		return err
+	want := make(map[SelectablePair]struct{}, len(pairs))
+	for _, p := range pairs {
+		want[p] = struct{}{}
 	}
-	if len(pairs) == 0 {
-		return nil
-	}
-	return m.storeDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(pairs, 300).Error
+	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+		var have []SelectablePair
+		if err := tx.Find(&have).Error; err != nil {
+			return err
+		}
+		if len(have) == len(want) {
+			same := true
+			for _, p := range have {
+				if _, ok := want[p]; !ok {
+					same = false
+					break
+				}
+			}
+			if same {
+				return nil
+			}
+		}
+		if err := tx.Where("1 = 1").Delete(&SelectablePair{}).Error; err != nil {
+			return err
+		}
+		if len(pairs) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(pairs, 300).Error
+	})
 }
 
 func (m *Monitor) pruneOlderThan(cutoffTs int64) (int64, error) {

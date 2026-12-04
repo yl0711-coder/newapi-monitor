@@ -1894,6 +1894,18 @@ func (m *Monitor) loadFinanceConfiguredAccountCostEvidence(ctx context.Context, 
 	return m.loadFinanceInternalCostEvidence(ctx, scope, configured, false)
 }
 
+// appendUniqueInt appends value once. testPairs has one entry per hour x
+// channel (and per group for non-business rows); only distinct channel IDs may
+// be bound into the IN list, or a long range exceeds SQLite's bound-variable
+// limit ("too many SQL variables").
+func appendUniqueInt(values []int, seen map[int]bool, value int) []int {
+	if seen[value] {
+		return values
+	}
+	seen[value] = true
+	return append(values, value)
+}
+
 func (m *Monitor) loadFinanceInternalCostEvidence(ctx context.Context, scope stabilityScope, configured financeConfiguredInternalEvidence, includeAutomaticTests bool) (financeInternalTestCostEvidence, error) {
 	result := financeInternalTestCostEvidence{
 		ByDomain:        map[string]financeInternalTestCostFact{},
@@ -2034,11 +2046,11 @@ func (m *Monitor) loadFinanceInternalCostEvidence(ctx context.Context, scope sta
 	// economics ledger. Fall back to the channel's own upstream so the event
 	// is charged to that upstream only; an unknown owner would otherwise mark
 	// every upstream, including fully verified ones, as unverified.
-	var unowned []int
+	unowned, seenUnowned := []int(nil), map[int]bool{}
 	for _, test := range testPairs {
 		pair := financeTestPairKey{HourTs: test.HourTs, ChannelID: test.ChannelID}
 		if _, found := domainByPair[pair]; !found {
-			unowned = append(unowned, test.ChannelID)
+			unowned = appendUniqueInt(unowned, seenUnowned, test.ChannelID)
 		}
 	}
 	channelDomain := map[int]string{}
