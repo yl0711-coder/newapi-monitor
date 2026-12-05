@@ -84,7 +84,7 @@ func TestReplicaTokenAndFRTAggregatesParseOnce(t *testing.T) {
 			if strings.Count(tc.optimized, "?") != 2 || !strings.Contains(tc.optimized, "MAX_EXECUTION_TIME(8000) NO_MERGE(logs)") {
 				t.Fatal("time parameters or effective timeout changed")
 			}
-			if strings.Count(tc.optimized, "JSON_VALID(other)") != 2 || strings.Count(tc.optimized, "JSON_EXTRACT(other,") != 1 {
+			if !parsesOtherOnce(tc.optimized) {
 				t.Fatal("raw JSON must only be parsed in the derived projection")
 			}
 			// The giant payload and columns unrelated to each aggregate should

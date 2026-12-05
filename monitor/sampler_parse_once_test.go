@@ -37,7 +37,8 @@ func TestSampleWindowParsesOtherOnce(t *testing.T) {
 		for _, want := range []string{
 			"SELECT /*+ MAX_EXECUTION_TIME(8000) NO_MERGE(logs) */",
 			"JSON_VALID(other) AS other_valid",
-			"CASE WHEN JSON_VALID(other) THEN JSON_EXTRACT(other,'$') END AS other_json",
+			"JSON_TABLE(IF(JSON_VALID(logs.other), logs.other, NULL), '$' COLUMNS(",
+			"INT EXISTS PATH '$.request_path'",
 			"WHERE created_at >= ? AND created_at < ? AND type IN (2,5,6)",
 			"AND NOT (" + channelTestLogPredicateSQL() + ")",
 			"\n) logs\nGROUP BY bucket, channel_id, model_name, grp",
@@ -46,7 +47,7 @@ func TestSampleWindowParsesOtherOnce(t *testing.T) {
 				t.Fatalf("%s: missing %q", v.name, want)
 			}
 		}
-		if strings.Count(q, "JSON_VALID(other)") != 2 || strings.Count(q, "JSON_EXTRACT(other,") != 1 {
+		if !parsesOtherOnce(q) {
 			t.Fatalf("%s: `other` must be validated/parsed only inside the derived table", v.name)
 		}
 		from := strings.Index(q, "\nFROM (")
@@ -57,7 +58,7 @@ func TestSampleWindowParsesOtherOnce(t *testing.T) {
 		if refs := bare.FindAllString(outer, -1); len(refs) != 0 {
 			t.Fatalf("%s: outer aggregation still reads raw other %d times", v.name, len(refs))
 		}
-		if !strings.Contains(outer, "other_valid") || !strings.Contains(outer, "JSON_EXTRACT(other_json,") {
+		if !strings.Contains(outer, "other_c0") || !strings.Contains(q, "NO_MERGE(logs_p)") {
 			t.Fatalf("%s: predicates must read the parsed columns", v.name)
 		}
 		if strings.Contains(q, "\nWHERE created_at >= ? AND created_at < ? AND type IN (2,5,6)\n  AND NOT (") {
@@ -209,14 +210,14 @@ func TestStabilityRangeParsesOtherOnce(t *testing.T) {
 			t.Fatalf("missing %q", want)
 		}
 	}
-	if strings.Count(q, "?") != 2 || strings.Count(q, "JSON_VALID(other)") != 2 || strings.Count(q, "JSON_EXTRACT(other,") != 1 {
+	if strings.Count(q, "?") != 2 || !parsesOtherOnce(q) {
 		t.Fatal("stability range must keep two placeholders and parse other only in the derived table")
 	}
 	if !strings.Contains(stabilityRangeSQLWithMaxExecution(3000), "MAX_EXECUTION_TIME(3000) NO_MERGE(logs) */") {
 		t.Fatal("configured server cap must survive the rewrite")
 	}
-	if strings.Contains(stabilityRangeSQLiteSQLWithMaxExecution(8000), "JSON_EXTRACT(other,'$')") {
-		t.Fatal("SQLite variant must map whole-document extraction to json()")
+	if lite := stabilityRangeSQLiteSQLWithMaxExecution(8000); strings.Contains(lite, "JSON_TABLE") || strings.Contains(lite, "other_j.") {
+		t.Fatal("SQLite variant must map the JSON_TABLE pass to per-path extraction")
 	}
 }
 
@@ -349,4 +350,13 @@ func TestUsageRawFallbackQueriesAreServerCapped(t *testing.T) {
 	if !strings.Contains(usageRawSelect20s, "MAX_EXECUTION_TIME(18000)") || !strings.Contains(usageRawSelect15s, "MAX_EXECUTION_TIME(13000)") {
 		t.Fatal("caps must stay below the 20 s / 15 s client deadlines and the 20 s driver readTimeout")
 	}
+}
+
+// parsesOtherOnce reports whether q validates `other` once and reads every
+// path through a single JSON_TABLE pass in the derived table.
+func parsesOtherOnce(q string) bool {
+	from := strings.Index(q, "\nFROM (")
+	return from > 0 && strings.Count(q, "JSON_VALID(other)") == 1 && strings.Count(q, "JSON_VALID(logs.other)") == 1 &&
+		strings.Count(q, "JSON_TABLE(") == 1 && !strings.Contains(q, "JSON_EXTRACT(other") &&
+		!regexp.MustCompile(`\bother\b`).MatchString(q[:from])
 }
