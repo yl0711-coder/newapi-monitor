@@ -882,8 +882,8 @@ func TestLogChainSourceClauseForcesIndexOnlyWithoutFilter(t *testing.T) {
 	base := logChainScope{FromTs: 100, ToTs: 200, Limit: 50}
 
 	// 无筛选：必须强制。这一格生产上是确定性失败的。
-	if got := mysqlLogChainSourceClause(base, nil); !strings.Contains(got, "FORCE INDEX (idx_created_at_type)") {
-		t.Errorf("无筛选应强制 idx_created_at_type，否则优化器全表扫、LIMIT 无法短路: %s", got)
+	if got := mysqlLogChainSourceClause(base, nil); !strings.Contains(got, "FORCE INDEX (idx_created_at_id_rc26)") {
+		t.Errorf("无筛选应强制 (created_at,id) 索引，否则要读完整个窗口再排序、LIMIT 无法短路: %s", got)
 	}
 
 	// 任一筛选条件都必须让优化器自选。每种单独测——漏一个就会在生产上
@@ -893,7 +893,7 @@ func TestLogChainSourceClauseForcesIndexOnlyWithoutFilter(t *testing.T) {
 		mut   func(*logChainScope)
 		chans []int64
 	}{
-		{"error_only", func(s *logChainScope) { s.ErrorOnly = true }, nil},
+		{"error_only+user", func(s *logChainScope) { s.ErrorOnly = true; s.UserID = 130 }, nil},
 		{"type", func(s *logChainScope) { s.LogType = 2 }, nil},
 		{"anomaly", func(s *logChainScope) { s.Anomaly = anomalyAll }, nil},
 		{"keyword", func(s *logChainScope) { s.Keyword = "kw" }, nil},
@@ -915,6 +915,19 @@ func TestLogChainSourceClauseForcesIndexOnlyWithoutFilter(t *testing.T) {
 				t.Errorf("带 %s 应让优化器自选（实测它选得更好），强制会导致超时: %s", tc.name, got)
 			}
 		})
+	}
+
+	// 只限定稀有类型（错误、充值等）时强制 (created_at,type)：只读该类型的行。
+	for _, mut := range []func(*logChainScope){
+		func(s *logChainScope) { s.ErrorOnly = true },
+		func(s *logChainScope) { s.ErrorOnly = true; s.Keyword = "kw" },
+		func(s *logChainScope) { s.LogType = 3 },
+	} {
+		s := base
+		mut(&s)
+		if got := mysqlLogChainSourceClause(s, nil); got != "logs FORCE INDEX (idx_created_at_type)" {
+			t.Errorf("稀有类型应强制 idx_created_at_type: %+v -> %s", s, got)
+		}
 	}
 
 	// ★ token_name 单独用必须**仍然强制** ★
@@ -991,7 +1004,7 @@ func TestLogChainGuardAndSourceClauseShareOneFilterJudgement(t *testing.T) {
 			s := long
 			tc.mut(&s)
 			guardBlocks := s.guardWideSpanWithoutFilter() != nil
-			forces := strings.Contains(mysqlLogChainSourceClause(s, nil), "FORCE INDEX")
+			forces := strings.Contains(mysqlLogChainSourceClause(s, nil), "idx_created_at_id_rc26")
 			// 闸门拦 ⟺ 无筛选 ⟺ FROM 强制。两者必须同步。
 			if guardBlocks != forces {
 				t.Errorf("判据漂了：闸门拦=%v 而 FROM 强制=%v。"+
