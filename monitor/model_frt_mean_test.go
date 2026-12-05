@@ -162,7 +162,7 @@ func (c modelFRTSQLConn) QueryContext(ctx context.Context, q string, args []driv
 // scalar document; SQLite's json_extract unwraps scalars to plain text, so
 // json() is the JSON-preserving equivalent there.
 func sqliteSourceDialect(q string) string {
-	q = strings.ReplaceAll(q, "JSON_EXTRACT(other,'$')", "json(other)")
+	q = strings.ReplaceAll(logsParseOnceSQLite(q), "JSON_EXTRACT(other,'$')", "json(other)")
 	return strings.ReplaceAll(q, "created_at DIV 60", "created_at / 60")
 }
 func TestModelFRTMeanSourceProjectionPersistenceAndIdempotence(t *testing.T) {
