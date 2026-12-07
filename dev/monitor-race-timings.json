@@ -1867,6 +1867,7 @@
   "TestLogChainEmptyAndFailureStatesAreDistinguished": 1,
   "TestLogChainErrAnomFiltersInSQL": 1,
   "TestLogChainExcludesChannelTestTrafficOnRealRows": 3,
+  "TestLogChainFailureCauseNamesClassWithoutMessage": 2,
   "TestLogChainFaultBillingOnlyIsUnknown": 1,
   "TestLogChainFaultClientGoneUsesRealDistribution": 1,
   "TestLogChainFaultEvidenceDoesNotGuessUpstreamAuthOwner": 1,
