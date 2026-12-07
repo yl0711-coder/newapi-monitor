@@ -390,8 +390,7 @@ func lockPreMigrationSource(ctx context.Context, source *preMigrationSource, tim
 		return fmt.Errorf("迁移前合并 WAL 失败（请先停止旧 Monitor）: %w", err)
 	}
 	if err := timer.snapshotOperation(ctx, "source_write_gate", source.role, func() error {
-		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-		return err
+		return sqliteExecStrict(ctx, conn, "BEGIN IMMEDIATE")
 	}); err != nil {
 		_ = conn.Close()
 		_ = db.Close()

@@ -236,7 +236,7 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 		return err
 	})
 	if err != nil {
-		return err
+		return ggReadBudgetError(parent, ctx, err)
 	}
 	// The transactional reader has no runtime atomics. Carry the actual source
 	// failure separately; a historical finalizer failure is not a live-tail failure.
@@ -460,4 +460,14 @@ func (m *Monitor) applyGroupGovernanceConfig(report *ggRealtimeReport, snapshot 
 			report.Status = "stale"
 		}
 	}
+}
+
+// ggReadBudgetError names an exhausted read budget. When it runs out,
+// database/sql ends the transaction and the next statement only reports
+// "transaction has already been committed or rolled back".
+func ggReadBudgetError(parent, ctx context.Context, err error) error {
+	if ctx.Err() != nil && parent.Err() == nil {
+		return fmt.Errorf("近期指标读取超过 %s 预算: %w", groupGovernanceReadBudget, ctx.Err())
+	}
+	return err
 }

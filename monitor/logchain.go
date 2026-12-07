@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -1521,7 +1522,7 @@ func (m *Monitor) readLogChainPage(ctx context.Context, s logChainScope, q strin
 			slog.Warn("logchain source read failed", "stage", stage, "elapsed_ms", time.Since(started).Milliseconds(),
 				"connection_ms", connectionMS, "execute_ms", executeMS, "receive_ms", receiveMS,
 				"decode_ms", decodeMS, "received_rows", received, "page_rows", s.Limit+1,
-				"deadline", errors.Is(resultErr, context.DeadlineExceeded))
+				"deadline", errors.Is(resultErr, context.DeadlineExceeded), "cause", logChainFailureCause(resultErr))
 		}
 	}()
 	phase := time.Now()
@@ -2262,4 +2263,22 @@ func logChainScopeEcho(s logChainScope) gin.H {
 		h["order"] = "desc"
 	}
 	return h
+}
+
+// logChainFailureCause names why a source page failed without logging the SQL
+// or server message text, which can echo filter values.
+func logChainFailureCause(err error) string {
+	var server *mysql.MySQLError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.As(err, &server):
+		return "mysql_" + strconv.Itoa(int(server.Number))
+	case errors.Is(err, sql.ErrConnDone), errors.Is(err, mysql.ErrInvalidConn):
+		return "connection"
+	default:
+		return "other"
+	}
 }

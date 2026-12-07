@@ -25,8 +25,10 @@ func (m *Monitor) startTokenMeteringMaintenanceAt(ctx context.Context, now func(
 	if m.cfg.LocalSnapshotOnly || m.tokenStore() == nil {
 		return
 	}
-	go m.runTokenMeteringCleanup(ctx, now, time.Duration(m.cfg.tokenProcessingPollSeconds())*time.Second)
-	go func() {
+	m.goSupervised(ctx, "token_cleanup", func(ctx context.Context) {
+		m.runTokenMeteringCleanup(ctx, now, time.Duration(m.cfg.tokenProcessingPollSeconds())*time.Second)
+	})
+	m.goSupervised(ctx, "token_association", func(ctx context.Context) {
 		poll := time.Duration(m.cfg.tokenProcessingPollSeconds()) * time.Second
 		wake := m.ensureTokenAssociationWake()
 		timer := time.NewTimer(0)
@@ -58,13 +60,13 @@ func (m *Monitor) startTokenMeteringMaintenanceAt(ctx context.Context, now func(
 			}
 			timer.Reset(delay)
 		}
-	}()
-	go m.runTokenMeteringMigration(ctx, now)
+	})
+	m.goSupervised(ctx, "token_migration", func(ctx context.Context) { m.runTokenMeteringMigration(ctx, now) })
 	m.startTokenMeteringHealthCounts(ctx)
 	// Detection does not wait for another five-second association pass on
 	// every catch-up turn. It retains its own lease and round budget, and
 	// yields the single writer between small committed batches.
-	go func() {
+	m.goSupervised(ctx, "token_detection", func(ctx context.Context) {
 		poll := time.Duration(m.cfg.tokenProcessingPollSeconds()) * time.Second
 		wake := m.ensureTokenDetectionWake()
 		// Start one detection turn immediately. A retained backlog is already
@@ -106,7 +108,7 @@ func (m *Monitor) startTokenMeteringMaintenanceAt(ctx context.Context, now func(
 			}
 			timer.Reset(delay)
 		}
-	}()
+	})
 }
 
 func (m *Monitor) runTokenMeteringCleanup(ctx context.Context, now func() time.Time, poll time.Duration) {
@@ -219,7 +221,7 @@ func (m *Monitor) startTokenMeteringHealthCounts(ctx context.Context) {
 	if m == nil || m.tokenStore() == nil {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "token_health_counts", func(ctx context.Context) {
 		timer := time.NewTimer(30 * time.Second)
 		defer timer.Stop()
 		schemaReady, rebuilding := false, false
@@ -272,7 +274,7 @@ func (m *Monitor) startTokenMeteringHealthCounts(ctx context.Context) {
 				timer.Reset(100 * time.Millisecond)
 			}
 		}
-	}()
+	})
 }
 
 func (m *Monitor) maintainTokenMeteringHealthCounts(ctx context.Context, rebuilding bool) (bool, error) {

@@ -515,10 +515,10 @@ func (m *Monitor) createLogChainInvestigation(ownerName string, in logChainInves
 		m.investigationWG.Done()
 		return nil, errors.New("排障任务审计写入失败，已拒绝启动")
 	}
-	go func() {
+	m.goGuarded("logchain_investigation", func() {
 		defer m.investigationWG.Done()
 		m.runLogChainInvestigationTask(ctx, task)
-	}()
+	})
 	return &logChainInvestigationResult{
 		OK: true, InvestigationID: id, Status: "queued", Scope: m.investigationScopeView(in), SchemaVersion: in.SchemaVersion,
 		AuditRecorded: true, StartedAt: now.Unix(),
@@ -629,7 +629,7 @@ func (m *Monitor) runLogChainInvestigationTask(parent context.Context, task *log
 // CloudFront 证据。任务条件保留在内存，不把原始 Request ID/IP 写进 SQLite。
 func (m *Monitor) schedulePendingDeliveryRechecks(parent context.Context, task *logChainInvestigationTask) {
 	m.investigationWG.Add(1)
-	go func() {
+	m.goGuarded("logchain_delivery_recheck", func() {
 		defer m.investigationWG.Done()
 		previous := time.Duration(0)
 		rechecks := []time.Duration{5 * time.Minute, 15 * time.Minute, 60 * time.Minute}
@@ -685,7 +685,7 @@ func (m *Monitor) schedulePendingDeliveryRechecks(parent context.Context, task *
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (m *Monitor) getLogChainInvestigation(ownerName, id string) (logChainInvestigationResult, bool) {

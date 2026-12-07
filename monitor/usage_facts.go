@@ -1475,7 +1475,7 @@ func (m *Monitor) startUsageFactsSync(ctx context.Context) {
 	if !m.usageFactsEnabled() {
 		return
 	}
-	go m.superviseUsageFactsSync(ctx)
+	go m.superviseUsageFactsSync(ctx) // background-guard: superviseUsageFactsSync recovers and restarts itself
 }
 
 func (m *Monitor) runUsageFactsSync(ctx context.Context) {

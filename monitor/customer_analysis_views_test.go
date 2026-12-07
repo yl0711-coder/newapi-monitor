@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	analysis "github.com/yl0711-coder/newapi-monitor/internal/customeranalysis"
+	"gorm.io/gorm"
 )
 
 func TestCustomerAnalysisOverviewInvalidOrUnreadyWindowNeverPanics(t *testing.T) {
@@ -140,6 +141,11 @@ func TestCustomerAnalysisQualitySeparatesAttemptsAndMergesMinutePeaks(t *testing
 	if e = m.storeDB.Model(&MetricSample{}).Where("channel_id=1").Updates(map[string]any{"ttft_inf": 0, "ttft_10k": 1, "ttft_max_ms": 9000}).Error; e != nil {
 		t.Fatal(e)
 	}
+	// Finalized minutes are rewritten only through the finalizer, which also
+	// rewrites its state; the projection verdict cache keys on that state.
+	if e := m.storeDB.Model(&MetricFinalizeState{}).Where("id=1").Update("updated_at", gorm.Expr("updated_at+1")).Error; e != nil {
+		t.Fatal(e)
+	}
 	out, e = r.analysisQuality(context.Background(), w)
 	if e != nil || !out.Available || out.FRTAvailable || out.FRTP95 != nil {
 		t.Fatal("FRT corruption hid valid counts or produced an exact latency")
@@ -174,6 +180,11 @@ func TestCustomerAnalysisQualityMissingCoverageIsNotZeroOrWrongCause(t *testing.
 		t.Fatalf("certified empty period mistaken for missing: %+v %v", q, e)
 	}
 	if e := m.storeDB.Create(&MetricSample{BucketTs: day, ChannelID: 2, Failed: 1}).Error; e != nil {
+		t.Fatal(e)
+	}
+	// Finalized minutes are rewritten only through the finalizer, which also
+	// rewrites its state; the projection verdict cache keys on that state.
+	if e := m.storeDB.Model(&MetricFinalizeState{}).Where("id=1").Update("updated_at", gorm.Expr("updated_at+1")).Error; e != nil {
 		t.Fatal(e)
 	}
 	q, e = r.analysisQuality(context.Background(), w)

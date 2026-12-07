@@ -3728,11 +3728,12 @@ func (m *Monitor) runDueUpstreamUsageAccounts(ctx context.Context, rows []Channe
 	next, active, attempted := 0, 0, 0
 	launch := func(row ChannelUpstreamAccount) {
 		active++
-		go func() {
+		go func() { // background-guard: body runs in runGuarded and always sends a result
 			syncCtx, cancel := context.WithTimeout(ctx, upstreamUsageOperationTimeoutForAccount(m.cfg, lane, row.Provider))
 			defer cancel()
-			synced, syncErr := m.syncStoredUpstreamUsageLaneBackground(syncCtx, row.Domain, lane)
-			results <- dueUpstreamUsageResult{row: row, synced: synced, err: syncErr}
+			result := dueUpstreamUsageResult{row: row, err: errBackgroundTaskPanicked}
+			m.runGuarded("upstream_usage_sync", func() { result.synced, result.err = m.syncStoredUpstreamUsageLaneBackground(syncCtx, row.Domain, lane) })
+			results <- result
 		}()
 	}
 	fill := func() {

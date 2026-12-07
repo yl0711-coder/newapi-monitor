@@ -276,6 +276,7 @@ func (m *Monitor) tokenLocalTransactionHeld(ctx context.Context, fn func(*gorm.D
 	entered := false
 	err := db.Connection(func(bound *gorm.DB) (err error) {
 		entered = true
+		discarded := false // set by the rollback defer below, which runs first
 		timing.Connection = time.Since(start)
 		// SQLite's busy handler can sleep for the full configured five seconds
 		// despite a cancelled Go context. Fence the writer at BEGIN IMMEDIATE,
@@ -292,6 +293,9 @@ func (m *Monitor) tokenLocalTransactionHeld(ctx context.Context, fn func(*gorm.D
 				return err
 			}
 			defer func() {
+				if discarded {
+					return
+				}
 				restore, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
 				if _, err := conn.ExecContext(restore, fmt.Sprintf("PRAGMA busy_timeout=%d", previous)); err != nil {
@@ -323,7 +327,8 @@ func (m *Monitor) tokenLocalTransactionHeld(ctx context.Context, fn func(*gorm.D
 		if tx.Error != nil {
 			return errors.Join(tx.Error, ctx.Err())
 		}
-		defer tx.Rollback()
+		finished := false
+		defer func() { discarded = tokenTxDiscarded(tx, finished) }()
 		timing.Stage = "transaction_execute"
 		start = time.Now()
 		err = fn(tx)
@@ -334,6 +339,7 @@ func (m *Monitor) tokenLocalTransactionHeld(ctx context.Context, fn func(*gorm.D
 		timing.Stage = "transaction_commit"
 		start = time.Now()
 		err = tx.Commit().Error
+		finished = err == nil || !(errors.Is(err, sql.ErrTxDone) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 		timing.Commit = time.Since(start)
 		if err == nil {
 			timing.Stage = "complete"
@@ -345,6 +351,23 @@ func (m *Monitor) tokenLocalTransactionHeld(ctx context.Context, fn func(*gorm.D
 		timing.Connection = time.Since(start)
 	}
 	return err
+}
+
+// tokenTxDiscarded rolls the transaction back and reports whether database/sql
+// had already ended it from its own context watcher (Tx.awaitDone). That
+// watcher closes the bound *sql.Conn on another goroutine; using the Conn
+// afterwards races a check-then-lock in database/sql (Conn.grabConn) and can
+// dereference a nil driver connection. Our Rollback sees ErrTxDone exactly
+// when someone else ended a transaction we did not finish ourselves. The
+// SQLite driver has no session resetter, so the watcher discards that
+// connection and there is no busy_timeout left to restore on it.
+func tokenTxDiscarded(tx *gorm.DB, finishedByCaller bool) bool {
+	committer, ok := tx.Statement.ConnPool.(gorm.TxCommitter)
+	if !ok || committer == nil {
+		return false
+	}
+	err := committer.Rollback()
+	return !finishedByCaller && errors.Is(err, sql.ErrTxDone)
 }
 
 func tokenSQLiteBusy(err error) bool {

@@ -292,25 +292,25 @@ func (m *Monitor) persistFinanceReportSnapshotShadowAsync(request financeReportR
 		return
 	}
 	payload = append([]byte(nil), payload...)
-	go func() {
+	m.goGuarded("finance_report_snapshot_write", func() {
 		m.financeSnapshotWriteMu.Lock()
 		defer m.financeSnapshotWriteMu.Unlock()
 		if err := m.persistFinanceReportSnapshotShadow(request.logicalKey(), request.sourceFingerprint, payload, time.Now()); err != nil {
 			slog.Warn("经营核算持久快照影子写入失败，继续使用现有内存缓存", "err", err)
 		}
-	}()
+	})
 }
 
 func (m *Monitor) refreshFinanceReportAsync(request financeReportRequest) {
 	if m.taskContext().Err() != nil || !m.financeReportRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
+	m.goGuarded("finance_report_refresh", func() {
 		defer m.financeReportRefreshRunning.Store(false)
 		ctx, cancel := context.WithTimeout(m.taskContext(), financeReportBuildTimeout)
 		defer cancel()
 		m.refreshFinanceReport(ctx, request)
-	}()
+	})
 }
 
 // A failed refresh never replaces a usable cached report. Keep the failure

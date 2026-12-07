@@ -332,3 +332,17 @@ test('an all-missing heat map shows the retention reason instead of a grey grid'
  assert.doesNotMatch(h.get('caHeat').innerHTML,/ca-heat-cell/);
  assert.equal(h.get('caHeatScale').innerHTML,'');
 });
+
+test('partially verified today shows the cut quality windows and the cut-off note',async()=>{
+ const h=harness(),oldFetch=h.context.fetch,d=bundle(report(80));
+ const cur={from:d.window.from,to:d.window.from+13*3600},base={from:d.baseline_window.from,to:d.baseline_window.from+13*3600};
+ d.quality={available:true,window:cur,attempts:100,success:99,failed:1,anomaly:0,usage_requests:80,frt_available:true,frt_observed:99,frt_p95:{lower_ms:0,upper_ms:500},peak_usage_rpm:10,peak_attempt_rpm:12,peak_tpm:1000};
+ d.baseline_quality={...d.quality,window:base};
+ d.quality_note='请求质量统计至 12-07 13:00（分钟质量记录约 1 小时后核验完成），对照时段截取相同时长';
+ h.context.fetch=async(url,opt)=>url.startsWith('/usage/analysis/details?')?{ok:true,status:200,json:async()=>d}:oldFetch(url,opt);
+ await h.get('usageAnalysisEntry').onclick();
+ const range=h.get('caQualityRange').textContent;
+ assert.match(range,/统计至 12-07 13:00/);
+ assert.doesNotMatch(range,/本期：|对照：/);
+ assert.doesNotMatch(h.get('caQualityCards').innerHTML,/资料不齐|资料不足/);
+});

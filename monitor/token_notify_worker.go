@@ -32,7 +32,7 @@ func (m *Monitor) startTokenDeliveryMaintenance(ctx context.Context) {
 	if m.cfg.LocalSnapshotOnly || m.tokenStore() == nil {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "token_notify", func(ctx context.Context) {
 		timer := time.NewTicker(time.Minute)
 		defer timer.Stop()
 		for {
@@ -50,7 +50,7 @@ func (m *Monitor) startTokenDeliveryMaintenance(ctx context.Context) {
 				slog.Warn("token notification round incomplete")
 			}
 		}
-	}()
+	})
 }
 func (m *Monitor) cleanupTokenDelivery(ctx context.Context, now int64) error {
 	if m.tokenStore() == nil {

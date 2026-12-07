@@ -99,7 +99,7 @@ func (s *portalBillTasks) maintain(period time.Duration) {
 func (s *portalBillTasks) beginClose() {
 	s.closeOnce.Do(func() {
 		close(s.stop)
-		go func() {
+		go func() { // background-guard: only closes the export jobs and channels
 			// Cancel generation immediately, rather than waiting for recovery.
 			s.closeErr = s.jobs.Close()
 			<-s.maintenanceDone

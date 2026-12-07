@@ -103,6 +103,7 @@ func (r *LocalRuntime) start(parent context.Context, background func(context.Con
 				r.active--
 				r.finishLocked()
 			}()
+			defer recoverBackground("monthly_draft_preparation")
 			r.preparation.serve(r.ctx)
 		}()
 	}
@@ -117,11 +118,12 @@ func (r *LocalRuntime) start(parent context.Context, background func(context.Con
 				r.active--
 				r.finishLocked()
 			}()
+			defer recoverBackground("monthly_draft_background")
 			background(r.ctx)
 		}()
 	}
-	go func() {
-		_ = r.worker.Serve(r.ctx)
+	go func() { // background-guard: Serve runs under recoverBackground; the rest only records state
+		func() { defer recoverBackground("monthly_draft_worker"); _ = r.worker.Serve(r.ctx) }()
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		// Unexpected worker exit must also close admission and cancel readers.

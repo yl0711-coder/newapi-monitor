@@ -1086,7 +1086,7 @@ func (m *Monitor) backfillHandler(c *gin.Context) {
 	}
 	startedAt := time.Now().Unix()
 	m.setMetricBackfillStatus(MetricBackfillStatus{Status: "running", Hours: hours, StartedAt: startedAt})
-	go func() {
+	m.goGuarded("metric_backfill", func() {
 		ctx, cancel := context.WithTimeout(m.taskContext(), 6*time.Hour)
 		defer cancel()
 		result, err := m.backfillHoursLocked(ctx, hours, m.sampleRangeLow, m.sampleMetricRangeLow, m.sampleTokensRangeLow, m.rollupHourRange)
@@ -1099,7 +1099,7 @@ func (m *Monitor) backfillHandler(c *gin.Context) {
 			status.Error = fmt.Sprintf("有 %d 个分片或完整性步骤失败，未发布完整覆盖", result.Failed)
 		}
 		m.setMetricBackfillStatus(status)
-	}()
+	})
 	c.JSON(http.StatusAccepted, gin.H{"accepted": true, "job": m.getMetricBackfillStatus()})
 }
 

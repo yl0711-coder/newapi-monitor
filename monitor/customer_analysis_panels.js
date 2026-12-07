@@ -90,7 +90,8 @@ window.createCustomerAnalysisPanels=function(H){
  }
  function renderQuality(){
   const a=details.quality,b=details.baseline_quality,w=details.window,other=details.baseline_window,D=window.customerAnalysisDisplay;
-  $('caQualityRange').textContent='本期 '+stamp(w.from)+' → '+stamp(w.to)+'；对照 '+stamp(other.from)+' → '+stamp(other.to)+'（北京）。'+(!a?.available?'本期：'+(a?.reason||'未取得')+'。':'')+(!b?.available?'对照：'+(b?.reason||'未取得')+'。':'')+(details.quality_note?' '+details.quality_note+'。':'');
+  const qa=a?.window?.to?a.window:w,qb=b?.window?.to?b.window:other;
+  $('caQualityRange').textContent='本期 '+stamp(qa.from)+' → '+stamp(qa.to)+'；对照 '+stamp(qb.from)+' → '+stamp(qb.to)+'（北京）。'+(!a?.available?'本期：'+(a?.reason||'未取得')+'。':'')+(!b?.available?'对照：'+(b?.reason||'未取得')+'。':'')+(details.quality_note?' '+details.quality_note+'。':'');
   const val=(q,key)=>q?.available?q[key]:null,rate=q=>q?.available&&q.attempts>0?(q.failed+q.anomaly)/q.attempts*100:null;
   const colored=(text,x,y,bad=false)=>'<span class="ca-delta '+D.tone(x,y,bad)+'">'+esc(text)+'</span>';
   const p95=q=>!q?.available?'资料不齐':!q.frt_available?'延迟观测未核验':q.frt_observed===0?'无有效观测':!q.frt_p95?'区间未取得':q.frt_p95.upper_ms===null?'>'+q.frt_p95.lower_ms/1000+' 秒':q.frt_p95.lower_ms/1000+'–'+q.frt_p95.upper_ms/1000+' 秒';

@@ -502,13 +502,14 @@ func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Ha
 	return func(c *gin.Context) {
 		gid := c.GetInt64("portalGID")
 		sessionAuthVersion := c.GetInt64("portalAuthVer")
+		started := time.Now()
 		for attempt := 0; attempt < 2; attempt++ {
 			before, err := m.loadPortalUsageAuthorizationSnapshot(c.Request.Context(), gid)
 			if err != nil || before.AuthVersion != sessionAuthVersion {
 				if errors.Is(err, errPortalAuthorizationInvalid) || (err == nil && before.AuthVersion != sessionAuthVersion) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "before", started, err)
 				}
 				return
 			}
@@ -532,7 +533,7 @@ func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Ha
 				if errors.Is(err, errPortalAuthorizationInvalid) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "after", started, err)
 				}
 				return
 			}
@@ -798,7 +799,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	// 限流表 GC:低频粗扫,防长期运行/被刷时缓慢增长。结果缓存自身有容量硬上限，
 	// Redis 键又全部带 TTL，不需要后台全表扫描。
 	m.portalGCOnce.Do(func() {
-		go func() {
+		m.goGuarded("portal_gc", func() {
 			t := time.NewTicker(10 * time.Minute)
 			defer t.Stop()
 			for {
@@ -810,7 +811,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 					return
 				}
 			}
-		}()
+		})
 	})
 
 	r.GET("/echarts.js", func(c *gin.Context) { // 图表库自服务,不走 CDN(客户域名零外链)

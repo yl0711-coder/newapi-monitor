@@ -89,7 +89,7 @@ type syncStatusReadResult[T any] struct {
 
 func launchSyncStatusRead[T any](ctx context.Context, label string, read func(context.Context) (T, error)) <-chan syncStatusReadResult[T] {
 	result := make(chan syncStatusReadResult[T], 1)
-	go func() {
+	go func() { // background-guard: recovers itself and returns an error result
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				result <- syncStatusReadResult[T]{Err: fmt.Errorf("%s状态读取异常", label)}

@@ -612,7 +612,7 @@ func (m *Monitor) serveFRTSumRecompute(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "FRT 回算状态不可写"})
 		return
 	}
-	go func() {
+	m.goGuarded("frt_recompute", func() {
 		defer frtRecomputeRunning.Store(false)
 		defer m.releaseFRTRecomputeLease(context.Background(), owner)
 		ctx, cancel := context.WithTimeout(m.taskContext(), 6*time.Hour)
@@ -620,7 +620,7 @@ func (m *Monitor) serveFRTSumRecompute(c *gin.Context) {
 		if _, err := m.recomputeFRTSumWithOwner(ctx, from, end, owner); err != nil {
 			return
 		}
-	}()
+	})
 	c.JSON(http.StatusAccepted, gin.H{"accepted": true, "task_id": taskID, "reused": reuse, "from_ts": from, "to_ts": end, "hours": hours})
 }
 

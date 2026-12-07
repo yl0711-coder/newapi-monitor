@@ -369,7 +369,7 @@ func (m *Monitor) startDeferredSnapshotVerification(ctx context.Context) {
 	if dir == "" {
 		return
 	}
-	go func() {
+	m.goGuarded("snapshot_verify", func() {
 		select {
 		case <-ctx.Done():
 			m.setPendingSnapshotVerification(dir)
@@ -377,7 +377,7 @@ func (m *Monitor) startDeferredSnapshotVerification(ctx context.Context) {
 		case <-time.After(deferredSnapshotVerifyDelay):
 		}
 		m.verifyDeferredSnapshot(ctx, dir)
-	}()
+	})
 }
 
 func (m *Monitor) verifyDeferredSnapshot(parent context.Context, snapshotDir string) {

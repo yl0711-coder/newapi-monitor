@@ -49,12 +49,12 @@ func (m *Monitor) startUserDirectorySync(ctx context.Context) {
 	if !m.userDirectorySyncing.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
+	m.goGuarded("user_directory_sync", func() {
 		defer m.userDirectorySyncing.Store(false)
 		if err := m.syncUserDirectory(ctx); err != nil {
 			slog.Warn("用户名缓存同步失败(沿用旧值,页面退回只显示 ID)", "err", err)
 		}
-	}()
+	})
 }
 
 // syncUserDirectory 全量刷新用户名缓存。只读 SELECT，一次往返。

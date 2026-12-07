@@ -66,13 +66,14 @@ func (m *Monitor) portalMonthlyAuthorizationGuard(next gin.HandlerFunc) gin.Hand
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
 		gid, version := c.GetInt64("portalGID"), c.GetInt64("portalAuthVer")
+		started := time.Now()
 		for attempt := 0; attempt < 2; attempt++ {
 			before, err := loadMonthlyBillAuthorization(ctx, m.storeDB, gid)
 			if err != nil || before.Group.PortalAuthVer != version || strings.TrimSpace(before.Group.PortalEmail) == "" {
 				if errors.Is(err, errPortalAuthorizationInvalid) || (err == nil && (before.Group.PortalAuthVer != version || strings.TrimSpace(before.Group.PortalEmail) == "")) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "before", started, err)
 				}
 				return
 			}
@@ -93,7 +94,7 @@ func (m *Monitor) portalMonthlyAuthorizationGuard(next gin.HandlerFunc) gin.Hand
 				if errors.Is(err, errPortalAuthorizationInvalid) || (err == nil && (after.Group.PortalAuthVer != version || strings.TrimSpace(after.Group.PortalEmail) == "")) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "after", started, err)
 				}
 				return
 			}

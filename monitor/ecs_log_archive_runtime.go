@@ -51,7 +51,7 @@ func (m *Monitor) startECSArchiveRecovery(parent context.Context) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	go func() {
+	go func() { // background-guard: only waits on shutdown and cancels
 		select {
 		case <-m.shutdownSignal():
 			cancel()

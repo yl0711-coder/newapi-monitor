@@ -157,14 +157,14 @@ func (m *Monitor) startEgressTimeoutWatch(ctx context.Context) {
 	if m == nil || !m.cfg.EgressTimeoutAlertEnabled || m.cloudWatchLogs == nil || !m.cloudWatchLogs.enabled {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "egress_timeout_watch", func(ctx context.Context) {
 		for {
 			if !waitSourceLifecycle(ctx, egressTimeoutPollEvery) {
 				return
 			}
 			m.runEgressTimeoutCheck(ctx, time.Now())
 		}
-	}()
+	})
 }
 
 func (m *Monitor) runEgressTimeoutCheck(ctx context.Context, now time.Time) {

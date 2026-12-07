@@ -1681,17 +1681,34 @@ func (m *Monitor) startStabilityBackfillMaintenance(ctx context.Context) {
 		case <-timer.C:
 			m.repairOneStabilityHour(ctx)
 		}
-		ticker := time.NewTicker(30 * time.Minute)
-		defer ticker.Stop()
+		next := time.NewTimer(nextStabilityRepairDelay(time.Now()))
+		defer next.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-next.C:
 				m.repairOneStabilityHour(ctx)
+				next.Reset(nextStabilityRepairDelay(time.Now()))
 			}
 		}
 	})
+}
+
+// An hour is finalized at the top of the following hour (one hour after it
+// ends). A fixed 30-minute ticker left each new hour missing for up to half an
+// hour, so /ready reported stability_coverage_incomplete on a regular cycle
+// with no data actually lost. Repairs now run at :02 and :32: still two
+// single-hour source reads per hour, but a new hour is filled two minutes
+// after it becomes due.
+func nextStabilityRepairDelay(now time.Time) time.Duration {
+	hour := now.Truncate(time.Hour)
+	for _, at := range []time.Time{hour.Add(2 * time.Minute), hour.Add(32 * time.Minute), hour.Add(62 * time.Minute)} {
+		if at.After(now) {
+			return at.Sub(now)
+		}
+	}
+	return time.Hour
 }
 
 func (m *Monitor) startStabilityBackfillHandler(c *gin.Context) {

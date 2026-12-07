@@ -69,7 +69,7 @@ func (m *Monitor) startAlertOutbox(ctx context.Context) {
 	}
 	o := &alertOutbox{queue: make(chan alertDelivery, alertOutboxSize), pending: map[string]bool{}}
 	m.alerts = o
-	go func() {
+	m.goSupervised(ctx, "alert_outbox", func(ctx context.Context) {
 		for {
 			select {
 			case <-ctx.Done():
@@ -79,8 +79,8 @@ func (m *Monitor) startAlertOutbox(ctx context.Context) {
 				o.setPending(d.kind, d.target, false)
 			}
 		}
-	}()
-	go m.runSamplerWatchdog(ctx)
+	})
+	m.goSupervised(ctx, "sampler_watchdog", m.runSamplerWatchdog)
 }
 
 // enqueueAlert hands a message to the delivery goroutine. A full queue (SMTP

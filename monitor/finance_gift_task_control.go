@@ -80,7 +80,7 @@ func (q *financeGiftTaskControl) start(expected financeGiftTaskView, run func(co
 	q.view = financeGiftTaskView{Instance: q.view.Instance, Revision: q.view.Revision + 1, TaskID: expected.TaskID,
 		RequestID: expected.RequestID, Status: "running", StartedAt: time.Now().Unix()}
 	done := q.done
-	go func() {
+	go func() { // background-guard: task runs in runFinanceGiftTaskSafely; the rest only records status
 		status, err := runFinanceGiftTaskSafely(ctx, run)
 		contextErr := ctx.Err()
 		cancel()
