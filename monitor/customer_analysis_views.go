@@ -645,3 +645,28 @@ func analysisAddCounter(dst *int64, value int64) bool {
 	*dst += value
 	return true
 }
+
+// registerUsageReportRoutes registers the usage page's read-only reports and
+// the customer analysis page. Handler chains are unchanged from the original
+// RegisterRoutes block; analysis reads share its timing diagnostics and
+// serving-snapshot authorization.
+func (m *Monitor) registerUsageReportRoutes(r *gin.Engine, reports *gin.RouterGroup) {
+	reports.GET("/usage/users", m.listTrackedUsers)                                                                                 // 用户用量:被盯名单(含分组)
+	reports.GET("/usage/groups", m.listGroups)                                                                                      // 用户用量:客户分组列表
+	reports.GET("/usage/followups", m.usageReadTimingDiagnostic("followups", m.usageAggregateAuthorizationGuard(m.serveFollowUps))) // 用户用量:待跟进清单
+	reports.GET("/usage/followups/log", m.listFollowLogs)                                                                           // 用户用量:某客户跟进记录
+	reports.GET("/usage/settings", m.getUsageSettings)                                                                              // 用户用量:跟进阈值(读)
+	reports.GET("/usage/matrix", m.usageReadTimingDiagnostic("matrix", m.usageAggregateAuthorizationGuard(m.serveUsageMatrix)))     // 用户用量:列表页矩阵(前端渲染 行=用户×列=日期,格=当日费用)
+	reports.GET("/usage/stats", m.usageReadTimingDiagnostic("stats", m.usageAggregateAuthorizationGuard(m.serveUsageStats)))        // 用户用量:单用户详情聚合(每日/分组/模型/费用)
+	r.GET("/customer-analysis.js", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-cache")
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", customerAnalysisBundle)
+	})
+	r.GET("/customer-analysis.css", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-cache")
+		c.Data(http.StatusOK, "text/css; charset=utf-8", customerAnalysisCSS)
+	})
+	reports.GET("/usage/analysis", m.usageReadTimingDiagnostic("analysis", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysis)))
+	reports.GET("/usage/analysis/overview", m.usageReadTimingDiagnostic("analysis-overview", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysisOverview)))
+	reports.GET("/usage/analysis/details", m.usageReadTimingDiagnostic("analysis-details", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysisDetails)))
+}
