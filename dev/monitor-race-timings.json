@@ -4014,6 +4014,8 @@
   "TestUsageLogsHistoricalOtherNullAndMalformedAdmin": 1,
   "TestUsageLogsKillUsesDedicatedPool": 1,
   "TestUsageLogsListFiltersOrderPagingAndChannelNames": 2,
+  "TestUsageLogsMySQLNameSpanMatchesNativeRows": 2,
+  "TestUsageLogsNameSpanPlanScope": 2,
   "TestUsageLogsPageStrategiesRemainEquivalentAcrossScopes": 7,
   "TestUsageLogsQueryErrorsKeepCancellationAndServerTimeoutDistinct": 1,
   "TestUsageLogsQueuedCancellationStormKeepsListCapacity": 1,

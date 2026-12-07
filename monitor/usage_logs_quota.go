@@ -45,6 +45,9 @@ func usageLogsAggregateSpanSQL(f usageLogFilter, where *usageLogWhere, expressio
 }
 
 func (m *Monitor) queryUsageLogsQuota(ctx context.Context, db usageLogsQuerier, f usageLogFilter, where *usageLogWhere) (int64, error) {
+	if quota, handled, err := m.queryUsageLogsNameSpan(ctx, db, f, where, "COALESCE(SUM(quota),0)"); handled {
+		return quota, err
+	}
 	if !m.usageLogsMySQL() || !usageLogsUseQuotaSpan(f) {
 		return m.queryUsageLogsQuotaLegacy(ctx, db, f, where)
 	}
@@ -124,6 +127,8 @@ func (m *Monitor) queryUsageLogsCount(ctx context.Context, db usageLogsQuerier, 
 		if count.Valid {
 			return count.Int64, nil
 		}
+	} else if count, handled, err := m.queryUsageLogsNameSpan(ctx, db, f, where, "COUNT(*)"); handled {
+		return count, err
 	}
 	var count int64
 	err := db.QueryRowContext(ctx, usageLogsSelect+"COUNT(*) FROM logs"+where.sql(), where.args...).Scan(&count)
