@@ -502,13 +502,14 @@ func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Ha
 	return func(c *gin.Context) {
 		gid := c.GetInt64("portalGID")
 		sessionAuthVersion := c.GetInt64("portalAuthVer")
+		started := time.Now()
 		for attempt := 0; attempt < 2; attempt++ {
 			before, err := m.loadPortalUsageAuthorizationSnapshot(c.Request.Context(), gid)
 			if err != nil || before.AuthVersion != sessionAuthVersion {
 				if errors.Is(err, errPortalAuthorizationInvalid) || (err == nil && before.AuthVersion != sessionAuthVersion) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "before", started, err)
 				}
 				return
 			}
@@ -532,7 +533,7 @@ func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Ha
 				if errors.Is(err, errPortalAuthorizationInvalid) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 				} else {
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "成员权限状态暂不可用，请稍后重试"})
+					portalAuthorizationUnavailable(c, "after", started, err)
 				}
 				return
 			}
