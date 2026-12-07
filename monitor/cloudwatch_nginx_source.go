@@ -926,7 +926,7 @@ func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 	if m == nil || !m.cfg.CloudWatchNginxEnabled || m.storeDB == nil || m.cloudWatchLogs == nil || !m.cloudWatchLogs.enabled {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "cloudwatch_nginx", func(ctx context.Context) {
 		m.cloudWatchNginxRunning.Store(true)
 		defer m.cloudWatchNginxRunning.Store(false)
 		state, ok := m.loadCloudWatchNginxCursorWithRetry(ctx)
@@ -1039,5 +1039,5 @@ func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 				return
 			}
 		}
-	}()
+	})
 }

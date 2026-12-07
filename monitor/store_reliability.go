@@ -156,7 +156,7 @@ func (m *Monitor) triggerManualStoreBackup() bool {
 	if (!mainEnabled && !factsEnabled) || !m.storeManualBackupRunning.CompareAndSwap(false, true) {
 		return false
 	}
-	go func() {
+	m.goGuarded("manual_backup", func() {
 		defer m.storeManualBackupRunning.Store(false)
 		ctx := m.taskContext()
 		now := time.Now()
@@ -167,7 +167,7 @@ func (m *Monitor) triggerManualStoreBackup() bool {
 			}
 			slog.Error("手动 Monitor 双库成套备份失败", "err", err)
 		}
-	}()
+	})
 	return true
 }
 
@@ -299,13 +299,15 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 		return
 	}
 	if at, ok := storeBackupDailyAt(m.cfg.StoreBackupDailyAt); ok {
-		m.storeMaintenanceOnce.Do(func() { go m.runDailyStoreBackups(ctx, at, mainEnabled, factsEnabled) })
+		m.storeMaintenanceOnce.Do(func() {
+			m.goSupervised(ctx, "daily_store_backup", func(ctx context.Context) { m.runDailyStoreBackups(ctx, at, mainEnabled, factsEnabled) })
+		})
 		return
 	} else if m.cfg.StoreBackupDailyAt != "" {
 		slog.Warn("MONITOR_STORE_BACKUP_DAILY_AT 格式无效（应为 HH:MM，UTC），改用按间隔备份", "value", m.cfg.StoreBackupDailyAt)
 	}
 	m.storeMaintenanceOnce.Do(func() {
-		go func() {
+		m.goSupervised(ctx, "store_maintenance", func(ctx context.Context) {
 			initial := time.NewTimer(5 * time.Minute)
 			defer initial.Stop()
 			select {
@@ -376,7 +378,7 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 				case <-timer.C:
 				}
 			}
-		}()
+		})
 	})
 }
 

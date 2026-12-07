@@ -613,13 +613,22 @@ type sourceEpochGroup struct {
 	mu     sync.Mutex
 	sealed bool
 	wg     sync.WaitGroup
+	// A panicking worker ends the whole epoch: the supervisor drains every
+	// worker and starts a fresh epoch, so a worker that spawned its own loops
+	// is never restarted beside its earlier children.
+	monitor *Monitor
+	cancel  context.CancelFunc
 }
 
 type sourceEpochContextKey struct{}
 
 func newSourceEpoch(parent context.Context) (context.Context, context.CancelFunc, *sourceEpochGroup) {
+	return (*Monitor)(nil).newSourceEpoch(parent)
+}
+
+func (m *Monitor) newSourceEpoch(parent context.Context) (context.Context, context.CancelFunc, *sourceEpochGroup) {
 	ctx, cancel := context.WithCancel(parent)
-	group := &sourceEpochGroup{}
+	group := &sourceEpochGroup{monitor: m, cancel: cancel}
 	ctx = context.WithValue(ctx, sourceEpochContextKey{}, group)
 	return ctx, cancel, group
 }
@@ -632,9 +641,16 @@ func (g *sourceEpochGroup) Go(ctx context.Context, fn func(context.Context)) boo
 	}
 	g.wg.Add(1)
 	g.mu.Unlock()
-	go func() {
+	go func() { // background-guard: worker runs in runGuarded and ends the epoch on panic
 		defer g.wg.Done()
-		fn(ctx)
+		if g.monitor == nil {
+			fn(ctx)
+			return
+		}
+		if g.monitor.runGuarded("source_epoch_worker", func() { fn(ctx) }) {
+			slog.Error("来源任务异常，结束本轮来源 epoch 并按退避重新启动")
+			g.cancel()
+		}
 	}()
 	return true
 }
@@ -645,7 +661,7 @@ func goSourceEpoch(ctx context.Context, fn func(context.Context)) bool {
 	}
 	group, _ := ctx.Value(sourceEpochContextKey{}).(*sourceEpochGroup)
 	if group == nil {
-		go fn(ctx)
+		go fn(ctx) // background-guard: no epoch exists only in tests
 		return true
 	}
 	return group.Go(ctx, fn)
@@ -656,7 +672,7 @@ func (g *sourceEpochGroup) SealAndWait(timeout time.Duration) (bool, <-chan stru
 	g.sealed = true
 	g.mu.Unlock()
 	done := make(chan struct{})
-	go func() {
+	go func() { // background-guard: only waits on a WaitGroup
 		g.wg.Wait()
 		close(done)
 	}()
@@ -769,9 +785,10 @@ func (m *Monitor) startSourceSupervisor(parent context.Context) {
 		m.sourceSupervisorCancel = cancel
 		m.sourceSupervisorDone = done
 		m.sourceSupervisorCancelMu.Unlock()
-		go func() {
+		go func() { // background-guard: supervisor runs in runGuarded
 			defer close(done)
-			m.superviseSource(ctx)
+			// Guard only: restarting here could start a second epoch beside a live one.
+			m.runGuarded("source_supervisor", func() { m.superviseSource(ctx) })
 		}()
 	})
 }
@@ -899,7 +916,7 @@ func (m *Monitor) superviseSource(ctx context.Context) {
 		m.sourceLeaseHeld.Store(m.cfg.sourceLeaseIsRequired())
 		m.setSourceState(sourceStateReady)
 		m.sourceNextRetryAt.Store(0)
-		epochCtx, epochCancel, group := newSourceEpoch(ctx)
+		epochCtx, epochCancel, group := m.newSourceEpoch(ctx)
 		m.sourceReadLastSuccess.Store(nil)
 		m.setSourceEpochContext(epochCtx)
 		m.sourceWorkerRunning.Store(true)
@@ -1213,7 +1230,7 @@ func (m *Monitor) probeLocalOperationalState(parent context.Context, now int64) 
 
 func (m *Monitor) startLocalStoreProbe(ctx context.Context) {
 	m.localProbeOnce.Do(func() {
-		go func() {
+		m.goSupervised(ctx, "local_store_probe", func(ctx context.Context) {
 			m.probeLocalStores(ctx)
 			ticker := time.NewTicker(m.localProbeEvery())
 			defer ticker.Stop()
@@ -1225,7 +1242,7 @@ func (m *Monitor) startLocalStoreProbe(ctx context.Context) {
 					m.probeLocalStores(ctx)
 				}
 			}
-		}()
+		})
 	})
 }
 
@@ -1779,9 +1796,7 @@ func (m *Monitor) readyStatus(now time.Time) (readyStatusResponse, int) {
 			response.DegradedReasons = appendReason(response.DegradedReasons, "backup_set_stale")
 		}
 	}
-	if m.usageCache != nil && m.usageCache.remote != nil && m.usageCache.remoteBackoffUntil.Load() > now.UnixNano() {
-		response.DegradedReasons = appendReason(response.DegradedReasons, "redis_degraded")
-	}
+	response.DegradedReasons = m.appendRuntimeReadyReasons(response.DegradedReasons, now)
 	if len(response.DegradedReasons) > 0 {
 		response.Status = "degraded"
 	}

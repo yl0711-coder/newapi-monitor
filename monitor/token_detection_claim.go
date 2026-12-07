@@ -62,17 +62,20 @@ func (m *Monitor) prepareTokenDetectionBatch(ctx context.Context, jobs []TokenMe
 	var wg sync.WaitGroup
 	for worker := 0; worker < min(m.cfg.tokenDetectionWorkers(), len(jobs)); worker++ {
 		wg.Add(1)
-		go func() {
+		go func() { // background-guard: each item runs in runGuarded and fails on panic
 			defer wg.Done()
 			for i := range work {
-				errs[i] = m.tokenBackgroundRead(ctx, func(reader *gorm.DB) error {
-					return reader.Transaction(func(tx *gorm.DB) error {
-						var err error
-						plans[i], err = prepareTokenDetection(tx, jobs[i].SourceEpoch, jobs[i].LogID, p, now)
-						if plans[i] != nil {
-							plans[i].ClaimToken = lease
-						}
-						return err
+				errs[i] = errBackgroundTaskPanicked
+				m.runGuarded("token_detection_prepare", func() {
+					errs[i] = m.tokenBackgroundRead(ctx, func(reader *gorm.DB) error {
+						return reader.Transaction(func(tx *gorm.DB) error {
+							var err error
+							plans[i], err = prepareTokenDetection(tx, jobs[i].SourceEpoch, jobs[i].LogID, p, now)
+							if plans[i] != nil {
+								plans[i].ClaimToken = lease
+							}
+							return err
+						})
 					})
 				})
 			}

@@ -672,7 +672,7 @@ func (m *Monitor) startNginxMaintenance(ctx context.Context) {
 		}
 	}
 	prune()
-	go func() {
+	m.goSupervised(ctx, "nginx_prune", func(ctx context.Context) {
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for {
@@ -683,7 +683,7 @@ func (m *Monitor) startNginxMaintenance(ctx context.Context) {
 				prune()
 			}
 		}
-	}()
+	})
 }
 
 func (m *Monitor) pruneNginxSourceBoundaryV1BatchesOnce(ctx context.Context, cutoff int64) error {

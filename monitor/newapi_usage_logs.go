@@ -472,7 +472,7 @@ func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQue
 }
 
 func (m *Monitor) usageLogsKillAsync(threadID int64, releaseSlots func()) {
-	go func() {
+	m.goGuarded("usage_logs_kill", func() {
 		defer releaseSlots()
 		killCtx, killCancel := context.WithTimeout(context.Background(), usageLogsKillTimeout)
 		defer killCancel()
@@ -481,7 +481,7 @@ func (m *Monitor) usageLogsKillAsync(threadID int64, releaseSlots func()) {
 		if err := m.usageLogsKill(killCtx, threadID); err != nil && !(errors.As(err, &killErr) && killErr.Number == 1094) {
 			slog.Warn("使用日志取消后终止从库查询失败", "err", err)
 		}
-	}()
+	})
 }
 
 // usageLogsThreadID returns the replica thread id of conn, or 0 when it is

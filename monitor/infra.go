@@ -90,7 +90,7 @@ func (m *Monitor) startInfra(ctx context.Context) {
 	}
 	m.sampleInfra(ctx) // 启动即拉一次
 	m.startProbe(ctx)  // 端到端可用性探活(独立循环,默认 60s,对真实域名)
-	go func() {
+	m.goSupervised(ctx, "infra_sampler", func(ctx context.Context) {
 		t := time.NewTicker(iv)
 		defer t.Stop()
 		var ticks int
@@ -111,7 +111,7 @@ func (m *Monitor) startInfra(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
 	slog.Info("服务端健康监控已启动", "interval", iv.String(), "region", m.cfg.AWSRegion)
 }
 

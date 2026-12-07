@@ -542,7 +542,7 @@ func (m *Monitor) startNginxEvidenceMaintenance(ctx context.Context) {
 	if m.nginxEvidenceDB == nil {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "nginx_evidence_prune", func(ctx context.Context) {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -557,7 +557,7 @@ func (m *Monitor) startNginxEvidenceMaintenance(ctx context.Context) {
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 }
 
 func validNginxEvidenceEvent(e nginxEvidenceEvent, nowMS int64, retentionHours int) bool {

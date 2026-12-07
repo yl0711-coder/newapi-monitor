@@ -342,6 +342,7 @@ func (g *Generation) heartbeat(ctx context.Context, cancel context.CancelCauseFu
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
+		defer recoverBackground("monthly_draft_heartbeat")
 		ticker := time.NewTicker(8 * time.Second)
 		defer ticker.Stop()
 		for {

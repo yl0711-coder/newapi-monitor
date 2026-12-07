@@ -236,7 +236,7 @@ func (m *Monitor) startCloudWatchPreRoute(ctx context.Context) {
 	if m == nil || !m.cfg.CloudWatchPreRouteEnabled || m.storeDB == nil || m.cloudWatchLogs == nil || !m.cloudWatchLogs.enabled {
 		return
 	}
-	go func() {
+	m.goSupervised(ctx, "cloudwatch_preroute", func(ctx context.Context) {
 		m.cloudWatchPreRouteRunning.Store(true)
 		defer m.cloudWatchPreRouteRunning.Store(false)
 		poll := time.Duration(m.cfg.CloudWatchPreRoutePollSeconds) * time.Second
@@ -314,7 +314,7 @@ func (m *Monitor) startCloudWatchPreRoute(ctx context.Context) {
 				return
 			}
 		}
-	}()
+	})
 }
 
 // A minute increment no longer waits for the five-minute replay cadence. The

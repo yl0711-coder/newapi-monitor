@@ -63,7 +63,7 @@ func newPortalBillTasks(m *Monitor, base string) (*portalBillTasks, error) {
 		return nil, err
 	}
 	s.jobs = jobs
-	go s.maintain(time.Minute)
+	m.goGuarded("portal_bill_maintenance", func() { s.maintain(time.Minute) })
 	return s, nil
 }
 

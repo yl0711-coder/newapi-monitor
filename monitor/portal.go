@@ -798,7 +798,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	// 限流表 GC:低频粗扫,防长期运行/被刷时缓慢增长。结果缓存自身有容量硬上限，
 	// Redis 键又全部带 TTL，不需要后台全表扫描。
 	m.portalGCOnce.Do(func() {
-		go func() {
+		m.goGuarded("portal_gc", func() {
 			t := time.NewTicker(10 * time.Minute)
 			defer t.Stop()
 			for {
@@ -810,7 +810,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 					return
 				}
 			}
-		}()
+		})
 	})
 
 	r.GET("/echarts.js", func(c *gin.Context) { // 图表库自服务,不走 CDN(客户域名零外链)

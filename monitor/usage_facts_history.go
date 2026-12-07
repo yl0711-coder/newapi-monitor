@@ -473,7 +473,7 @@ func (m *Monitor) finalizeUsageFactHistoryDayFromHours(
 		return err
 	}
 	if len(shrinkFound) > 0 {
-		go m.alertUsageFactSourceShrink(shrinkFound)
+		m.goGuarded("usage_source_shrink_alert", func() { m.alertUsageFactSourceShrink(shrinkFound) })
 	}
 	if factsChanged {
 		m.publishUsageFactGenerations(generation, 0)
@@ -928,7 +928,7 @@ func (m *Monitor) commitUsageFactHistoryRange(
 		return err
 	}
 	if len(shrinkFound) > 0 {
-		go m.alertUsageFactSourceShrink(shrinkFound)
+		m.goGuarded("usage_source_shrink_alert", func() { m.alertUsageFactSourceShrink(shrinkFound) })
 	}
 	m.publishUsageFactGenerations(generation, 0)
 	if servingChanged {

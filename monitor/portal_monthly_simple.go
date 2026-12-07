@@ -431,8 +431,8 @@ RETURNING state`,
 // Start runs the single background worker until ctx ends.
 func (g *SimpleMonthlyGeneration) Start(ctx context.Context) error {
 	g.requeueHeld(ctx)
-	go g.warmRegistrations(ctx)
-	go g.loop(ctx)
+	g.m.goGuarded("monthly_bill_warm_registrations", func() { g.warmRegistrations(ctx) })
+	g.m.goSupervised(ctx, "monthly_bill_generation", g.loop)
 	return nil
 }
 

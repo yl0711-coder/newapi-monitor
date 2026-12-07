@@ -3,6 +3,9 @@ package monitor
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -89,7 +92,7 @@ func (q *financeReportQueue) submit(parent context.Context, key string, manual b
 	q.pending = append(q.pending, job)
 	if q.done == nil {
 		q.done = make(chan struct{})
-		go q.drain()
+		go q.drain() // background-guard: each job runs in runFinanceReportJobGuarded
 	}
 	return "queued"
 }
@@ -111,7 +114,7 @@ func (q *financeReportQueue) drain() {
 		q.cancel = cancel
 		q.mu.Unlock()
 
-		err := job.run(ctx)
+		err := runFinanceReportJobGuarded(ctx, job)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -211,4 +214,16 @@ func (q *financeReportQueue) shutdown(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// runFinanceReportJobGuarded turns a panicking report build into a failed job,
+// so the queue keeps draining and its done channel is still closed.
+func runFinanceReportJobGuarded(ctx context.Context, job *financeReportJob) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			slog.Error("经营核算报表任务异常，已拦截并记为失败", "panic", fmt.Sprint(value), "stack", string(debug.Stack()))
+			err = errBackgroundTaskPanicked
+		}
+	}()
+	return job.run(ctx)
 }

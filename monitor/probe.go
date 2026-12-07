@@ -68,7 +68,7 @@ func (m *Monitor) startProbe(ctx context.Context) {
 	}
 	locks := probeDomainList(m.cfg.OriginLockTargets) // 复用解析器(去空白/去重);源站端点 host:port
 	m.runProbe(ctx, domains, locks)                   // 启动即探一轮
-	go func() {
+	m.goSupervised(ctx, "probe", func(ctx context.Context) {
 		t := time.NewTicker(iv)
 		defer t.Stop()
 		for {
@@ -79,7 +79,7 @@ func (m *Monitor) startProbe(ctx context.Context) {
 				m.runProbe(ctx, domains, locks)
 			}
 		}
-	}()
+	})
 	slog.Info("端到端探活已启动", "interval", iv.String(), "domains", strings.Join(domains, ","), "path", probePath(m.cfg.ProbePath), "lock_targets", strings.Join(locks, ","))
 }
 

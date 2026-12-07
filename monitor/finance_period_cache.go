@@ -321,7 +321,7 @@ func (m *Monitor) persistFinancePeriodSnapshotAsync(logicalKey, fingerprint stri
 		return
 	}
 	payload = append([]byte(nil), payload...)
-	go func() {
+	m.goGuarded("finance_period_snapshot_write", func() {
 		m.financeSnapshotWriteMu.Lock()
 		defer m.financeSnapshotWriteMu.Unlock()
 		if err := m.persistFinancePeriodSnapshot(logicalKey, fingerprint, payload); err != nil {
@@ -330,7 +330,7 @@ func (m *Monitor) persistFinancePeriodSnapshotAsync(logicalKey, fingerprint stri
 			slog.Warn("月度经营核算缓存影子写入失败", "err", err)
 			return
 		}
-	}()
+	})
 }
 
 func (m *Monitor) persistFinancePeriodSnapshot(logicalKey, fingerprint string, payload []byte) error {

@@ -415,6 +415,7 @@ type Monitor struct {
 	storeBackupSetVerified       atomic.Bool
 	usageFactsLoopHeartbeat      atomic.Int64
 	usageFactsRestarts           atomic.Int64
+	backgroundPanics             backgroundPanicState
 	financeFactsWakeOnce         sync.Once
 	financeFactsWake             chan struct{}
 	financeFactsPreferInternal   atomic.Bool
@@ -875,9 +876,9 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.startTokenMeteringMaintenance(ctx)
 	m.startTokenDeliveryMaintenance(ctx)
 	if m.cfg.GroupGovernanceEnabled {
-		go m.runGroupGovernanceRealtime(ctx)
+		m.goSupervised(ctx, "group_governance_realtime", m.runGroupGovernanceRealtime)
 	}
-	go func() {
+	go func() { // background-guard: only waits on shutdown and sets a flag
 		select {
 		case <-ctx.Done():
 		case <-m.shutdownSignal():
@@ -899,15 +900,15 @@ func (m *Monitor) Start(ctx context.Context) {
 		m.startNginxMaintenance(ctx)
 	}
 	if m.cfg.InfraEnabled {
-		go m.startInfra(ctx)
+		m.goGuarded("infra_start", func() { m.startInfra(ctx) })
 	}
 	m.startCloudWatchPreRoute(ctx)
 	m.startEgressTimeoutWatch(ctx)
 	m.startCloudWatchNginx(ctx)
 	if ecsLogRuntimeEnabled(m.cfg) {
-		go m.startECSLogDiscovery(ctx)
+		m.goSupervised(ctx, "ecs_log_discovery", m.startECSLogDiscovery)
 		if m.cfg.ECSArchiveEnabled {
-			go m.startECSArchiveRecovery(ctx)
+			m.goSupervised(ctx, "ecs_archive_recovery", m.startECSArchiveRecovery)
 		}
 	}
 	m.startSourceSupervisor(ctx)
@@ -1199,7 +1200,7 @@ func closeStageContext(deadline time.Time, limit time.Duration) (context.Context
 // goroutine stays until wg finishes; Close only runs once per process.
 func waitGroupUntil(wg *sync.WaitGroup, deadline time.Time) bool {
 	done := make(chan struct{})
-	go func() {
+	go func() { // background-guard: only waits on a WaitGroup
 		wg.Wait()
 		close(done)
 	}()
