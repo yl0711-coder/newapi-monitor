@@ -34,6 +34,11 @@ func Init(ctx context.Context, db *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
+	// glebarez/go-sqlite reports success for a statement skipped because the
+	// context ended just before it started; do not run on a writer never taken.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	committed := false
 	defer func() {
 		if !committed {

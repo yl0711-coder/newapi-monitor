@@ -2886,6 +2886,7 @@
   "TestRuntimeLeaseLossEntersStandbyAfterEpochDrain": 2,
   "TestRuntimePermanentSourceErrorStopsEpochUntilRestart": 3,
   "TestSLOWindowCannotExceedMinuteRetention": 4,
+  "TestSQLiteExecStrictReportsCancellationInsteadOfSkippedSuccess": 2,
   "TestSampleWindowParseOnceMatchesPlainAggregation": 9,
   "TestSampleWindowParsesOtherOnce": 1,
   "TestSampleWindowSQLPlaceholderCount": 1,
