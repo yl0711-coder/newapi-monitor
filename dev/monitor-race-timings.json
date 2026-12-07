@@ -2378,6 +2378,7 @@
   "TestNewapiAuthRC26NestedUser": 1,
   "TestNewapiAuthRC4DoesNotCallSessionEndpoint": 1,
   "TestNextEnabledSince": 1,
+  "TestNextStabilityRepairDelayRunsSoonAfterEachHourIsFinalized": 2,
   "TestNginxEdgeReportNumbers": 2,
   "TestNginxErrorIngestIsFinitePrivateAndIdempotent": 3,
   "TestNginxErrorPrepareAcceptsV1BoundaryWithoutOpeningV2Lane": 3,
