@@ -356,7 +356,10 @@ type Monitor struct {
 	// /usage/cache-stats，方便区分“来源库等待”和“本地事实等待”。
 	usageFactsReadGateOnce sync.Once
 	usageFactsReadGate     chan struct{}
-	usageFactsReadMetrics  usageFactsReadBudgetMetrics
+	// 用量分析专用泳道：最多占共享读取预算中的一个槽位。
+	customerAnalysisGateOnce sync.Once
+	customerAnalysisGate     chan struct{}
+	usageFactsReadMetrics    usageFactsReadBudgetMetrics
 	// 只有已通过完整性校验并原子发布的事实快照才置 true。它不是配置
 	// 开关：名单或回填窗口变化时，新版在候选区继续补数，页面仍读上一份
 	// 已发布快照；候选版完整后再一次性切换，不把整个用量页关闭。
