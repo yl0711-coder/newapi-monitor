@@ -648,6 +648,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <link rel="stylesheet" href="/capacity.css?v=3">
 <link rel="stylesheet" href="/group-governance.css?v=2">
 <link rel="stylesheet" href="/usage-logs.css?v=6">
+<link rel="stylesheet" href="/customer-analysis.css?v=4">
 <link rel="stylesheet" href="/finance.css?v=15">
 <link rel="stylesheet" href="/model-statistics.css?v=7">
 <link rel="stylesheet" href="/model-frt.css?v=2">
@@ -1592,6 +1593,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <input type="text" id="usageRangeInput" placeholder="选择日期范围(最长一年)" readonly>
     <input type="text" id="usageSearch" placeholder="搜索用户(用户名 / 邮箱)" style="margin-left:auto">
     <span class="muted" id="usageRangeNote" style="font-size:13px"></span>
+    <button type="button" class="btn ca-entry" id="usageAnalysisEntry" title="对比昨日和上周，查看小时、分钟用量及忙闲趋势"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 3v14h14M7 13V9m4 4V5m4 8v-3"/></svg><span>用量分析</span></button>
   </div>
 
   <!-- 视图一:列表页 = 分组汇总 + 消费矩阵(行=用户 × 列=日期,格=当日费用) -->
@@ -1687,6 +1689,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <div class="toolbar">
       <button class="btn" id="usageBack">← 返回用户列表</button>
       <b id="usageDetailTitle" style="font-size:15px"></b>
+      <button type="button" class="btn ca-entry" id="usageDetailAnalysisEntry" title="查看当前客户或账号的用量变化与时段分析"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 3v14h14M7 13V9m4 4V5m4 8v-3"/></svg><span>用量分析</span></button>
     </div>
     <div class="stats-grid" id="usageDetailSummary" style="margin-top:6px"></div>
     <div class="card">
@@ -1717,6 +1720,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/channel-management.js?v=22"></script>
 <script src="/logchain.js?v=20"></script>
 <script src="/usage-logs.js?v=9"></script>
+<script src="/customer-analysis.js?v=5"></script>
 <script src="/customer-health.js?v=4"></script>
 <script src="/alerts.js?v=4"></script>
 <script src="/capacity.js?v=2"></script>

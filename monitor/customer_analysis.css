@@ -1,0 +1,113 @@
+/* Scoped extension: preserve Monitor's existing surfaces and theme. */
+#usageAnalysisEntry,#usageDetailAnalysisEntry{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:8px 16px;background:var(--accent);border-color:var(--accent);color:#fff;font-size:13px;font-weight:600;white-space:nowrap}
+#usageAnalysisEntry:hover,#usageDetailAnalysisEntry:hover{color:#fff;filter:brightness(1.12)}
+#usageAnalysisEntry:focus-visible,#usageDetailAnalysisEntry:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#usageAnalysisEntry svg,#usageDetailAnalysisEntry svg{flex:none}
+#tab-usage.ca-active > :not(#usageAnalysisView){display:none!important}
+#usageAnalysisView{--ca-series:#d8b77a;--ca-compare:#929fb3;--ca-tint:#22212a;--ca-heat-zero:#242733;--ca-heat-1:#393226;--ca-heat-2:#665034;--ca-heat-3:#9b733d;--ca-heat-4:#c79b55;--ca-heat-5:#e7c07c;--ca-heat-6:#ffe5ad;min-width:0;padding:4px 0 24px}
+:root[data-theme="light"] #usageAnalysisView{--ca-series:#a6752e;--ca-compare:#7c8ca5;--ca-tint:#faf8f3;--ca-heat-zero:#edf0f4;--ca-heat-1:#f5ead6;--ca-heat-2:#ead1a4;--ca-heat-3:#d6ac67;--ca-heat-4:#b68436;--ca-heat-5:#8c601f;--ca-heat-6:#664311}
+#usageAnalysisView [hidden],#usageAnalysisView[hidden]{display:none!important}
+#usageAnalysisView button,#usageAnalysisView input,#usageAnalysisView select{font:inherit}
+#usageAnalysisView .g-link{appearance:none;border:0;background:none;padding:0;color:var(--accent);font-size:13px;cursor:pointer;text-align:left;line-height:1.5}
+#usageAnalysisView .g-link:hover{text-decoration:underline}
+#usageAnalysisView button:focus-visible,#usageAnalysisView summary:focus-visible,#usageAnalysisView input:focus-visible,#usageAnalysisView select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#usageAnalysisView .ca-page-head{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:0 0 22px}
+#usageAnalysisView .ca-breadcrumb{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-muted);margin-bottom:12px}
+#usageAnalysisView .ca-breadcrumb button{color:var(--text-muted)}
+#usageAnalysisView h2{font-size:22px;line-height:1.4;font-weight:600;letter-spacing:-.4px;margin:0}
+#usageAnalysisView .ca-subtitle{font-size:13px;line-height:1.7;color:var(--text-muted);margin-top:5px}
+#usageAnalysisView .ca-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#usageAnalysisView .ca-filter-bar{display:grid;grid-template-columns:minmax(170px,1.3fr) minmax(160px,1.2fr) 155px minmax(175px,1fr) auto;align-items:end;gap:14px;padding:18px;border:1px solid var(--border);border-radius:12px;background:var(--surface);margin-bottom:12px}
+#usageAnalysisView .ca-field{display:flex;flex-direction:column;align-items:stretch;gap:7px;font-size:12px;color:var(--text-muted);min-width:0;font-weight:400}
+#usageAnalysisView .ca-field input,#usageAnalysisView .ca-field select{width:100%;min-width:0;min-height:36px;border:1px solid var(--border);border-radius:7px;padding:7px 10px;background:var(--bg);color:var(--text);font-size:13px}
+#usageAnalysisView .btn{font-size:13px;min-height:36px;white-space:nowrap}
+#usageAnalysisView .ca-apply{background:var(--accent);border-color:var(--accent);color:#fff}
+#usageAnalysisView .ca-apply:hover{color:#fff;filter:brightness(1.1)}
+#usageAnalysisView .ca-status{min-height:30px;padding:1px 2px 12px;font-size:12px;line-height:1.7;color:var(--text-muted)}
+#usageAnalysisView .ca-status:empty{display:none}
+#usageAnalysisView .card{margin-bottom:18px;border-radius:12px;box-shadow:none}
+#usageAnalysisView .ca-section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:17px 20px}
+#usageAnalysisView .ca-section-head h3{font-size:14px;font-weight:600;line-height:1.6;margin:0}
+#usageAnalysisView .ca-section-head p{font-weight:400;font-size:12px;line-height:1.7;color:var(--text-muted);margin-top:3px}
+#usageAnalysisView .ca-chart-controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+#usageAnalysisView .ca-chart-controls .ca-field{min-width:110px}
+#usageAnalysisView .ca-chart{height:300px;width:100%;padding:4px 10px;box-sizing:border-box}
+#usageAnalysisView .ca-note{padding:10px 20px;margin:0;font-size:12px;line-height:1.8;color:var(--text-muted);overflow-wrap:anywhere}
+#usageAnalysisView #caRange{padding-bottom:0}
+#usageAnalysisView #caCoverage{padding-top:0;padding-bottom:16px}
+#usageAnalysisView .ca-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:2px 0 18px}
+#usageAnalysisView .ca-summary .stat-card{padding:17px 18px;min-width:0;border-radius:10px}
+#usageAnalysisView .stat-label{font-size:12px;font-weight:400;line-height:1.6;color:var(--text-muted)}
+#usageAnalysisView .ca-summary .stat-value{font-size:25px;line-height:1.4;font-weight:600;letter-spacing:-.4px;margin:8px 0 5px;overflow-wrap:anywhere}
+#usageAnalysisView .ca-summary .stat-card:first-child .stat-value{color:var(--ca-series)}
+#usageAnalysisView .stat-sub{font-size:11px;line-height:1.7;color:var(--text-muted);overflow-wrap:anywhere;white-space:normal}
+#usageAnalysisView .ca-right{text-align:right;font-variant-numeric:tabular-nums}
+#usageAnalysisView .ca-negative{color:var(--red)}
+#usageAnalysisView .ca-positive{color:var(--green)}
+#usageAnalysisView .ca-delta{font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
+#usageAnalysisView .ca-change{display:block;font-size:11px;line-height:1.5;margin-top:5px;color:var(--text-muted);font-weight:400}
+#usageAnalysisView .ca-change.ca-negative{color:var(--red)}
+#usageAnalysisView .ca-change.ca-positive{color:var(--green)}
+#usageAnalysisView .ca-table-scroll{overflow:auto;max-height:450px}
+#usageAnalysisView table{width:100%;border-collapse:collapse;table-layout:auto;min-width:650px}
+#usageAnalysisView th{padding:11px 20px;background:var(--bg);color:var(--text-muted);font-size:11px;font-weight:500;white-space:nowrap;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:1}
+#usageAnalysisView td{padding:15px 20px;font-size:13px;line-height:1.5;white-space:nowrap;border-bottom:1px solid var(--border)}
+#usageAnalysisView tbody tr:last-child td{border-bottom:0}
+#usageAnalysisView tbody tr:hover{background:var(--ca-tint)}
+#usageAnalysisView #caOverviewRows td.ca-right{font-size:15px;font-weight:500}
+#usageAnalysisView #caOverviewRows td:first-child .g-link{font-size:14px;font-weight:500}
+#usageAnalysisView .ca-data{border-top:1px solid var(--border)}
+#usageAnalysisView .ca-data>summary,#usageAnalysisView .ca-method>summary{cursor:pointer;color:var(--text-muted);font-size:12px;padding:12px 20px;user-select:none}
+#usageAnalysisView .ca-data>summary:hover,#usageAnalysisView .ca-method>summary:hover{color:var(--text)}
+#usageAnalysisView .ca-data table{min-width:820px}
+#usageAnalysisView .ca-overview-tools{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--border)}
+#usageAnalysisView .ca-overview-tools>input{width:190px;min-height:34px;font-size:12px}
+#usageAnalysisView .ca-overview-tools .ca-field{flex-direction:row;align-items:center;gap:8px}
+#usageAnalysisView .ca-overview-tools select{width:155px;min-height:34px;font-size:12px}
+#usageAnalysisView .ca-overview-tools .ca-check{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);margin-left:auto}
+#usageAnalysisView input[type="checkbox"]{width:14px;height:14px;accent-color:var(--accent)}
+#usageAnalysisView .ca-heat-scroll{overflow-x:auto;padding:14px 20px 8px}
+#usageAnalysisView .ca-heat{display:grid;grid-template-columns:52px repeat(24,minmax(22px,1fr));gap:5px;min-width:760px}
+#usageAnalysisView .ca-heat-label{font-size:10px;line-height:1.6;align-self:center;color:var(--text-muted);font-variant-numeric:tabular-nums}
+#usageAnalysisView .ca-heat-cell{height:26px;border:1px solid transparent;border-radius:4px;cursor:pointer;font-size:10px;padding:0}
+#usageAnalysisView .ca-heat-cell:hover{outline:2px solid var(--text);outline-offset:1px}
+#usageAnalysisView .ca-heat-missing{background:var(--bg);border-color:var(--border);color:var(--text-muted)}
+#usageAnalysisView .ca-heat-0{background:var(--ca-heat-zero);color:var(--text-muted)}
+#usageAnalysisView .ca-heat-1{background:var(--ca-heat-1);color:var(--text)}
+#usageAnalysisView .ca-heat-2{background:var(--ca-heat-2);color:var(--text)}
+#usageAnalysisView .ca-heat-3{background:var(--ca-heat-3);color:#fff}
+#usageAnalysisView .ca-heat-4{background:var(--ca-heat-4);color:#21190d}
+#usageAnalysisView .ca-heat-5{background:var(--ca-heat-5);color:#21190d}
+#usageAnalysisView .ca-heat-6{background:var(--ca-heat-6);color:#21190d;font-weight:600}
+:root[data-theme="light"] #usageAnalysisView .ca-heat-3,:root[data-theme="light"] #usageAnalysisView .ca-heat-4{color:#33220b}
+:root[data-theme="light"] #usageAnalysisView .ca-heat-5,:root[data-theme="light"] #usageAnalysisView .ca-heat-6{color:#fff4dc}
+#usageAnalysisView .ca-heat-chip{display:inline-block;width:20px;height:11px;border-radius:2px;margin:0 2px;vertical-align:middle}
+#usageAnalysisView #caHeatScale{text-align:right;padding-top:5px;padding-bottom:5px}
+#usageAnalysisView #caPeakNote{padding-top:0}
+#usageAnalysisView .ca-secondary-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;align-items:start}
+#usageAnalysisView .ca-page-head>div{min-width:0;overflow-wrap:anywhere}
+#usageAnalysisView select.uinput{font-size:13px;font-weight:400}
+#usageAnalysisView .ca-section-head{flex-wrap:wrap}
+#usageAnalysisView .ca-secondary-grid>.card{min-width:0}
+#usageAnalysisView .ca-secondary-grid table{min-width:440px}
+#usageAnalysisView .ca-secondary-grid td,#usageAnalysisView .ca-secondary-grid th{padding-left:16px;padding-right:16px}
+#usageAnalysisView #caQualityCards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 20px;margin:0;padding:0 20px 12px}
+#usageAnalysisView #caQualityCards .stat-card{background:none;border:0;border-radius:0;padding:14px 0;border-bottom:1px solid var(--border);min-width:0}
+#usageAnalysisView #caQualityCards .stat-card:nth-last-child(-n+3){border-bottom:0}
+#usageAnalysisView #caQualityCards .stat-value{font-size:20px;font-weight:500;line-height:1.4;letter-spacing:-.3px;margin-top:5px;overflow-wrap:anywhere}
+#usageAnalysisView .ca-method{border-top:1px solid var(--border)}
+#usageAnalysisView>.ca-method{margin-top:10px}
+#usageAnalysisView .ca-method .ca-note{padding-top:0}
+#usageAnalysisView #caDetailStatus:empty{display:none}
+#usageAnalysisView .ca-scope-head{justify-content:space-between;gap:10px;margin-bottom:6px}
+#usageAnalysisView .ca-scope-head .ca-note{flex:1;min-width:260px;padding-left:0;padding-right:0}
+#usageAnalysisView #caInsight{margin-bottom:16px;border-left:2px solid var(--border);padding:8px 14px}
+#usageAnalysisView #caScopeNotice{border:1px solid var(--border);border-left:3px solid var(--ca-series);border-radius:8px;margin-bottom:12px;color:var(--text);background:var(--ca-tint)}
+#usageAnalysisView select:disabled{opacity:.65;cursor:default}
+#usageAnalysisView .ca-secondary-grid table{min-width:680px}
+#usageAnalysisView .ca-total td{font-weight:600;background:var(--bg)}
+@media(max-width:1050px){#usageAnalysisView .ca-filter-bar{grid-template-columns:repeat(2,minmax(0,1fr)) auto}#usageAnalysisView .ca-filter-bar .ca-field:nth-child(3){grid-row:2}#usageAnalysisView .ca-filter-bar .ca-field:nth-child(4){grid-row:2}#usageAnalysisView .ca-apply{grid-column:3;grid-row:2}#usageAnalysisView .ca-secondary-grid{grid-template-columns:1fr}#usageAnalysisView #caQualityCards{grid-template-columns:repeat(4,minmax(0,1fr));gap:0 16px}#usageAnalysisView #caQualityCards .stat-card:nth-last-child(-n+4){border-bottom:0}}
+@media(max-width:620px){#usageAnalysisView .ca-page-head{align-items:start;gap:10px}#usageAnalysisView h2{font-size:20px}#usageAnalysisView .ca-filter-bar{grid-template-columns:repeat(2,minmax(0,1fr));padding:14px;gap:12px}#usageAnalysisView .ca-apply{grid-column:1/-1;grid-row:3}#usageAnalysisView .ca-summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}#usageAnalysisView .ca-summary .stat-card{padding:14px}#usageAnalysisView .ca-summary .stat-value{font-size:21px}#usageAnalysisView .ca-section-head{padding:14px}#usageAnalysisView .ca-chart{height:260px}#usageAnalysisView .ca-chart-controls{width:100%;gap:10px}#usageAnalysisView .ca-chart-controls .ca-field{flex:1;min-width:80px}#usageAnalysisView .ca-overview-tools{padding:14px}#usageAnalysisView .ca-overview-tools .ca-check{margin-left:0}#usageAnalysisView #caQualityCards{grid-template-columns:repeat(2,minmax(0,1fr))}#usageAnalysisView #caQualityCards .stat-card:nth-last-child(n+3){border-bottom:1px solid var(--border)}#usageAnalysisView .ca-note{padding-left:14px;padding-right:14px}}
+#usageAnalysisView .ca-flag{display:inline-block;margin-left:6px;padding:0 6px;border-radius:9px;font-size:11px;line-height:18px;color:var(--danger,#f87171);border:1px solid currentColor;white-space:nowrap}
+#usageAnalysisView #caTrendExport{float:right;margin:2px 8px 0 0}
+#usageAnalysisView .ca-heat-empty{grid-column:1/-1;padding:28px 8px;font-size:13px;line-height:1.7;color:var(--text-muted);text-align:center}
