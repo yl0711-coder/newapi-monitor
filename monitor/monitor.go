@@ -416,6 +416,7 @@ type Monitor struct {
 	usageFactsLoopHeartbeat      atomic.Int64
 	usageFactsRestarts           atomic.Int64
 	backgroundPanics             backgroundPanicState
+	analysisProjections          analysisProjectionCache
 	financeFactsWakeOnce         sync.Once
 	financeFactsWake             chan struct{}
 	financeFactsPreferInternal   atomic.Bool

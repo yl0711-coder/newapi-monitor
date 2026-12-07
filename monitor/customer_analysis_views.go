@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -378,6 +379,8 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	if r.rollups == nil {
 		r.rollups = map[int64]map[analysis.Window]analysis.Value{}
 	}
+	stages := newAnalysisStages()
+	defer stages.report("details")
 	pair, err := analysis.Focus(p, point)
 	if err != nil {
 		return analysisDetails{}, err
@@ -393,10 +396,12 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	}); err != nil {
 		return out, err
 	}
+	stages.mark("activity")
 	out.Report, err = analysis.BuildReport(ctx, analysisReadFunc(r.readUnlocked), p)
 	if err != nil {
 		return out, err
 	}
+	stages.mark("trend")
 	focusGrain := p.Grain
 	// Sealed daily totals can remain available after detailed hours expire.
 	// This certifies the full-day summary, never fills missing chart hours.
@@ -409,6 +414,7 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 		return out, err
 	}
 	out.Focus = focused.Points[0]
+	stages.mark("focus")
 	dailyBaseline := "previous"
 	if p.Baseline == "week" {
 		dailyBaseline = "week"
@@ -425,6 +431,7 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	if err != nil {
 		return out, err
 	}
+	stages.mark("daily")
 	date, _ := time.ParseInLocation("2006-01-02", p.Date, usageCST)
 	heat := analysis.Plan{Date: p.Date, Grain: "hour", Through: dailyReader.through, Timezone: p.Timezone}
 	for day := date.Unix() - 6*86400; day <= date.Unix(); day += 86400 {
@@ -446,6 +453,7 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	} else if !anyAnalysisPointAvailable(out.Heat.Points) {
 		out.HeatReason = analysisHeatUnavailableReason(date.Unix()-6*86400, time.Now(), r.m.usageFactHourRetentionDays())
 	}
+	stages.mark("heat")
 	out.Breakdown, err = r.periodBreakdown(ctx, pair.Current, members, p.Grain)
 	if err != nil {
 		return out, err
@@ -455,28 +463,12 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 		return out, err
 	}
 	out.Changes = compareAnalysisDimensions(pair, out.Breakdown, other)
-	quality := func(w analysis.Window) analysis.Quality {
-		v, e := r.analysisQuality(ctx, w)
-		if e != nil {
-			return analysis.Quality{Window: w, Reason: "质量汇总暂不可用，其他用量不受影响"}
-		}
-		return v
+	stages.mark("breakdown")
+	out.Quality, out.BaselineQuality, out.QualityNote, err = r.comparedQuality(ctx, pair, out.Focus)
+	if err != nil {
+		return out, err
 	}
-	out.Quality = quality(pair.Current)
-	out.BaselineQuality = quality(pair.Baseline)
-	for _, side := range []struct {
-		q     *analysis.Quality
-		usage analysis.Value
-	}{{&out.Quality, out.Focus.Current}, {&out.BaselineQuality, out.Focus.Baseline}} {
-		if side.q.Available && side.usage.Available && side.usage.Totals != nil && side.q.UsageRequests != side.usage.Totals.Requests {
-			*side.q = analysis.Quality{Window: side.q.Window, Reason: "分钟质量与用量汇总尚未对平，暂不生成质量判断"}
-		}
-	}
-	// Quality comes from minute records; without the usage summary of the same
-	// scope it cannot be reconciled, so say so instead of implying it was.
-	if (out.Quality.Available && !out.Focus.Current.Available) || (out.BaselineQuality.Available && !out.Focus.Baseline.Available) {
-		out.QualityNote = "部分时段用量汇总不完整，质量数字来自分钟记录，未与用量汇总对账"
-	}
+	stages.mark("quality")
 	if ctx.Err() != nil {
 		return out, ctx.Err()
 	}
@@ -582,7 +574,7 @@ func (r customerAnalysisReader) analysisQuality(ctx context.Context, w analysis.
 			return nil
 		}
 		// Global projection reconciliation is shared within this report request.
-		projection, e := capacityProjectionCoverage(ctx, tx, w.From, w.To)
+		projection, e := r.m.analysisProjectionCoverage(ctx, tx, s, w.From, w.To)
 		if e != nil {
 			return e
 		}
@@ -669,4 +661,85 @@ func (m *Monitor) registerUsageReportRoutes(r *gin.Engine, reports *gin.RouterGr
 	reports.GET("/usage/analysis", m.usageReadTimingDiagnostic("analysis", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysis)))
 	reports.GET("/usage/analysis/overview", m.usageReadTimingDiagnostic("analysis-overview", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysisOverview)))
 	reports.GET("/usage/analysis/details", m.usageReadTimingDiagnostic("analysis-details", m.usageAggregateAuthorizationGuard(m.serveCustomerAnalysisDetails)))
+}
+
+// comparedQuality reads request quality for both sides of pair. Minute quality
+// is verified about an hour after the fact, so a period that runs up to now
+// (today) always extends past it. Instead of withholding the whole period, both
+// sides are cut to the same verified whole-hour length and reconciled against
+// the usage summary of exactly those hours; the note says where quality stops.
+func (r customerAnalysisReader) comparedQuality(ctx context.Context, pair analysis.Pair, focus analysis.Point) (analysis.Quality, analysis.Quality, string, error) {
+	qualityPair, usage, note := pair, focus, ""
+	var state MetricFinalizeState
+	if e := r.m.storeDB.WithContext(ctx).First(&state, 1).Error; e == nil {
+		if clipped, ok := clipQualityPair(pair, state.CoverageFromTs, state.NextTs); ok {
+			report, e := analysis.BuildReport(ctx, analysisReadFunc(r.readUnlocked), analysis.Plan{Grain: "hour", Pairs: []analysis.Pair{clipped}})
+			if e != nil {
+				return analysis.Quality{}, analysis.Quality{}, "", e
+			}
+			qualityPair, usage = clipped, report.Points[0]
+			note = fmt.Sprintf("请求质量统计至 %s（分钟质量记录约 1 小时后核验完成），对照时段截取相同时长", time.Unix(clipped.Current.To, 0).In(usageCST).Format("01-02 15:04"))
+		}
+	}
+	quality := func(w analysis.Window, value analysis.Value) analysis.Quality {
+		v, e := r.analysisQuality(ctx, w)
+		if e != nil {
+			return analysis.Quality{Window: w, Reason: "质量汇总暂不可用，其他用量不受影响"}
+		}
+		if v.Available && value.Available && value.Totals != nil && v.UsageRequests != value.Totals.Requests {
+			return analysis.Quality{Window: w, Reason: "分钟质量与用量汇总尚未对平，暂不生成质量判断"}
+		}
+		return v
+	}
+	current, baseline := quality(qualityPair.Current, usage.Current), quality(qualityPair.Baseline, usage.Baseline)
+	// Quality comes from minute records; without the usage summary of the same
+	// scope it cannot be reconciled, so say so instead of implying it was.
+	if (current.Available && !usage.Current.Available) || (baseline.Available && !usage.Baseline.Available) {
+		unreconciled := "部分时段用量汇总不完整，质量数字来自分钟记录，未与用量汇总对账"
+		if note != "" {
+			unreconciled = note + "；" + unreconciled
+		}
+		note = unreconciled
+	}
+	return current, baseline, note, ctx.Err()
+}
+
+// clipQualityPair cuts an hour-aligned pair whose current side runs past the
+// verified minute range to the last verified whole hour, and the baseline to
+// the same length. It refuses when less than one whole hour is verified or the
+// period starts before verified coverage (that is a retention gap, not lag).
+func clipQualityPair(pair analysis.Pair, coverageFrom, next int64) (analysis.Pair, bool) {
+	end := next / 3600 * 3600
+	cur, base := pair.Current, pair.Baseline
+	if cur.To <= next || cur.From%3600 != 0 || base.From%3600 != 0 || cur.From < coverageFrom || end-cur.From < 3600 {
+		return pair, false
+	}
+	length := end - cur.From
+	pair.Current.To, pair.Baseline.To = end, base.From+length
+	return pair, pair.Baseline.To <= base.To
+}
+
+// analysisStages logs where a slow analysis request spent its time, so a slow
+// page can be traced to one stage from production logs alone. Nothing is
+// logged for requests under two seconds; no scope, user or SQL is logged.
+type analysisStages struct {
+	start, last time.Time
+	parts       []any
+}
+
+func newAnalysisStages() *analysisStages {
+	now := time.Now()
+	return &analysisStages{start: now, last: now}
+}
+
+func (s *analysisStages) mark(stage string) {
+	now := time.Now()
+	s.parts = append(s.parts, stage+"_ms", now.Sub(s.last).Milliseconds())
+	s.last = now
+}
+
+func (s *analysisStages) report(route string) {
+	if total := time.Since(s.start); total >= 2*time.Second {
+		slog.Warn("客户分析分段耗时", append([]any{"route", route, "total_ms", total.Milliseconds()}, s.parts...)...)
+	}
 }

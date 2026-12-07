@@ -105,3 +105,56 @@ func TestCustomerAnalysisRetentionReasons(t *testing.T) {
 		t.Fatalf("recent quality must not blame retention: %s", got)
 	}
 }
+
+func TestClipQualityPairCutsBothSidesToVerifiedWholeHours(t *testing.T) {
+	day := int64(1796572800) // 2026-12-07 00:00 Beijing
+	pair := analysis.Pair{Current: analysis.Window{From: day, To: day + 14*3600}, Baseline: analysis.Window{From: day - 86400, To: day - 86400 + 14*3600}}
+	clipped, ok := clipQualityPair(pair, day-7*86400, day+13*3600+14*60)
+	if !ok || clipped.Current != (analysis.Window{From: day, To: day + 13*3600}) || clipped.Baseline != (analysis.Window{From: day - 86400, To: day - 86400 + 13*3600}) {
+		t.Fatal("today was not cut to the same verified whole hours on both sides", clipped, ok)
+	}
+	if _, ok := clipQualityPair(pair, day-7*86400, day+14*3600); ok {
+		t.Fatal("a fully verified period must not be cut")
+	}
+	if _, ok := clipQualityPair(pair, day-7*86400, day+30*60); ok {
+		t.Fatal("less than one verified hour must stay unavailable instead of showing a sliver")
+	}
+	if _, ok := clipQualityPair(pair, day+3600, day+13*3600+14*60); ok {
+		t.Fatal("a period starting before retained coverage is a gap, not lag, and must not be cut")
+	}
+	odd := pair
+	odd.Current.From += 60
+	if _, ok := clipQualityPair(odd, day-7*86400, day+13*3600+14*60); ok {
+		t.Fatal("non-hour-aligned windows cannot be reconciled with hour facts")
+	}
+}
+
+func TestAnalysisProjectionCoverageReusesVerdictOnlyForSameFinalizeState(t *testing.T) {
+	m := newTestMonitor(t)
+	from := int64(1796572800)
+	// A metric minute without its user-minute projection is one request error.
+	if err := m.storeDB.Create(&MetricSample{BucketTs: from + 60, ChannelID: 1, ModelName: "m", Grp: "g", TrafficClassVersion: stabilityTrafficClassificationVersion, Success: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	state := MetricFinalizeState{ID: 1, NextTs: from + 3600, UpdatedAt: 100}
+	read := func(s MetricFinalizeState) int64 {
+		r, err := m.analysisProjectionCoverage(context.Background(), m.storeDB, s, from, from+3600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.RequestErrors
+	}
+	if read(state) != 1 {
+		t.Fatal("fixture should reconcile to one request error")
+	}
+	if err := m.storeDB.Where("bucket_ts = ?", from+60).Delete(&MetricSample{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if read(state) != 1 {
+		t.Fatal("unchanged finalize state must reuse the verdict instead of rescanning")
+	}
+	state.UpdatedAt++
+	if read(state) != 0 {
+		t.Fatal("a rewritten finalize state must rescan and see the correction")
+	}
+}
