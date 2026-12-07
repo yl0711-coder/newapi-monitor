@@ -496,7 +496,7 @@ func stabilitySQLiteSQL(q string) string {
 	// MySQL's JSON_EXTRACT(other,'$') keeps scalar documents as JSON values;
 	// SQLite's json_extract unwraps them to plain text, json() does not.
 	q = strings.ReplaceAll(q, "JSON_EXTRACT(other,'$')", "json(other)")
-	return q
+	return logsParseOnceSQLite(q)
 }
 
 func (m *Monitor) stabilityQueryTimeout() time.Duration {

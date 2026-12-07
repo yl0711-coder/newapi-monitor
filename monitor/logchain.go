@@ -1247,7 +1247,8 @@ func logChainOrderBySQL(asc bool) string {
 	return "ORDER BY created_at DESC, id DESC"
 }
 
-// logChainSourceClause 决定 FROM 子句：只在「完全无筛选」时强制 idx_created_at_type，
+// logChainSourceClause 决定 FROM 子句：「完全无筛选」时强制 (created_at,id) 索引；
+// 只限错误等少见类型、没有其他索引条件时强制 (created_at,type,id) 索引；
 // 其余一律裸 logs、让优化器自选。
 //
 // ★★ 为什么只在无筛选时强制，而不照抄客户侧的分派表 ★★
@@ -1294,10 +1295,33 @@ func (m *Monitor) logChainSourceClause(s logChainScope, domainChans []int64) str
 // 拆出来是为了能直接单测判定逻辑而不必造假驱动——与客户侧
 // mysqlLogSourceClause 同一做法（见 usage_test.go 对它的表驱动测试）。
 func mysqlLogChainSourceClause(s logChainScope, domainChans []int64) string {
+	if logChainRareTypeOnly(s, domainChans) {
+		// Errors and other rare types: (created_at, type, id) holds the type, so
+		// only matching rows are read, and with type fixed its backward scan is
+		// already in page order. The optimizer otherwise walks (created_at, id)
+		// and reads every row of the window when a keyword matches little
+		// (2026-12-04 replica, 19 h of errors with an unmatched keyword: 1.9 s,
+		// 8 s timeouts at peak; forced: 0.17 s).
+		return "logs FORCE INDEX (idx_created_at_type)"
+	}
 	if logChainHasNarrowingFilter(s, domainChans) {
 		return "logs" // 让优化器自选——实测它在带筛选时选得更好
 	}
-	return "logs FORCE INDEX (idx_created_at_type)"
+	// (created_at, id) delivers rows already in ORDER BY created_at, id order,
+	// so LIMIT stops after one page. idx_created_at_type is (created_at, type,
+	// id): for type IN (2,5) it cannot supply that order and every entry of the
+	// window was read and filesorted first (2026-12-04 replica, 1-day window:
+	// 1.27M entries, 2215ms vs 101 rows, under 0.1s; 7 days still about 0.1s).
+	return "logs FORCE INDEX (idx_created_at_id_rc26)"
+}
+
+// logChainRareTypeOnly reports a scope restricted to a rare log type (errors,
+// top-ups, system logs...) with no other indexed condition. A keyword or token
+// name is a per-row LIKE and does not count.
+func logChainRareTypeOnly(s logChainScope, domainChans []int64) bool {
+	rare := s.ErrorOnly || s.Anomaly == "" && s.LogType > 0 && s.LogType != 2
+	return rare && s.UserID == 0 && s.Username == "" && s.ChannelID == 0 && s.Domain == "" &&
+		s.Model == "" && s.Group == "" && s.RequestID == "" && s.TokenID == 0 && len(domainChans) == 0
 }
 
 // logChainHasNarrowingFilter 是否带了**能通过索引收窄**的筛选条件。
@@ -1473,7 +1497,7 @@ func (m *Monitor) logChainPageQuery(s logChainScope, domainChans []int64) (strin
 	if split {
 		// 两半各取 top n+1，外层归并再取 top n+1。全局前 n+1 必落在两半的
 		// 前 n+1 之内，故结果与单条 OR 查询完全一致。
-		q = "SELECT " + hint + " * FROM ((SELECT" + cols + " FROM " + src +
+		q = "SELECT " + hint + " * FROM ((SELECT" + cols + " FROM " + m.logChainSourceClause(first, domainChans) +
 			" WHERE " + where + " " + order + lim + ") UNION ALL (SELECT" + cols +
 			" FROM " + src + " WHERE " + splitWhere2 + " " + order + lim +
 			")) u " + order + lim
