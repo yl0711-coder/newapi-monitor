@@ -72,7 +72,10 @@ select.ul-input option{background:var(--surface);color:var(--text)}
 /* ---------- 表格 ---------- */
 .ul-table-card{padding:0;overflow:hidden}
 .ul-table-wrap{overflow:auto;max-height:calc(100vh - 300px);min-height:260px;transition:opacity .15s;scrollbar-color:rgb(var(--cr-3a3f56)) transparent;scrollbar-width:thin}
-.ul-table-wrap.refreshing{opacity:.55;pointer-events:none}
+.ul-table-wrap.refreshing{pointer-events:none}
+/* 新查询未返回前保留上一批行，但明显变暗并标注，避免误以为已是新结果 */
+.ul-table-wrap.refreshing>*{opacity:.28;transition:opacity .15s}
+.ul-table-wrap.refreshing::before{content:"正在查询… 下方为上一次的结果";position:sticky;top:52px;left:0;z-index:3;display:block;width:max-content;margin:0 auto -38px;padding:8px 16px;border-radius:8px;background:var(--surface);border:1px solid var(--accent);color:rgb(var(--crb-ffffff));font-size:13px;box-shadow:0 6px 20px rgb(0 0 0 / .35)}
 .ul-table-wrap::-webkit-scrollbar{width:10px;height:10px}
 .ul-table-wrap::-webkit-scrollbar-thumb{background:rgb(var(--crg-363b52));border-radius:999px;border:2px solid var(--surface)}
 .ul-table-wrap::-webkit-scrollbar-track,.ul-table-wrap::-webkit-scrollbar-corner{background:transparent}
