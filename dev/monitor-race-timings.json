@@ -4017,6 +4017,7 @@
   "TestUsageLogsKillUsesDedicatedPool": 1,
   "TestUsageLogsListFiltersOrderPagingAndChannelNames": 2,
   "TestUsageLogsMySQLNameSpanMatchesNativeRows": 2,
+  "TestUsageLogsMySQLNameSpanPageMatchesNativePages": 2,
   "TestUsageLogsNameSpanPlanScope": 2,
   "TestUsageLogsPageStrategiesRemainEquivalentAcrossScopes": 7,
   "TestUsageLogsQueryErrorsKeepCancellationAndServerTimeoutDistinct": 1,

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -52,4 +53,54 @@ func (m *Monitor) queryUsageLogsNameSpan(ctx context.Context, db usageLogsQuerie
 		return 0, true, err
 	}
 	return value.Int64, true, nil
+}
+
+// The list page had no such plan: an exact name without a user_id walked the
+// window newest-first across every user's rows until it found a page, so a
+// light user took ~10 s on the replica (a heavy one finds its page at once).
+// A covering count over (username, id) inside the window's id span costs at
+// most usageLogsNameSpanPageMaxRows index entries; only a name with no more
+// rows than that switches to the name index, where sorting its few rows by
+// (created_at, id) is cheap. Heavier names keep the native page plan.
+const usageLogsNameSpanPageMaxRows = 10000
+
+const (
+	usageLogsNameSpanBoundsSQL = "SELECT /*+ MAX_EXECUTION_TIME(5000) */ MIN(id), MAX(id) FROM logs FORCE INDEX (idx_created_at_type) WHERE created_at>=? AND created_at<=?"
+	usageLogsNameSpanProbeSQL  = "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(*) FROM (SELECT 1 FROM logs FORCE INDEX (idx_logs_username) WHERE username = ? AND id BETWEEN ? AND ? LIMIT ?) AS bounded"
+)
+
+// usageLogsNameSpanPageWhere narrows the page to the window's id span. The
+// predicates are a superset-equivalent: every row in the window lies inside
+// the span, and all original predicates still apply.
+func usageLogsNameSpanPageWhere(where *usageLogWhere, low, high int64) *usageLogWhere {
+	w := &usageLogWhere{clauses: append([]string{}, where.clauses...), args: append([]any{}, where.args...)}
+	w.add("id BETWEEN ? AND ?", low, high)
+	return w
+}
+
+// usageLogsPageQuery picks the page source. Any probe failure, an empty
+// window or a heavy name falls back to the unchanged native page query.
+func (m *Monitor) usageLogsPageQuery(ctx context.Context, db usageLogsQuerier, f usageLogFilter, where *usageLogWhere,
+	page, size int, cursor *usageLogCursor, deferTotal bool) (string, []any) {
+	if m.usageLogsMySQL() && usageLogsUseNameSpan(f) {
+		started := time.Now()
+		low, high, ok := usageLogsNameSpanPageBounds(ctx, db, f)
+		usageLogsObserve("list_plan", started, f)
+		if ok {
+			return usageLogsPageSQL(usageLogsNameSpanPageWhere(where, low, high), "logs FORCE INDEX (idx_logs_username)", page, size, cursor, deferTotal)
+		}
+	}
+	return usageLogsPageSQL(where, m.usageLogsPageSource(f), page, size, cursor, deferTotal)
+}
+
+func usageLogsNameSpanPageBounds(ctx context.Context, db usageLogsQuerier, f usageLogFilter) (int64, int64, bool) {
+	var low, high sql.NullInt64
+	if err := db.QueryRowContext(ctx, usageLogsNameSpanBoundsSQL, f.Start, f.End).Scan(&low, &high); err != nil || !low.Valid || !high.Valid {
+		return 0, 0, false
+	}
+	var rows int64
+	if err := db.QueryRowContext(ctx, usageLogsNameSpanProbeSQL, f.Username, low.Int64, high.Int64, usageLogsNameSpanPageMaxRows+1).Scan(&rows); err != nil {
+		return 0, 0, false
+	}
+	return low.Int64, high.Int64, rows <= usageLogsNameSpanPageMaxRows
 }
