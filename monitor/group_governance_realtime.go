@@ -298,7 +298,7 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 	// The expensive reads and rule evaluation finish before the short writer
 	// transaction. CAS on both rows prevents two instances (or an older binary
 	// during a rollout) from consuming a pass twice.
-	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return ggReadBudgetError(parent, ctx, m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if prior.pub.ID == 0 {
 			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&pub)
 			if res.Error != nil {
@@ -338,7 +338,7 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // ggErrorMinuteRetentionBatch bounds one retention pass. At the 30-second
@@ -462,12 +462,13 @@ func (m *Monitor) applyGroupGovernanceConfig(report *ggRealtimeReport, snapshot 
 	}
 }
 
-// ggReadBudgetError names an exhausted read budget. When it runs out,
-// database/sql ends the transaction and the next statement only reports
-// "transaction has already been committed or rolled back".
+// ggReadBudgetError names an exhausted pass budget. The read and the publish
+// transactions share it; when it runs out, database/sql ends the transaction
+// and the next statement only reports "transaction has already been
+// committed or rolled back".
 func ggReadBudgetError(parent, ctx context.Context, err error) error {
-	if ctx.Err() != nil && parent.Err() == nil {
-		return fmt.Errorf("近期指标读取超过 %s 预算: %w", groupGovernanceReadBudget, ctx.Err())
+	if err != nil && ctx.Err() != nil && parent.Err() == nil {
+		return fmt.Errorf("近期指标读取或发布超过 %s 预算: %w", groupGovernanceReadBudget, ctx.Err())
 	}
 	return err
 }
