@@ -18,13 +18,13 @@ function harness(){
   const legacySearch=elements.get('usageSearch');legacySearch.value='unchanged search';
   const document={readyState:'complete',getElementById:id=>elements.get(id),createElement:()=>new Element()};
   const group={id:901,name:'示例集团'},user={user_id:9001,group_id:901,username:'DEMO_<script>alert(1)</script>'};
-  let pending=[];
+  let pending=[],lastCore=null;
   function response(data,status=200){return {ok:status>=200&&status<300,status,json:async()=>data};}
   const fetch=(url,options)=>{
     requests.push({url,options});
     if(url==='/usage/groups')return Promise.resolve(response({groups:[group]}));
     if(url==='/usage/users')return Promise.resolve(response({users:[user]}));
-    if(url.startsWith('/usage/analysis/details?')){if(pending.length)return pending.shift()(url,options);return Promise.resolve(response(bundle(report(3))));}
+    if(url.startsWith('/usage/analysis/details?')){if(/part=extra/.test(url)&&lastCore)return lastCore;if(pending.length)return lastCore=pending.shift()(url,options);return Promise.resolve(response(bundle(report(3))));}
     if(url.startsWith('/usage/analysis/overview?'))return Promise.resolve(response({through:1795622400,window:{current_window:{from:1795536000,to:1795622400},baseline_window:{from:1795449600,to:1795536000}},rows:[]}));
     if(url.startsWith('/usage/analysis?')){if(pending.length)return pending.shift()(url,options);return Promise.resolve(response({members:[user],report:report(3)}));}
     throw Error('unexpected route '+url);
@@ -72,7 +72,7 @@ test('full-day labels avoid half-open date ambiguity without changing windows',(
 test('analysis is lazy, scoped and preserves old page context',async()=>{
   const h=harness();assert.equal(h.requests.length,0);
   await h.get('usageAnalysisEntry').onclick();
-  assert.equal(h.requests.length,3);assert.match(h.requests[2].url,/group_id=901/);assert.match(h.requests[2].url,/\/usage\/analysis\/details\?/);
+  assert.equal(h.requests.length,4);assert.match(h.requests[2].url,/group_id=901/);assert.match(h.requests[2].url,/\/usage\/analysis\/details\?.*part=core/);assert.match(h.requests[3].url,/part=extra/);
   assert.equal(h.get('caResults').hidden,false);assert.match(h.get('caRows').innerHTML,/¥3\.00/);
   assert.match(h.get('caUser').innerHTML,/&lt;script&gt;/);assert.doesNotMatch(h.get('caUser').innerHTML,/<script>/);
   assert.equal(h.legacySearch.value,'unchanged search');
@@ -144,6 +144,18 @@ test('workday and explicit-date baselines reach the server and hide for macro gr
  assert.equal(h.get('caBaselineDate').hidden,true);assert.match(h.requests.at(-1).url,/baseline=previous/);
  h.get('caGrain').value='hour';h.get('caGrain').onchange();await tick();
  assert.equal(h.get('caBaseline').value,'date');assert.equal(h.get('caBaselineDate').hidden,false);assert.match(h.requests.at(-1).url,/baseline=date%3A2026-12-04/);
+});
+
+test('core result shows first; heat and quality wait for the extra part of the same version',async()=>{
+ const h=harness(),oldFetch=h.context.fetch,core=bundle(report(4));let release;
+ const extra={...bundle(report(4)),version:'synthetic-version-2'};
+ h.context.fetch=async(url,opt)=>{if(/part=extra/.test(url)){await new Promise(ok=>{release=ok;});return {ok:true,status:200,json:async()=>extra};}if(url.startsWith('/usage/analysis/details?'))return {ok:true,status:200,json:async()=>core};return oldFetch(url,opt);};
+ const done=h.get('usageAnalysisEntry').onclick();for(let i=0;i<10&&!release;i++)await tick();
+ assert.equal(h.get('caResults').hidden,false,'core result is visible before the extra part');
+ assert.match(h.get('caHeat').innerHTML,/正在读取/);assert.match(h.get('caQualityRange').textContent,/正在读取/);
+ release();await done;
+ assert.match(h.get('caHeat').innerHTML,/汇总版本刚刚更新/,'a part from another version is not mixed in');
+ assert.match(h.get('caQualityRange').textContent,/汇总版本刚刚更新/);
 });
 
 test('week/month controls show their actual baseline and restore daily choice',async()=>{
@@ -280,7 +292,7 @@ test('today without a sealed hour falls back to the suggested previous day once'
  const h=harness(),oldFetch=h.context.fetch,d=bundle(report(80)),seen=[];
  h.context.fetch=async(url,opt)=>{if(url.startsWith('/usage/analysis/details?')){seen.push(new URLSearchParams(url.split('?')[1]).get('date'));return seen.length===1?{ok:false,status:503,json:async()=>({error:'今天还没有',code:'today_not_ready',suggested_date:'2026-01-01'})}:{ok:true,status:200,json:async()=>d};}return oldFetch(url,opt);};
  await h.get('usageAnalysisEntry').onclick();
- assert.equal(seen.length,2);assert.equal(seen[1],'2026-01-01');assert.equal(h.get('caDate').value,'2026-01-01');
+ assert.equal(seen.length,3);assert.equal(seen[1],'2026-01-01');assert.equal(seen[2],'2026-01-01','extra part follows the fallback date');assert.equal(h.get('caDate').value,'2026-01-01');
  assert.equal(h.get('caResults').hidden,false);assert.match(h.get('caStatus').textContent,/已改为查看 2026-01-01/);
 });
 
@@ -288,7 +300,7 @@ test('busy 503 waits the Retry-After hint and retries once',async()=>{
  const h=harness(),oldFetch=h.context.fetch,d=bundle(report(80));let n=0;
  h.context.fetch=async(url,opt)=>{if(url.startsWith('/usage/analysis/details?')){n++;return n===1?{ok:false,status:503,headers:{get:k=>k==='Retry-After'?'1':null},json:async()=>({error:'繁忙'})}:{ok:true,status:200,json:async()=>d};}return oldFetch(url,opt);};
  await h.get('usageAnalysisEntry').onclick();
- assert.equal(n,2);assert.equal(h.get('caResults').hidden,false);
+ assert.equal(n,3,'busy retry once, then the extra part');assert.equal(h.get('caResults').hidden,false);
 });
 
 function overviewRow(gid,name,reqNow,reqBefore,activity){

@@ -92,17 +92,28 @@
         const data=await load('/usage/analysis/overview?'+p,controller.signal);if(!state.active||seq!==state.seq)return;panels.setOverview(data);$('caStatus').textContent=(data.__fallbackNote||'')+'同一时段批量汇总 · '+data.rows.length+' 家客户 · 数据水位 '+stamp(data.through)+'（北京）';return;
       }
       panels.clearDetails();
+      p.set('part','core');
       const data=await load('/usage/analysis/details?'+p,controller.signal);
       if(!state.active||seq!==state.seq)return;
+      data.__extra='pending';
       state.bundle=data;state.report=data.report;state.selected=state.focus??Math.max(0,data.report.points.length-1);
       $('caStatus').textContent=(data.__fallbackNote||'')+'本地汇总 · '+data.members.length+' 个账号 · 数据水位 '+stamp(data.report.plan.through)+'（北京） · 同版结果 '+data.version.slice(0,8);
       $('caResults').hidden=false;render();panels.setDetails(data);
+      await loadExtra(p,seq,controller);
     }
     catch(e){if(e.name!=='AbortError'&&seq===state.seq)$('caStatus').textContent=e.message;}
     finally{if(seq===state.seq)$('usageAnalysisView').setAttribute('aria-busy','false');}
   }
   // "date" asks for one explicit earlier day; default to the day before the
   // viewed date, the server rejects a day that is not earlier.
+  // Second request for the slow panels (7-day heat map, request quality).
+  // A newer query aborts it through the shared controller.
+  async function loadExtra(p,seq,controller){
+    // The core read may have fallen back to the suggested previous day.
+    p.set('part','extra');p.set('date',$('caDate').value);
+    try{const extra=await load('/usage/analysis/details?'+p,controller.signal);if(state.active&&seq===state.seq)panels.setExtra(extra);}
+    catch(e){if(e.name!=='AbortError'&&state.active&&seq===state.seq)panels.extraError(e.message);}
+  }
   function syncBaselineDate(){
     const el=$('caBaselineDate'),on=!$('caBaseline').disabled&&$('caBaseline').value==='date';el.hidden=!on;
     if(on&&!el.value){const d=new Date($('caDate').value+'T00:00:00+08:00');d.setUTCDate(d.getUTCDate()-1);el.value=new Date(d.getTime()+8*3600e3).toISOString().slice(0,10);}

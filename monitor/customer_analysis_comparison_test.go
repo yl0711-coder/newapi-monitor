@@ -283,3 +283,36 @@ func TestCustomerAnalysisDailySummarySurvivesHourlyRetentionGap(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomerAnalysisDetailsPartsSplitTheSameResponse(t *testing.T) {
+	_, r, path := newCompleteAnalysisHTTP(t)
+	get := func(part string) (int, analysisDetails) {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", path+"&part="+part, nil))
+		var d analysisDetails
+		if w.Code == 200 {
+			if e := json.Unmarshal(w.Body.Bytes(), &d); e != nil {
+				t.Fatal(e)
+			}
+		}
+		return w.Code, d
+	}
+	_, all := get("all")
+	code, core := get("core")
+	if code != 200 || core.Part != "core" || len(core.Report.Points) != 14 || len(core.Daily.Points) != 90 || core.Focus.Current.Totals.Requests != 2 {
+		t.Fatalf("core %d %+v", code, core)
+	}
+	if len(core.Heat.Points) != 0 || core.Quality.Reason != "" || core.HeatReason != "" {
+		t.Fatal("core part computed the slow panels")
+	}
+	code, extra := get("extra")
+	if code != 200 || extra.Part != "extra" || len(extra.Report.Points) != 0 || len(extra.Daily.Points) != 0 || extra.Version != core.Version {
+		t.Fatalf("extra %d %+v", code, extra)
+	}
+	if len(all.Heat.Points) != 168 || len(extra.Heat.Points) != 168 || extra.HeatReason != all.HeatReason || extra.Quality.Reason != all.Quality.Reason || extra.Focus.Current.Totals.Requests != 2 {
+		t.Fatal("extra part differs from the combined response")
+	}
+	if code, _ := get("other"); code != 400 {
+		t.Fatal("unknown part accepted", code)
+	}
+}
