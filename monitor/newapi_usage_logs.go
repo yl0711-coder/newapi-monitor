@@ -677,7 +677,7 @@ func (m *Monitor) serveUsageLogsList(c *gin.Context) {
 			return
 		}
 	}
-	query, args := usageLogsPageSQL(where, m.usageLogsPageSource(pageFilter), page, size, cursor, deferTotal)
+	query, args := m.usageLogsPageQuery(ctx, db, pageFilter, where, page, size, cursor, deferTotal)
 	// Late row lookup: page through the (created_at, id) order using only the
 	// index (a created_at/id index covers a time-only filter), then read the
 	// full rows, including the large content/other columns, for this page only.
