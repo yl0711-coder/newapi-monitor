@@ -215,3 +215,52 @@ func TestFinanceRechargeRebuildBudgetsAndCancelDoNotPublish(t *testing.T) {
 		t.Fatal("invalid operation changed publications", count, err)
 	}
 }
+
+// Undoing a correction that started before the domain's first ratio writes a
+// guarded-recovery row with no ratio at the window start ("no record from
+// here"). Rebuilding a verified hour there must publish it as unknown again,
+// as before the correction, not fail the whole recovery (12-08, 4sapi).
+func TestFinanceRechargeRebuildRecoveryNoRecordHourIsUnknown(t *testing.T) {
+	m, _, original, correction := rechargeRebuildFixture(t)
+	// The domain has no ratio before the correction window.
+	if err := m.storeDB.Where("domain=? AND effective_at<=?", correction.Domain, correction.FromTs).Delete(&ChannelFinanceVersion{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	appendRechargeTestCorrection(t, m.storeDB, correction)
+	ctx := context.Background()
+	if _, err := rebuildFinanceRechargeEconomics(ctx, m.storeDB, []FinanceRechargeCorrection{correction}, 172800); err != nil {
+		t.Fatal(err)
+	}
+	var top ChannelFinanceVersion
+	if err := m.storeDB.Where("domain=?", correction.Domain).Order("version DESC").First(&top).Error; err != nil {
+		t.Fatal(err)
+	}
+	noRecord := ChannelFinanceVersion{Domain: correction.Domain, Version: top.Version + 1, SnapshotJSON: `{"domain":"` + correction.Domain + `"}`,
+		EffectiveAt: correction.FromTs, CreatedAt: 172800, UpdatedBy: "guarded-recovery:fixture"}
+	if err := m.storeDB.Create(&noRecord).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := rebuildFinanceRechargeEconomics(ctx, m.storeDB, []FinanceRechargeCorrection{correction}, 172800)
+	if err != nil || len(result) != 1 || result[0].RebuiltHours != 1 {
+		t.Fatal("recovery no-record hour failed the rebuild", result, err)
+	}
+	var current ChannelEconomicsHourCurrent
+	if err := m.storeDB.Where("logical_key=?", original.LogicalKey).First(&current).Error; err != nil {
+		t.Fatal(err)
+	}
+	var now ChannelEconomicsHourPublication
+	if err := m.storeDB.Where("publication_id=?", current.PublicationID).First(&now).Error; err != nil {
+		t.Fatal(err)
+	}
+	if now.CorrectedCostKnown || now.ProfitKnown || now.FinanceVersion != 0 {
+		t.Fatal("no-record hour priced after recovery", now.CorrectedCostKnown, now.ProfitKnown, now.FinanceVersion)
+	}
+	// Any other row without a ratio is still a configuration error.
+	noRecord.ID, noRecord.Version, noRecord.UpdatedBy = 0, noRecord.Version+1, "Root User"
+	if err := m.storeDB.Create(&noRecord).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rebuildFinanceRechargeEconomics(ctx, m.storeDB, []FinanceRechargeCorrection{correction}, 172800); err == nil || !strings.Contains(err.Error(), "缺少有效充值比例") {
+		t.Fatal("manual row without ratio was accepted", err)
+	}
+}
