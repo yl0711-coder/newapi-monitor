@@ -361,3 +361,53 @@ func TestFinanceRechargeMaintenanceExecuteWaitsForConcurrentWriter(t *testing.T)
 		t.Fatal("execute reported success without new versions")
 	}
 }
+
+// A failed or expired task no longer needs a host-side archive: once the
+// operator stops it (uncommitted), a new explicit prepare replaces it. The
+// stopped task can never execute; an unstopped task is never replaced.
+func TestFinanceRechargeMaintenanceStoppedTaskCanBeReplaced(t *testing.T) {
+	m, r, _ := rechargeMaintenanceFixture(t)
+	before := guardedVersionRows(t, m.storeDB)
+	first := prepareRechargeMaintenanceHTTP(t, m, r)
+	base := "/finance/recharge-maintenance/tasks/" + first + "/"
+	if w := rechargeMaintenanceHTTP(m, r, base+"approve", first, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	time.Sleep(1100 * time.Millisecond) // a new plan carries a new creation second
+	if again := prepareRechargeMaintenanceHTTP(t, m, r); again != first {
+		t.Fatal("unstopped task replaced")
+	}
+	if w := rechargeMaintenanceHTTP(m, r, base+"stop", first, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	second := prepareRechargeMaintenanceHTTP(t, m, r)
+	if second == first {
+		t.Fatal("stopped task was not replaced")
+	}
+	if _, err := os.Lstat(filepath.Join(m.cfg.FinanceRechargeTaskDir, "prepared-"+first+".stopped.json")); err != nil {
+		t.Fatal("replaced pointer not kept", err)
+	}
+	m.cfg.FinanceRechargeExecutionEnabled = true
+	if w := rechargeMaintenanceHTTP(m, r, base+"execute", first, roleRoot); w.Code == 200 {
+		t.Fatal("stopped task executed after replacement")
+	}
+	if !reflect.DeepEqual(before, guardedVersionRows(t, m.storeDB)) {
+		t.Fatal("stopped task wrote money rows")
+	}
+	next := "/finance/recharge-maintenance/tasks/" + second + "/"
+	for _, action := range []string{"approve", "execute"} {
+		if w := rechargeMaintenanceHTTP(m, r, next+action, second, roleRoot); w.Code != 200 {
+			t.Fatal(action, w.Code, w.Body.String())
+		}
+	}
+	if len(guardedVersionRows(t, m.storeDB)) <= len(before) {
+		t.Fatal("replacement task did not execute")
+	}
+	// A committed task is never replaced and cannot be stopped.
+	if w := rechargeMaintenanceHTTP(m, r, next+"stop", second, roleRoot); w.Code == 200 {
+		t.Fatal("committed task stopped")
+	}
+	if again := prepareRechargeMaintenanceHTTP(t, m, r); again != second {
+		t.Fatal("committed task replaced")
+	}
+}
