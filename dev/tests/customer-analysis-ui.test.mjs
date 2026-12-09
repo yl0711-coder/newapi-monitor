@@ -130,6 +130,22 @@ test('visual layout stays scoped and keeps detailed data accessible',async()=>{
   assert.equal(chart.option.tooltip.textStyle.color,'#e2e8f0');
 });
 
+test('workday and explicit-date baselines reach the server and hide for macro grains',async()=>{
+ const h=harness();await h.get('usageAnalysisEntry').onclick();
+ h.get('caDate').value='2026-12-08';
+ h.get('caBaseline').value='workday';h.get('caBaseline').onchange();await tick();
+ assert.match(h.requests.at(-1).url,/baseline=workday/);assert.equal(h.get('caBaselineDate').hidden,true);
+ h.get('caBaseline').value='date';h.get('caBaseline').onchange();await tick();
+ assert.equal(h.get('caBaselineDate').hidden,false);assert.equal(h.get('caBaselineDate').value,'2026-12-07','defaults to the day before the viewed date');
+ assert.match(h.requests.at(-1).url,/baseline=date%3A2026-12-07/);
+ h.get('caBaselineDate').value='2026-12-04';h.get('caBaselineDate').onchange();await tick();
+ assert.match(h.requests.at(-1).url,/baseline=date%3A2026-12-04/);
+ h.get('caGrain').value='month';h.get('caGrain').onchange();await tick();
+ assert.equal(h.get('caBaselineDate').hidden,true);assert.match(h.requests.at(-1).url,/baseline=previous/);
+ h.get('caGrain').value='hour';h.get('caGrain').onchange();await tick();
+ assert.equal(h.get('caBaseline').value,'date');assert.equal(h.get('caBaselineDate').hidden,false);assert.match(h.requests.at(-1).url,/baseline=date%3A2026-12-04/);
+});
+
 test('week/month controls show their actual baseline and restore daily choice',async()=>{
  const h=harness();await h.get('usageAnalysisEntry').onclick();
  h.get('caBaseline').value='week';h.get('caGrain').value='month';h.get('caGrain').onchange();await tick();

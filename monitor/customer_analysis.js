@@ -19,7 +19,7 @@
     if(!$('tab-usage')||$('usageAnalysisView'))return;
     const root=document.createElement('section');root.id='usageAnalysisView';root.hidden=true;
     root.innerHTML='<div class="ca-breadcrumb"><button type="button" class="g-link" id="caBack">← 用户用量</button><span>/</span><span>客户分析</span></div><div class="ca-page-head"><div><h2>客户用量分析</h2><p class="ca-subtitle" id="caContext">对比客户使用变化，了解每天的忙闲时段。</p></div><button type="button" class="btn" id="caAllCustomers">全部客户对比</button></div>'+
-      '<div class="ca-filter-bar"><label class="ca-field">客户<select class="uinput" id="caGroup" aria-label="客户"></select></label><label class="ca-field">账号范围<select class="uinput" id="caUser" aria-label="账号"></select></label><label class="ca-field">查看日期<input class="uinput" type="date" id="caDate"></label><label class="ca-field">对比基准<select class="uinput" id="caBaseline"><option value="previous">前一天同时段</option><option value="week">上周同一天同时段</option></select></label><button type="button" class="btn ca-apply" id="caApply">更新分析</button></div>'+
+      '<div class="ca-filter-bar"><label class="ca-field">客户<select class="uinput" id="caGroup" aria-label="客户"></select></label><label class="ca-field">账号范围<select class="uinput" id="caUser" aria-label="账号"></select></label><label class="ca-field">查看日期<input class="uinput" type="date" id="caDate"></label><label class="ca-field">对比基准<span class="ca-baseline"><select class="uinput" id="caBaseline"><option value="previous">前一天同时段</option><option value="week">上周同一天同时段</option><option value="workday">上一个工作日同时段</option><option value="date">指定日期同时段</option></select><input class="uinput" type="date" id="caBaselineDate" aria-label="对照日期" hidden></span></label><button type="button" class="btn ca-apply" id="caApply">更新分析</button></div>'+
       '<p id="caScopeNotice" class="ca-note" hidden></p><div id="caStatus" class="ca-status" role="status" aria-live="polite"></div><div id="caResults" hidden><div class="ca-heading ca-scope-head"><p id="caScopeRange" class="ca-note"></p><button type="button" class="g-link" id="caResetFocus" hidden>返回完整范围</button></div><div class="ca-summary" id="caSummary"></div><p id="caInsight" class="ca-note"></p><p id="caActivity" class="ca-note"></p>'+
       '<div class="card"><div class="card-header ca-section-head"><div><h3>用量趋势</h3><p>暖色为所选时段，灰色为对照时段</p></div><div class="ca-chart-controls"><label class="ca-field">时间粒度<select class="uinput" id="caGrain"><option value="minute">1 分钟</option><option value="5minute">5 分钟</option><option value="15minute">15 分钟</option><option value="hour" selected>小时</option><option value="day">日</option><option value="week">连续七天</option><option value="month">月度同进度</option></select></label><label class="ca-field" id="caHourField" hidden>查看小时<select class="uinput" id="caHour"></select></label><label class="ca-field">查看指标<select class="uinput" id="caMetric"><option value="money">消费金额</option><option value="requests">用量请求数</option><option value="tokens">Tokens</option><option value="rpm">平均 RPM</option><option value="tpm">平均 TPM</option></select></label></div></div><p id="caRange" class="ca-note"></p><div id="caChart" class="ca-chart"></div><p id="caCoverage" class="ca-note"></p><details class="ca-data"><summary>查看时段明细</summary><button type="button" class="g-link" id="caTrendExport">导出 CSV</button><div class="ca-table-scroll"><table><thead id="caTableHead"><tr><th>时段</th><th class="ca-right">消费金额</th><th class="ca-right">对照消费</th><th class="ca-right">变化</th><th class="ca-right">用量请求</th><th class="ca-right">Tokens</th><th class="ca-right">平均 RPM</th><th class="ca-right">平均 TPM</th></tr></thead><tbody id="caRows"></tbody></table></div></details></div>'+
       '<details class="ca-method"><summary>数据口径与说明</summary><p class="ca-note">人民币展示，无汇率换算。消费不是毛利；本期不提供毛利。请求数为用量记录，不是包含上游重试的所有尝试。历史缺口不补零，分钟峰值不能由较大时间桶的平均值代替。</p></details></div>';
@@ -32,7 +32,7 @@
     $('caResetFocus').onclick=()=>query();$('caDays').onchange=()=>panels.renderDaily();
     $('caBack').onclick=()=>close(true);$('caApply').onclick=()=>query(true);
     $('caAllCustomers').onclick=()=>{$('caScopeNotice').hidden=true;$('caGroup').value='';populateUsers();query();};
-    $('caGroup').onchange=()=>{$('caScopeNotice').hidden=true;populateUsers();query();};$('caUser').onchange=()=>{$('caScopeNotice').hidden=true;query();};$('caDate').onchange=()=>query();$('caBaseline').onchange=()=>query();
+    $('caGroup').onchange=()=>{$('caScopeNotice').hidden=true;populateUsers();query();};$('caUser').onchange=()=>{$('caScopeNotice').hidden=true;query();};$('caDate').onchange=()=>query();$('caBaseline').onchange=()=>{syncBaselineDate();query();};$('caBaselineDate').onchange=()=>query();
     $('caGrain').onchange=()=>{$('caHourField').hidden=$('caGrain').value!=='minute';query();};$('caHour').onchange=()=>query();
     $('caMetric').onchange=()=>{state.metric=$('caMetric').value;render();};
     $('caRows').onclick=e=>{const b=e.target.closest('[data-ca-point]');if(!b)return;state.focus=Number(b.dataset.caPoint);query(false,true);};
@@ -82,7 +82,7 @@
     $('caOverview').hidden=true;
     const group=state.groups.find(g=>String(g.id)===gid),user=state.users.find(u=>String(u.user_id)===$('caUser').value);
     $('caContext').textContent=gid===''?'先看哪些客户用量有变化，再进入客户查看详细趋势。':(group?.name||(gid==='0'?'未分组账号':'客户 #'+gid))+' · '+(user?.username||'客户全部账号')+' · 相同时段对比';
-    const p=new URLSearchParams({group_id:gid,date:$('caDate').value,grain:$('caGrain').value,baseline:$('caBaseline').disabled?'previous':$('caBaseline').value,hour:$('caHour').value});
+    const p=new URLSearchParams({group_id:gid,date:$('caDate').value,grain:$('caGrain').value,baseline:baselineParam(),hour:$('caHour').value});
     if(state.focus!==null)p.set('point',String(state.focus));
     if(gid==='')p.set('period',$('caOverviewPeriod')?.value||'day');
     if($('caUser').value)p.set('user_id',$('caUser').value);if(fresh)p.set('refresh','1');
@@ -101,6 +101,14 @@
     catch(e){if(e.name!=='AbortError'&&seq===state.seq)$('caStatus').textContent=e.message;}
     finally{if(seq===state.seq)$('usageAnalysisView').setAttribute('aria-busy','false');}
   }
+  // "date" asks for one explicit earlier day; default to the day before the
+  // viewed date, the server rejects a day that is not earlier.
+  function syncBaselineDate(){
+    const el=$('caBaselineDate'),on=!$('caBaseline').disabled&&$('caBaseline').value==='date';el.hidden=!on;
+    if(on&&!el.value){const d=new Date($('caDate').value+'T00:00:00+08:00');d.setUTCDate(d.getUTCDate()-1);el.value=new Date(d.getTime()+8*3600e3).toISOString().slice(0,10);}
+    el.max=$('caDate').value;
+  }
+  function baselineParam(){const el=$('caBaseline');if(el.disabled)return 'previous';return el.value==='date'?'date:'+$('caBaselineDate').value:el.value||'previous';}
   function syncBaseline(){
     const macro=$('caGroup').value!==''&&['week','month'].includes($('caGrain').value),el=$('caBaseline');
     if(macro){
@@ -108,8 +116,9 @@
       const week=$('caGrain').value==='week';el.innerHTML='<option value="'+(week?'previous_7_days':'previous_month_same_progress')+'">'+(week?'前一段连续七天':'上月同进度')+'</option>';el.value=week?'previous_7_days':'previous_month_same_progress';el.disabled=true;
     }else{
       const value=el.disabled?state.savedBaseline:(el.value||'previous');
-      el.innerHTML='<option value="previous">前一天同时段</option><option value="week">上周同一天同时段</option>';el.value=value;el.disabled=false;
+      el.innerHTML='<option value="previous">前一天同时段</option><option value="week">上周同一天同时段</option><option value="workday">上一个工作日同时段</option><option value="date">指定日期同时段</option>';el.value=value;el.disabled=false;
     }
+    syncBaselineDate();
   }
   function renderSummary(){
     const p=state.bundle?.focus;if(!p)return;
@@ -137,7 +146,7 @@
   function render(){
     const report=state.report;if(!report)return;const points=report.points,plan=report.plan;
     renderSummary();
-    const baseline=plan.baseline==='previous_7_days'?'前一段连续七天':plan.baseline==='previous_month_same_progress'?'上月同进度':plan.baseline==='week'?'上周同一时段':'前一天同一时段';
+    const baseline=plan.baseline==='previous_7_days'?'前一段连续七天':plan.baseline==='previous_month_same_progress'?'上月同进度':plan.baseline==='week'?'上周同一时段':plan.baseline==='workday'?'上一个工作日同一时段':plan.baseline.startsWith('date:')?plan.baseline.slice(10)+' 同一时段':'前一天同一时段';
     $('caRange').textContent=points.length?stamp(points[0].current_window.from)+' → '+stamp(points.at(-1).current_window.to)+' · 对比 '+baseline+'（北京）':'';
     const complete=points.filter(p=>p.current.available&&p.baseline_value.available).length;
     const viewed=points[state.selected]||points.at(-1),days=w=>+((w.to-w.from)/86400).toFixed(1),uneven=viewed&&days(viewed.current_window)!==days(viewed.baseline_window);

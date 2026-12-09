@@ -6,6 +6,7 @@ package customeranalysis
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -66,8 +67,9 @@ func BuildPlan(r Request, now time.Time, through int64) (Plan, error) {
 	if d.After(today) || d.Before(today.AddDate(0, 0, -365)) {
 		return p, fmt.Errorf("%w: 仅支持最近一年且不能选择未来日期", ErrInput)
 	}
-	if r.Baseline != "previous" && r.Baseline != "week" {
-		return p, fmt.Errorf("%w: 对照方式无效", ErrInput)
+	shiftDays, err := baselineShift(r.Baseline, d, today)
+	if err != nil {
+		return p, err
 	}
 	end := d.AddDate(0, 0, 1).Unix()
 	if d.Equal(today) {
@@ -81,10 +83,7 @@ func BuildPlan(r Request, now time.Time, through int64) (Plan, error) {
 	if end <= d.Unix() {
 		return p, ErrNotReady
 	}
-	shift := int64(86400)
-	if r.Baseline == "week" {
-		shift *= 7
-	}
+	shift := int64(shiftDays(d)) * 86400
 	add := func(label string, from, to, bf, bt int64) {
 		p.Pairs = append(p.Pairs, Pair{Label: label, Current: Window{from, to}, Baseline: Window{bf, bt}})
 	}
@@ -110,7 +109,9 @@ func BuildPlan(r Request, now time.Time, through int64) (Plan, error) {
 		for i := r.Days - 1; i >= 0; i-- {
 			from := d.AddDate(0, 0, -i).Unix()
 			to := min(from+86400, end)
-			add(time.Unix(from, 0).In(CST).Format("01-02"), from, to, from-shift, to-shift)
+			// "workday" depends on each day's weekday; the others are fixed.
+			back := int64(shiftDays(d.AddDate(0, 0, -i))) * 86400
+			add(time.Unix(from, 0).In(CST).Format("01-02"), from, to, from-back, to-back)
 		}
 	case "week":
 		p.Baseline = "previous_7_days"
@@ -133,6 +134,52 @@ func BuildPlan(r Request, now time.Time, through int64) (Plan, error) {
 		return p, ErrNotReady
 	}
 	return p, nil
+}
+
+// BaselineDatePrefix marks an explicit comparison day: "date:2026-12-05".
+const BaselineDatePrefix = "date:"
+
+// baselineShift returns how many calendar days back the comparison lies for
+// a given day. Days are whole CST days, so the time of day is kept.
+//   - previous: the day before;
+//   - week: the same weekday a week earlier;
+//   - workday: the previous Monday–Friday (Monday compares with Friday);
+//     statutory holidays and make-up workdays are not known here;
+//   - date:YYYY-MM-DD: one explicit earlier day (fixed distance), at most a
+//     year before today.
+func baselineShift(baseline string, selected, today time.Time) (func(time.Time) int, error) {
+	switch baseline {
+	case "previous":
+		return func(time.Time) int { return 1 }, nil
+	case "week":
+		return func(time.Time) int { return 7 }, nil
+	case "workday":
+		return func(day time.Time) int {
+			switch day.Weekday() {
+			case time.Monday:
+				return 3
+			case time.Sunday:
+				return 2
+			default:
+				return 1
+			}
+		}, nil
+	}
+	if text, ok := strings.CutPrefix(baseline, BaselineDatePrefix); ok {
+		b, err := time.ParseInLocation("2006-01-02", text, CST)
+		if err != nil || b.Format("2006-01-02") != text {
+			return nil, fmt.Errorf("%w: 对照日期无效", ErrInput)
+		}
+		days := int(selected.Sub(b).Hours() / 24)
+		if days < 1 {
+			return nil, fmt.Errorf("%w: 对照日期必须早于查看日期", ErrInput)
+		}
+		if b.Before(today.AddDate(0, 0, -365)) {
+			return nil, fmt.Errorf("%w: 对照日期仅支持最近一年", ErrInput)
+		}
+		return func(time.Time) int { return days }, nil
+	}
+	return nil, fmt.Errorf("%w: 对照方式无效", ErrInput)
 }
 
 // Focus selects one exact comparison scope for summaries, dimensions and

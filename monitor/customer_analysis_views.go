@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -415,9 +416,11 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	}
 	out.Focus = focused.Points[0]
 	stages.mark("focus")
+	// Week/month grains carry their own fixed baselines; the daily chart then
+	// compares with the previous day. Day-shift baselines apply unchanged.
 	dailyBaseline := "previous"
-	if p.Baseline == "week" {
-		dailyBaseline = "week"
+	if p.Baseline == "week" || p.Baseline == "workday" || strings.HasPrefix(p.Baseline, analysis.BaselineDatePrefix) {
+		dailyBaseline = p.Baseline
 	}
 	// A fixed 90-day observation set (one grouped read) lets the daily chart
 	// switch 7/14/30/90 locally, without changing the focused comparison scope.
