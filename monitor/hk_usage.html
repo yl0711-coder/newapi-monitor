@@ -31,6 +31,7 @@
     </select></label>
     <button type="submit">查询</button>
   </form>
+  {{if .Sync}}<p class="{{if .SyncWarn}}warn{{end}}" role="status">{{.Sync}}</p>{{end}}
   {{if .Message}}<p class="panel warn" role="status">{{.Message}}</p>{{else}}
   <div class="panel">
     <p>统计 {{.Date}} 00:00 → {{.End}}（结束不含）{{if .HaveComparison}} · 对照日期 {{.BaselineDate}}{{end}}</p>

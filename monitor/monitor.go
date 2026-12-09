@@ -912,6 +912,7 @@ func (m *Monitor) Start(ctx context.Context) {
 			m.goSupervised(ctx, "ecs_archive_recovery", m.startECSArchiveRecovery)
 		}
 	}
+	m.startHKUsageImport(ctx)
 	m.startSourceSupervisor(ctx)
 }
 

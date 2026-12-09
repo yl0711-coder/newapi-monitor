@@ -7,7 +7,7 @@ import (
 )
 
 const usageApplicationID = 0x53495553 // Dedicated file, not a Monitor or NewAPI DB.
-const usageStoreSchema = 1
+const usageStoreSchema = 2
 
 var (
 	ErrStore       = errors.New("site usage requires its own SQLite store")
@@ -82,6 +82,13 @@ CREATE TABLE site_usage_minutes (
     cache_read_known INTEGER NOT NULL,
     cache_write_known INTEGER NOT NULL,
     PRIMARY KEY (site_id, minute_start)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE site_usage_sync (
+    site_id TEXT PRIMARY KEY,
+    last_attempt_at INTEGER NOT NULL,
+    last_success_at INTEGER NOT NULL,
+    last_error TEXT NOT NULL,
+    pending_failures INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;`
 
 // OpenSQLite initializes only an empty or already-recognized dedicated store.
@@ -128,7 +135,7 @@ func ensureUsageStore(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, createUsageStore); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "PRAGMA application_id=0x53495553; PRAGMA user_version=1;")
+	_, err := tx.ExecContext(ctx, "PRAGMA application_id=0x53495553; PRAGMA user_version=2;")
 	return err
 }
 

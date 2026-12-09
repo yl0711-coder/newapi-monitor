@@ -77,6 +77,8 @@ type hkMetricRow struct {
 
 type hkUsagePage struct {
 	Date, Baseline, BaselineDate, End, Message string
+	Sync                                       string
+	SyncWarn                                   bool
 	Today, Comparison                          hkMetricRow
 	Hours                                      []hkHourView
 	HaveComparison                             bool
@@ -114,6 +116,9 @@ func buildHKUsagePage(ctx context.Context, cfg hkViewConfig, date, baseline stri
 		return p, err
 	}
 	defer db.Close()
+	if st, syncErr := store.ReadSync(ctx, siteusage.HongKongSite); syncErr == nil {
+		p.Sync, p.SyncWarn = hkSyncLine(st, now)
+	}
 	if end.Equal(d) {
 		p.Message = "今天尚无已结束的小时。"
 		return p, nil
@@ -215,4 +220,31 @@ func (c hkViewConfig) money(raw int64) string {
 		return "口径待确认"
 	}
 	return c.currency + " " + big.NewRat(raw, c.quotaPerUnit).FloatString(2)
+}
+
+// hkSyncStale is three missed five-minute imports.
+const hkSyncStale = 20 * time.Minute
+
+// hkSyncLine states how fresh the imported data is, so a stalled import is
+// never read as "no Hong Kong traffic".
+func hkSyncLine(st siteusage.SyncState, now time.Time) (string, bool) {
+	clock := func(unix int64) string {
+		if unix <= 0 {
+			return "无"
+		}
+		return time.Unix(unix, 0).In(hkUsageLocation).Format("01-02 15:04")
+	}
+	if st.LastAttemptAt == 0 {
+		return "尚未从香港站同步过数据，下表为空不代表香港站没有用量。", true
+	}
+	line := "最近成功同步 " + clock(st.LastSuccessAt) + " · 最新一条记录 " + clock(st.NewestRecordAt)
+	warn := st.LastSuccessAt == 0 || now.Sub(time.Unix(st.LastSuccessAt, 0)) > hkSyncStale
+	if warn {
+		line += " · 同步已超过 20 分钟未成功，数据可能不是最新"
+	}
+	if st.LastError != "" {
+		line += " · 最近一次同步有 " + strconv.Itoa(st.PendingFailures) + " 项未完成：" + st.LastError
+		warn = true
+	}
+	return line, warn
 }

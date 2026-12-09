@@ -73,6 +73,9 @@ internal/ecslogagent/**
 !internal/ecsarchive/
 internal/ecsarchive/**
 !internal/ecsarchive/*.go
+!internal/siteusage/
+internal/siteusage/**
+!internal/siteusage/*.go
 !cmd/
 cmd/**
 !cmd/hostagent/

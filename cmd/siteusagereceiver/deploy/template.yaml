@@ -1,0 +1,236 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Hong Kong site usage receiver: Aliyun SLS hk-usage -> validated, create-only
+  batches in a private S3 prefix, with its own DynamoDB cursor. Monitor reads
+  the prefix separately. Environment-specific values are parameters only.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: New private bucket for usage batches and receiver releases.
+  CursorTableName:
+    Type: String
+    Default: site-usage-receiver-cursors
+  SlsSecretArn:
+    Type: String
+    AllowedPattern: "arn:aws:secretsmanager:.+"
+    Description: Existing secret with the SLS read-only key pair (JSON access_key_id / access_key_secret).
+  SlsSecretKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Only if that secret is encrypted with a customer managed KMS key.
+  SlsEndpoint:
+    Type: String
+    AllowedPattern: "https://[a-z0-9-]+\\.log\\.aliyuncs\\.com"
+  SlsProject:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+  CodeKey:
+    Type: String
+    Default: ""
+    Description: >-
+      Key of the receiver zip under releases/ in BucketName. Leave empty on the
+      first deployment (bucket, table and roles only), then upload and set it.
+  ScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [DISABLED, ENABLED]
+  ArchiveRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 30
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+
+Conditions:
+  HasCode: !Not [!Equals [!Ref CodeKey, ""]]
+  HasKmsKey: !Not [!Equals [!Ref SlsSecretKmsKeyArn, ""]]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+  HasCodeAndTopic: !And [!Condition HasCode, !Condition HasAlarmTopic]
+
+Resources:
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          # Batches still under investigation are copied to hold/ first,
+          # which has no expiry.
+          - Id: expire-usage-batches
+            Status: Enabled
+            Prefix: site-usage/
+            ExpirationInDays: !Ref ArchiveRetentionDays
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ArchiveBucket.Arn, !Sub "${ArchiveBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  CursorTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref CursorTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: source, AttributeType: S}]
+      KeySchema: [{AttributeName: source, KeyType: HASH}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
+  ReceiverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/site-usage-receiver
+      RetentionInDays: 30
+
+  # Only this secret, this prefix (create + read, no list or delete) and this
+  # table (no scan or delete). It cannot touch the runtime-log bridge cursors.
+  ReceiverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: site-usage-receiver
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SlsSecretArn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub "${ArchiveBucket.Arn}/site-usage/v1/site=aliyun-hk/*"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !GetAtt CursorTable.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${ReceiverLogGroup.Arn}:*"
+              - !If
+                - HasKmsKey
+                - Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref SlsSecretKmsKeyArn
+                  Condition: {StringEquals: {"kms:ViaService": !Sub "secretsmanager.${AWS::Region}.amazonaws.com"}}
+                - !Ref AWS::NoValue
+
+  # Attach to whichever identity Monitor runs as: list and read the usage
+  # prefix only.
+  MonitorReaderPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read Hong Kong usage batches for Monitor import.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt ArchiveBucket.Arn
+            Condition: {StringLike: {"s3:prefix": ["site-usage/v1/site=aliyun-hk/*"]}}
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${ArchiveBucket.Arn}/site-usage/v1/site=aliyun-hk/*"
+
+  ReceiverFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasCode
+    Properties:
+      FunctionName: site-usage-receiver
+      Runtime: provided.al2023
+      Architectures: [arm64]
+      Handler: bootstrap
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt ReceiverRole.Arn
+      Code: {S3Bucket: !Ref ArchiveBucket, S3Key: !Ref CodeKey}
+      LoggingConfig: {LogGroup: !Ref ReceiverLogGroup}
+      Environment:
+        Variables:
+          SITE_USAGE_SLS_SECRET_ARN: !Ref SlsSecretArn
+          SITE_USAGE_SLS_ENDPOINT: !Ref SlsEndpoint
+          SITE_USAGE_SLS_PROJECT: !Ref SlsProject
+          SITE_USAGE_BUCKET: !Ref ArchiveBucket
+          SITE_USAGE_CURSOR_TABLE: !Ref CursorTable
+
+  # Retries off: a failed run leaves the cursor in place and the next
+  # scheduled run pulls the same page again.
+  ReceiverInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Condition: HasCode
+    Properties:
+      FunctionName: !Ref ReceiverFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  ReceiverSchedule:
+    Type: AWS::Events::Rule
+    Condition: HasCode
+    Properties:
+      Description: Pull Hong Kong usage every five minutes.
+      ScheduleExpression: rate(5 minutes)
+      State: !Ref ScheduleState
+      Targets: [{Id: receiver, Arn: !GetAtt ReceiverFunction.Arn}]
+
+  ReceiverSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasCode
+    Properties:
+      FunctionName: !Ref ReceiverFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReceiverSchedule.Arn
+
+  # Three failed runs in a row (15 minutes) means the cursor is stuck.
+  ReceiverErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasCode
+    Properties:
+      AlarmDescription: Hong Kong usage receiver keeps failing; its cursor is not moving.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ReceiverFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasCodeAndTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+
+Outputs:
+  BucketName: {Value: !Ref ArchiveBucket}
+  CursorTable: {Value: !Ref CursorTable}
+  ReceiverRoleArn: {Value: !GetAtt ReceiverRole.Arn}
+  MonitorReaderPolicyArn: {Value: !Ref MonitorReaderPolicy}
