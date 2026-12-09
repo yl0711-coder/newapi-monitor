@@ -5,6 +5,7 @@ package monitor
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -121,7 +122,9 @@ func serveFinanceRechargeTask(c *gin.Context, db *gorm.DB, dir, action string) {
 		return
 	}
 	if err != nil {
-		// Do not leak filesystem paths, account credentials or database errors.
+		// Do not leak filesystem paths, account credentials or database errors
+		// to the client; the operator log keeps the real cause.
+		slog.Warn("充值比例更正任务操作未完成", "action", action, "err", err)
 		c.JSON(http.StatusConflict, gin.H{"error": "任务校验未通过或状态暂不可读；请核对任务状态，勿重复创建任务"})
 		return
 	}

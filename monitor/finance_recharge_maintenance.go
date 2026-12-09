@@ -214,5 +214,13 @@ func (m *Monitor) serveFinanceRechargeConfiguredTask(c *gin.Context) {
 			return
 		}
 	}
-	serveFinanceRechargeTask(c, m.storeDB, filepath.Join(m.cfg.FinanceRechargeTaskDir, id), action)
+	db := m.storeDB
+	if action == "execute" {
+		// Execute reads, then writes money rows in one transaction. On the main
+		// connection (deferred) a background write committed in between fails
+		// it with SQLITE_BUSY or BUSY_SNAPSHOT (12-08); the queued writer takes the
+		// writer slot up front and waits instead.
+		db = m.queuedWriteStore()
+	}
+	serveFinanceRechargeTask(c, db, filepath.Join(m.cfg.FinanceRechargeTaskDir, id), action)
 }

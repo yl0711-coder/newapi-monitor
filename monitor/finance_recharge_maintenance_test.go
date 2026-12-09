@@ -4,6 +4,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func rechargeMaintenanceFixture(t *testing.T) (*Monitor, *gin.Engine, financeRechargeGuardPlan) {
@@ -296,4 +300,64 @@ func TestFinanceRechargeMaintenanceApplicationFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("synthetic closed SQLite and fixed proposal exported; no external source")
+}
+
+// 12-08 on production a background write committed between the execute
+// transaction's reads and its insert: the deferred transaction failed with
+// SQLITE_BUSY_SNAPSHOT (SQLITE_BUSY while the other writer still holds the
+// slot), rolled back, and the operator saw only a 409. Execute
+// must take the writer slot up front and wait for the other writer instead.
+func TestFinanceRechargeMaintenanceExecuteWaitsForConcurrentWriter(t *testing.T) {
+	m, r, _ := rechargeMaintenanceFixture(t)
+	// Same connection settings as the production store (deferred transactions).
+	prod, err := gorm.Open(sqlite.Open(m.cfg.StorePath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=temp_store(2)"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if conn, err := prod.DB(); err == nil {
+			_ = conn.Close()
+		}
+	})
+	m.storeDB = prod
+	t.Cleanup(m.closeQueuedWriteStore)
+	before := guardedVersionRows(t, m.storeDB)
+	id := prepareRechargeMaintenanceHTTP(t, m, r)
+	base := "/finance/recharge-maintenance/tasks/" + id + "/"
+	if w := rechargeMaintenanceHTTP(m, r, base+"approve", id, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	m.cfg.FinanceRechargeExecutionEnabled = true
+	locker, err := sql.Open("sqlite", m.cfg.StorePath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = locker.Close() })
+	locker.SetMaxOpenConns(1)
+	if _, err := locker.Exec("CREATE TABLE recharge_lock_fixture(x INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Exec("INSERT INTO recharge_lock_fixture(x) VALUES (1)"); err != nil {
+		_, _ = locker.Exec("ROLLBACK")
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_, err := locker.Exec("COMMIT")
+		committed <- err
+	}()
+	w := rechargeMaintenanceHTTP(m, r, base+"execute", id, roleRoot)
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"committed":true`) {
+		t.Fatal("execute failed under a concurrent writer:", w.Code, w.Body.String())
+	}
+	if after := guardedVersionRows(t, m.storeDB); len(after) <= len(before) {
+		t.Fatal("execute reported success without new versions")
+	}
 }
