@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -418,6 +419,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	// 四个业务报表的 HTTP 响应禁止缓存，且覆盖鉴权提前返回。
 	// 不关闭服务端计算缓存/SQLite 快照，不改变其他模块的路由和鉴权。
 	reports := r.Group("/", noStoreSensitive, m.requireRole(roleAdmin))
+	registerHKUsageViews(reports, loadHKViewConfig(os.Getenv))
 	{
 		view.GET("/", m.servePage)
 		view.GET("/monitor", m.servePage)
@@ -1130,7 +1132,7 @@ func (m *Monitor) testAlertHandler(c *gin.Context) {
 }
 
 func (m *Monitor) servePage(c *gin.Context) {
-	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(pageHTML))
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(hkMonitorPage(pageHTML)))
 }
 
 // RegisterPublicBoard 挂载对外公开看板(无鉴权:/status 页面 + /public/status JSON)。
