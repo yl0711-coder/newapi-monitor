@@ -22,6 +22,31 @@ import (
 type hkImportConfig struct {
 	dbPath, bucket, region string
 	interval               time.Duration
+	excluded               []hkExcluded
+}
+
+// hkExcluded is one internal record kept out of customer totals, configured
+// as MONITOR_HK_USAGE_EXCLUDED="99:内部验收样单,123:…".
+type hkExcluded struct {
+	id     int64
+	reason string
+}
+
+func parseHKExcluded(v string) ([]hkExcluded, bool) {
+	var out []hkExcluded
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idText, reason, ok := strings.Cut(part, ":")
+		id, err := strconv.ParseInt(strings.TrimSpace(idText), 10, 64)
+		if !ok || err != nil || id <= 0 || strings.TrimSpace(reason) == "" {
+			return nil, false
+		}
+		out = append(out, hkExcluded{id: id, reason: strings.TrimSpace(reason)})
+	}
+	return out, true
 }
 
 func loadHKImportConfig(getenv func(string) string, region string) (hkImportConfig, bool) {
@@ -32,6 +57,14 @@ func loadHKImportConfig(getenv func(string) string, region string) (hkImportConf
 	if s, err := strconv.Atoi(strings.TrimSpace(getenv("MONITOR_HK_USAGE_IMPORT_SECONDS"))); err == nil && s >= 60 && s <= 3600 {
 		c.interval = time.Duration(s) * time.Second
 	}
+	excluded, valid := parseHKExcluded(getenv("MONITOR_HK_USAGE_EXCLUDED"))
+	if !valid {
+		// Importing without a readable exclusion list could count internal
+		// requests as customer usage; do not start.
+		slog.Warn("MONITOR_HK_USAGE_EXCLUDED 格式无效，香港站用量导入未启动")
+		return c, false
+	}
+	c.excluded = excluded
 	return c, c.dbPath != "" && c.bucket != "" && c.region != ""
 }
 
@@ -77,7 +110,13 @@ func runHKUsageImport(ctx context.Context, cfg hkImportConfig) {
 		slog.Warn("香港站用量导入配置无效", "err", err)
 		return
 	}
-	hkImportLoop(ctx, cfg.interval, func(turn context.Context) error { return hkImportTurn(turn, reader, store) })
+	hkImportLoop(ctx, cfg.interval, func(turn context.Context) error {
+		if err := applyHKExclusions(turn, store, cfg.excluded); err != nil {
+			slog.Warn("香港站内部记录排除登记失败，本轮不导入", "err", err)
+			return err
+		}
+		return hkImportTurn(turn, reader, store)
+	})
 }
 
 // hkImportLoop runs one turn immediately, then every interval; consecutive
@@ -121,6 +160,22 @@ func hkImportTurn(ctx context.Context, reader *siteusage.ArchiveReader, store *s
 	}
 	if rep.New > 0 {
 		slog.Info("香港站用量导入完成", attrs...)
+	}
+	return nil
+}
+
+// applyHKExclusions registers the configured records before each import, so
+// an excluded record is never counted even for a moment. Registration is
+// idempotent; removing an entry from the list does not re-include it.
+func applyHKExclusions(ctx context.Context, store *siteusage.SQLiteStore, list []hkExcluded) error {
+	for _, e := range list {
+		changed, err := store.Exclude(ctx, siteusage.Key{Site: siteusage.HongKongSite, SourceLogID: e.id}, e.reason, time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		if changed {
+			slog.Info("香港站内部记录已排除出客户汇总", "source_log_id", e.id, "reason", e.reason)
+		}
 	}
 	return nil
 }

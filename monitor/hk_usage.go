@@ -242,6 +242,9 @@ func hkSyncLine(st siteusage.SyncState, now time.Time) (string, bool) {
 	if warn {
 		line += " · 同步已超过 20 分钟未成功，数据可能不是最新"
 	}
+	if st.Excluded > 0 {
+		line += " · 已排除内部记录 " + strconv.Itoa(st.Excluded) + " 条，不计入汇总"
+	}
 	if st.LastError != "" {
 		line += " · 最近一次同步有 " + strconv.Itoa(st.PendingFailures) + " 项未完成：" + st.LastError
 		warn = true

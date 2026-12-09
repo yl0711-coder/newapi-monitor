@@ -175,3 +175,42 @@ func TestHKImportLoopBacksOffAndStops(t *testing.T) {
 		t.Fatalf("first turn should run immediately once, got %d", calls)
 	}
 }
+
+func TestHKExcludedListParsingFailsClosed(t *testing.T) {
+	got, ok := parseHKExcluded(" 99:内部验收样单 , 7:测试 ,")
+	if !ok || len(got) != 2 || got[0].id != 99 || got[0].reason != "内部验收样单" || got[1].id != 7 {
+		t.Fatalf("parsed %+v %v", got, ok)
+	}
+	for _, bad := range []string{"99", "x:reason", "0:reason", "99: "} {
+		if _, ok := parseHKExcluded(bad); ok {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+	env := map[string]string{"MONITOR_HK_USAGE_DB": "/data/hk.db", "MONITOR_HK_USAGE_S3_BUCKET": "b", "MONITOR_HK_USAGE_EXCLUDED": "99"}
+	if _, ok := loadHKImportConfig(func(k string) string { return env[k] }, "us-west-2"); ok {
+		t.Fatal("import started with a malformed exclusion list")
+	}
+}
+
+func TestHKExclusionAppliesBeforeImportAndShowsOnPage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hk.db")
+	db, store, err := openHKUsageWriter(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 12, 10, 4, 30, 0, 0, time.UTC)
+	bucket := &hkFakeBucket{objects: map[string][]byte{}}
+	hkReceive(t, bucket, "a", "b", now.Add(-2*time.Hour).Unix(), 99, 100)
+	reader, _ := siteusage.NewArchiveReader(bucket, "example-bucket")
+	if err := applyHKExclusions(t.Context(), store, []hkExcluded{{99, "内部验收样单"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hkImportTurn(t.Context(), reader, store); err != nil {
+		t.Fatal(err)
+	}
+	page, err := buildHKUsagePage(t.Context(), hkViewConfig{path: path}, "2026-12-10", "none", now)
+	if err != nil || page.Today.Requests != "1" || !strings.Contains(page.Sync, "已排除内部记录 1 条") {
+		t.Fatalf("exclusion not applied: requests=%s sync=%q %v", page.Today.Requests, page.Sync, err)
+	}
+}

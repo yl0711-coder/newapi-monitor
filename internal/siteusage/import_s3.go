@@ -192,7 +192,7 @@ func clipError(s string) string {
 type SyncState struct {
 	LastAttemptAt, LastSuccessAt, NewestRecordAt int64
 	LastError                                    string
-	PendingFailures                              int
+	PendingFailures, Excluded                    int
 }
 
 // RecordSync stores the outcome of one scan. A failed scan keeps the
@@ -222,5 +222,6 @@ FROM site_usage_sync WHERE site_id=?`, site).Scan(&st.LastAttemptAt, &st.LastSuc
 		return st, err
 	}
 	st.NewestRecordAt = newest.Int64
-	return st, nil
+	st.Excluded, err = s.ExcludedCount(ctx, site)
+	return st, err
 }

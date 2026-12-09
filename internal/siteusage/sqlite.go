@@ -83,6 +83,13 @@ CREATE TABLE site_usage_minutes (
     cache_write_known INTEGER NOT NULL,
     PRIMARY KEY (site_id, minute_start)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE site_usage_excluded (
+    site_id TEXT NOT NULL,
+    source_log_id INTEGER NOT NULL,
+    reason TEXT NOT NULL CHECK (reason <> ''),
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (site_id, source_log_id)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE site_usage_sync (
     site_id TEXT PRIMARY KEY,
     last_attempt_at INTEGER NOT NULL,
@@ -142,6 +149,7 @@ func ensureUsageStore(ctx context.Context, tx *sql.Tx) error {
 type ImportReceipt struct {
 	BatchID, Digest, Site              string
 	Imported, Duplicate, SmokeExcluded int
+	Excluded                           int // imported but kept out of the totals
 	Replay                             bool
 }
 
@@ -187,9 +195,19 @@ func importUsageBatch(ctx context.Context, tx *sql.Tx, b Batch, a archive) (Impo
 			continue
 		}
 		rc.Imported++
+		excluded, err := isExcluded(ctx, tx, r.Key())
+		if err != nil {
+			return ImportReceipt{}, err
+		}
 		start := r.CreatedAt - r.CreatedAt%60
 		if minutes[start] == nil {
 			minutes[start] = new(MinuteCounters)
+		}
+		if excluded {
+			// The minute is still marked as observed, with nothing counted;
+			// the same state Exclude leaves after a later registration.
+			rc.Excluded++
+			continue
 		}
 		if !minutes[start].addRecord(r) {
 			return ImportReceipt{}, ErrMetricRange
