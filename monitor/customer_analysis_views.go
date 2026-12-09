@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -192,7 +193,7 @@ func (m *Monitor) buildAnalysisOverview(ctx context.Context, pair analysis.Pair,
 					partials = append(partials, analysis.Window{From: usageFactDayStart(w.To), To: w.To})
 				}
 			}
-			view, e := loadAnalysisHourlyView(tx, ids, partials)
+			view, e := loadAnalysisHourlyView(tx, ids, partials, &m.analysisHours)
 			if e != nil {
 				return e
 			}
@@ -290,6 +291,7 @@ type analysisBreakdowns struct {
 	Output int64 `json:"output_tokens"`
 }
 type analysisDetails struct {
+	Part            string                      `json:"part"`
 	Report          analysis.Report             `json:"report"`
 	Focus           analysis.Point              `json:"focus"`
 	BaselineWindow  analysis.Window             `json:"baseline_window"`
@@ -339,6 +341,11 @@ func (m *Monitor) serveCustomerAnalysisDetails(c *gin.Context) {
 		}
 		return
 	}
+	part := c.DefaultQuery("part", analysisPartAll)
+	if part != analysisPartAll && part != analysisPartCore && part != analysisPartExtra {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "读取部分无效"})
+		return
+	}
 	horizon := customerAnalysisVersionHorizon(p, m.usageFactsReadyThrough.Load(), time.Now())
 	version, err := m.customerAnalysisVersion(ctx, horizon)
 	if err != nil {
@@ -346,7 +353,7 @@ func (m *Monitor) serveCustomerAnalysisDetails(c *gin.Context) {
 		return
 	}
 	scope, _ := json.Marshal(membersForCustomerAnalysis(members))
-	key := m.usageFactCacheKey(fmt.Sprintf("customer-analysis/complete/v5:%x:%s:%s:%s:%d:%d:%d:%d:%s", sha256.Sum256(scope), p.Date, p.Grain, p.Baseline, p.Days, point, p.Pairs[0].Current.From, m.usageFactsReadyFrom.Load(), version))
+	key := m.usageFactCacheKey(fmt.Sprintf("customer-analysis/complete/v6:%x:%s:%s:%s:%s:%d:%d:%d:%d:%s", sha256.Sum256(scope), part, p.Date, p.Grain, p.Baseline, p.Days, point, p.Pairs[0].Current.From, m.usageFactsReadyFrom.Load(), version))
 	var result analysisDetails
 	err = m.loadUsageAggregateJSON(ctx, key, 30*time.Second, usageRefreshRequested(c), &result, func() (any, error) {
 		release, e := m.customerAnalysisBudget(ctx)
@@ -355,7 +362,7 @@ func (m *Monitor) serveCustomerAnalysisDetails(c *gin.Context) {
 		}
 		defer release()
 		r := customerAnalysisReader{m: m, ids: idsOf(members), from: m.usageFactsReadyFrom.Load(), through: p.Through, rollups: map[int64]map[analysis.Window]analysis.Value{}}
-		out, e := r.buildDetails(ctx, p, point, members)
+		out, e := r.buildDetails(ctx, p, point, members, part)
 		out.Version = version
 		return out, e
 	})
@@ -375,17 +382,48 @@ func (m *Monitor) serveCustomerAnalysisDetails(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Plan, point int, members []TrackedUser) (analysisDetails, error) {
+// Detail parts. "core" is everything except the two slow panels, so the page
+// can show the trend first; "extra" is the 7-day heat map and request quality
+// for the same focused pair; "all" is both in one response.
+const (
+	analysisPartAll   = "all"
+	analysisPartCore  = "core"
+	analysisPartExtra = "extra"
+)
+
+func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Plan, point int, members []TrackedUser, part string) (analysisDetails, error) {
 	if r.rollups == nil {
 		r.rollups = map[int64]map[analysis.Window]analysis.Value{}
 	}
 	stages := newAnalysisStages()
-	defer stages.report("details")
+	defer stages.report("details-" + part)
 	pair, err := analysis.Focus(p, point)
 	if err != nil {
 		return analysisDetails{}, err
 	}
-	out := analysisDetails{Window: pair.Current, BaselineWindow: pair.Baseline, Members: membersForCustomerAnalysis(members)}
+	out := analysisDetails{Part: part, Window: pair.Current, BaselineWindow: pair.Baseline, Members: membersForCustomerAnalysis(members)}
+	if part != analysisPartExtra {
+		if err = r.coreDetails(ctx, p, pair, members, &out, stages); err != nil {
+			return out, err
+		}
+	} else {
+		if out.Focus, err = r.focusPoint(ctx, p, pair); err != nil {
+			return out, err
+		}
+		stages.mark("focus")
+	}
+	if part != analysisPartCore {
+		if err = r.extraDetails(ctx, p, pair, &out, stages); err != nil {
+			return out, err
+		}
+	}
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	return out, nil
+}
+
+func (r customerAnalysisReader) coreDetails(ctx context.Context, p analysis.Plan, pair analysis.Pair, members []TrackedUser, out *analysisDetails, stages *analysisStages) (err error) {
 	readyThrough := r.m.usageFactsReadyThrough.Load()
 	if err = r.m.usageFactsInteractiveReadStore().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		users, e := loadAnalysisActivity(tx, r.ids, r.from, readyThrough)
@@ -394,14 +432,52 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 		}
 		return e
 	}); err != nil {
-		return out, err
+		return err
 	}
 	stages.mark("activity")
 	out.Report, err = analysis.BuildReport(ctx, analysisReadFunc(r.readUnlocked), p)
 	if err != nil {
-		return out, err
+		return err
 	}
 	stages.mark("trend")
+	if out.Focus, err = r.focusPoint(ctx, p, pair); err != nil {
+		return err
+	}
+	stages.mark("focus")
+	// Week/month grains carry their own fixed baselines; the daily chart then
+	// compares with the previous day. Day-shift baselines apply unchanged.
+	dailyBaseline := "previous"
+	if p.Baseline == "week" || p.Baseline == "workday" || strings.HasPrefix(p.Baseline, analysis.BaselineDatePrefix) {
+		dailyBaseline = p.Baseline
+	}
+	// A fixed 90-day observation set (one grouped read) lets the daily chart
+	// switch 7/14/30/90 locally, without changing the focused comparison scope.
+	dp, err := analysis.BuildPlan(analysis.Request{Date: p.Date, Grain: "day", Baseline: dailyBaseline, Days: 90}, time.Now(), r.m.usageFactsReadyThrough.Load())
+	if err != nil {
+		return err
+	}
+	dailyReader := r
+	dailyReader.through = r.m.usageFactsReadyThrough.Load()
+	out.Daily, err = analysis.BuildReport(ctx, analysisReadFunc(dailyReader.readUnlocked), dp)
+	if err != nil {
+		return err
+	}
+	stages.mark("daily")
+	out.Breakdown, err = r.periodBreakdown(ctx, pair.Current, members, p.Grain)
+	if err != nil {
+		return err
+	}
+	other, err := r.periodBreakdown(ctx, pair.Baseline, members, p.Grain)
+	if err != nil {
+		return err
+	}
+	out.Changes = compareAnalysisDimensions(pair, out.Breakdown, other)
+	stages.mark("breakdown")
+	return nil
+}
+
+// focusPoint is the summary for the focused pair; quality depends on it.
+func (r customerAnalysisReader) focusPoint(ctx context.Context, p analysis.Plan, pair analysis.Pair) (analysis.Point, error) {
 	focusGrain := p.Grain
 	// Sealed daily totals can remain available after detailed hours expire.
 	// This certifies the full-day summary, never fills missing chart hours.
@@ -411,27 +487,14 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	focusPlan := analysis.Plan{Grain: focusGrain, Pairs: []analysis.Pair{pair}}
 	focused, err := analysis.BuildReport(ctx, analysisReadFunc(r.readUnlocked), focusPlan)
 	if err != nil {
-		return out, err
+		return analysis.Point{}, err
 	}
-	out.Focus = focused.Points[0]
-	stages.mark("focus")
-	dailyBaseline := "previous"
-	if p.Baseline == "week" {
-		dailyBaseline = "week"
-	}
-	// A fixed 90-day observation set (one grouped read) lets the daily chart
-	// switch 7/14/30/90 locally, without changing the focused comparison scope.
-	dp, err := analysis.BuildPlan(analysis.Request{Date: p.Date, Grain: "day", Baseline: dailyBaseline, Days: 90}, time.Now(), r.m.usageFactsReadyThrough.Load())
-	if err != nil {
-		return out, err
-	}
+	return focused.Points[0], nil
+}
+
+func (r customerAnalysisReader) extraDetails(ctx context.Context, p analysis.Plan, pair analysis.Pair, out *analysisDetails, stages *analysisStages) (err error) {
 	dailyReader := r
 	dailyReader.through = r.m.usageFactsReadyThrough.Load()
-	out.Daily, err = analysis.BuildReport(ctx, analysisReadFunc(dailyReader.readUnlocked), dp)
-	if err != nil {
-		return out, err
-	}
-	stages.mark("daily")
 	date, _ := time.ParseInLocation("2006-01-02", p.Date, usageCST)
 	heat := analysis.Plan{Date: p.Date, Grain: "hour", Through: dailyReader.through, Timezone: p.Timezone}
 	for day := date.Unix() - 6*86400; day <= date.Unix(); day += 86400 {
@@ -443,7 +506,7 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 	out.Heat, err = analysis.BuildReport(ctx, analysisReadFunc(dailyReader.readUnlocked), heat)
 	if err != nil {
 		if ctx.Err() != nil {
-			return out, ctx.Err()
+			return ctx.Err()
 		}
 		out.Heat = analysis.Report{Plan: heat, Points: []analysis.Point{}}
 		out.HeatReason = "近七天小时资料暂未取得"
@@ -454,25 +517,12 @@ func (r customerAnalysisReader) buildDetails(ctx context.Context, p analysis.Pla
 		out.HeatReason = analysisHeatUnavailableReason(date.Unix()-6*86400, time.Now(), r.m.usageFactHourRetentionDays())
 	}
 	stages.mark("heat")
-	out.Breakdown, err = r.periodBreakdown(ctx, pair.Current, members, p.Grain)
-	if err != nil {
-		return out, err
-	}
-	other, err := r.periodBreakdown(ctx, pair.Baseline, members, p.Grain)
-	if err != nil {
-		return out, err
-	}
-	out.Changes = compareAnalysisDimensions(pair, out.Breakdown, other)
-	stages.mark("breakdown")
 	out.Quality, out.BaselineQuality, out.QualityNote, err = r.comparedQuality(ctx, pair, out.Focus)
 	if err != nil {
-		return out, err
+		return err
 	}
 	stages.mark("quality")
-	if ctx.Err() != nil {
-		return out, ctx.Err()
-	}
-	return out, nil
+	return nil
 }
 
 func (r customerAnalysisReader) analysisBreakdowns(ctx context.Context, w analysis.Window, members []TrackedUser) (analysisBreakdowns, error) {

@@ -31,6 +31,8 @@
 #usageAnalysisView .ca-section-head p{font-weight:400;font-size:12px;line-height:1.7;color:var(--text-muted);margin-top:3px}
 #usageAnalysisView .ca-chart-controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
 #usageAnalysisView .ca-chart-controls .ca-field{min-width:110px}
+#usageAnalysisView .ca-baseline{display:flex;gap:6px;min-width:0}#usageAnalysisView .ca-baseline select{flex:1 1 auto}#usageAnalysisView .ca-baseline input{flex:0 0 140px;width:140px}#usageAnalysisView .ca-baseline input[hidden]{display:none}
+@media(min-width:1051px){#usageAnalysisView .ca-filter-bar:has(#caBaselineDate:not([hidden])){grid-template-columns:minmax(150px,1fr) minmax(150px,1fr) 155px minmax(330px,1.6fr) auto}}
 #usageAnalysisView .ca-chart{height:300px;width:100%;padding:4px 10px;box-sizing:border-box}
 #usageAnalysisView .ca-note{padding:10px 20px;margin:0;font-size:12px;line-height:1.8;color:var(--text-muted);overflow-wrap:anywhere}
 #usageAnalysisView #caRange{padding-bottom:0}
@@ -111,3 +113,4 @@
 #usageAnalysisView .ca-flag{display:inline-block;margin-left:6px;padding:0 6px;border-radius:9px;font-size:11px;line-height:18px;color:var(--danger,#f87171);border:1px solid currentColor;white-space:nowrap}
 #usageAnalysisView #caTrendExport{float:right;margin:2px 8px 0 0}
 #usageAnalysisView .ca-heat-empty{grid-column:1/-1;padding:28px 8px;font-size:13px;line-height:1.7;color:var(--text-muted);text-align:center}
+@media(max-width:620px){#usageAnalysisView .ca-baseline{flex-wrap:wrap}#usageAnalysisView .ca-baseline select,#usageAnalysisView .ca-baseline input{flex:1 1 100%;width:100%}}

@@ -365,10 +365,16 @@ type analysisHourlyView struct {
 	states map[int64]UsageFactMemberState
 	facts  map[analysisHourKey][]UsageHourFact
 	proofs map[analysisHourKey]UsageFactMemberHourState
+	// checked holds member-hours whose totals come from the cache: their
+	// proof matches an hour already checked row by row. Their rows are not read.
+	checked map[analysisHourKey]analysis.Totals
+	cache   *analysisHourCache
 }
 
-func loadAnalysisHourlyView(tx *gorm.DB, ids []int64, windows []analysis.Window) (analysisHourlyView, error) {
-	v := analysisHourlyView{states: map[int64]UsageFactMemberState{}, facts: map[analysisHourKey][]UsageHourFact{}, proofs: map[analysisHourKey]UsageFactMemberHourState{}}
+// loadAnalysisHourlyView reads states and proofs for the windows, then fact
+// rows only for member-hours the cache cannot answer. cache may be nil.
+func loadAnalysisHourlyView(tx *gorm.DB, ids []int64, windows []analysis.Window, cache *analysisHourCache) (analysisHourlyView, error) {
+	v := analysisHourlyView{states: map[int64]UsageFactMemberState{}, facts: map[analysisHourKey][]UsageHourFact{}, proofs: map[analysisHourKey]UsageFactMemberHourState{}, checked: map[analysisHourKey]analysis.Totals{}, cache: cache}
 	var members []UsageFactMemberState
 	if err := tx.Where("user_id IN ?", ids).Find(&members).Error; err != nil {
 		return v, err
@@ -377,8 +383,26 @@ func loadAnalysisHourlyView(tx *gorm.DB, ids []int64, windows []analysis.Window)
 		v.states[s.UserID] = s
 	}
 	for _, span := range analysisRanges(windows) {
+		var ps []UsageFactMemberHourState
+		if err := tx.Where("user_id IN ? AND hour_ts>=? AND hour_ts<?", ids, span.From, span.To).Limit(customerAnalysisRowLimit + 1).Find(&ps).Error; err != nil {
+			return v, err
+		}
+		if len(ps) > customerAnalysisRowLimit {
+			return v, fmt.Errorf("%w: hour proofs", errAnalysisRowLimit)
+		}
+		for _, proof := range ps {
+			key := analysisHourKey{proof.UserID, proof.HourTs}
+			v.proofs[key] = proof
+			if t, ok := cache.get(v.cacheKey(proof)); ok {
+				v.checked[key] = t
+			}
+		}
+		users, from, to := v.uncheckedRange(ids, span)
+		if len(users) == 0 {
+			continue
+		}
 		var rows []UsageHourFact
-		if err := tx.Where("user_id IN ? AND hour_ts>=? AND hour_ts<?", ids, span.From, span.To).Order("hour_ts,user_id,channel_id,grp,model_name,token_id").Limit(customerAnalysisRowLimit + 1).Find(&rows).Error; err != nil {
+		if err := tx.Where("user_id IN ? AND hour_ts>=? AND hour_ts<?", users, from, to).Order("hour_ts,user_id,channel_id,grp,model_name,token_id").Limit(customerAnalysisRowLimit + 1).Find(&rows).Error; err != nil {
 			return v, err
 		}
 		if len(rows) > customerAnalysisRowLimit {
@@ -388,18 +412,39 @@ func loadAnalysisHourlyView(tx *gorm.DB, ids []int64, windows []analysis.Window)
 			key := analysisHourKey{row.UserID, row.HourTs}
 			v.facts[key] = append(v.facts[key], row)
 		}
-		var ps []UsageFactMemberHourState
-		if err := tx.Where("user_id IN ? AND hour_ts>=? AND hour_ts<?", ids, span.From, span.To).Limit(customerAnalysisRowLimit + 1).Find(&ps).Error; err != nil {
-			return v, err
-		}
-		if len(ps) > customerAnalysisRowLimit {
-			return v, fmt.Errorf("%w: hour proofs", errAnalysisRowLimit)
-		}
-		for _, proof := range ps {
-			v.proofs[analysisHourKey{proof.UserID, proof.HourTs}] = proof
-		}
 	}
 	return v, nil
+}
+
+// uncheckedRange is the users and hour range still to read for one span. It
+// may cover some cached hours too; value() prefers the cached totals there.
+func (v analysisHourlyView) uncheckedRange(ids []int64, span analysis.Window) ([]int64, int64, int64) {
+	var users []int64
+	from, to := span.To, span.From
+	for _, uid := range ids {
+		missing := false
+		for h := span.From - span.From%3600; h < span.To; h += 3600 {
+			if _, ok := v.checked[analysisHourKey{uid, h}]; !ok {
+				missing = true
+				from, to = min(from, h), max(to, h+3600)
+			}
+		}
+		if missing {
+			users = append(users, uid)
+		}
+	}
+	return users, max(from, span.From), min(to, span.To)
+}
+
+// cacheKey is empty (never cached) unless the proof is complete and belongs
+// to the member's current source epoch and query semantics.
+func (v analysisHourlyView) cacheKey(proof UsageFactMemberHourState) analysisHourCacheKey {
+	s, found := v.states[proof.UserID]
+	complete := proof.Status == "complete" || (proof.Status == "running" && proof.CompletedAt > 0 && proof.LeaseToken != "")
+	if !found || !complete || s.SourceEpoch == "" || proof.SourceEpoch != s.SourceEpoch || s.ClassificationVersion != userTrafficClassificationVersion || s.QuerySemanticsVersion != usageFactQuerySemanticsVersion {
+		return analysisHourCacheKey{}
+	}
+	return analysisHourCacheKey{user: proof.UserID, hour: proof.HourTs, epoch: proof.SourceEpoch, hash: proof.ContentHash}
 }
 
 func (v analysisHourlyView) value(uid int64, w analysis.Window) analysis.Value {
@@ -409,23 +454,37 @@ func (v analysisHourlyView) value(uid int64, w analysis.Window) analysis.Value {
 	}
 	totals := analysis.Totals{}
 	for h := w.From; h < w.To; h += 3600 {
-		key := analysisHourKey{uid, h}
-		rows := v.facts[key]
-		if len(rows) == 0 && analysisKnownEmpty(s, analysis.Window{From: h, To: h + 3600}) {
-			continue
-		}
-		proof, exists := v.proofs[key]
-		complete := proof.Status == "complete" || (proof.Status == "running" && proof.CompletedAt > 0 && proof.LeaseToken != "")
-		if !exists || !complete || proof.SourceEpoch != s.SourceEpoch || proof.ContentHash == "" || !usageFactMemberMetricsMatchState(factsMetrics(rows), proof) || usageFactContentHash(rows) != proof.ContentHash {
+		hour, ok := v.hourTotals(s, analysisHourKey{uid, h})
+		if !ok || !addAnalysisTotals(&totals, hour) {
 			return unavailableAnalysis()
-		}
-		for _, row := range rows {
-			if row.PromptTokens < 0 || row.CompletionTokens < 0 || !addAnalysisTotals(&totals, analysis.Totals{Requests: row.Requests, Tokens: row.PromptTokens + row.CompletionTokens, ConsumeQuota: row.ConsumeQuota, RefundQuota: row.RefundQuota}) {
-				return unavailableAnalysis()
-			}
 		}
 	}
 	return analysis.Value{Available: true, Totals: &totals}
+}
+
+// hourTotals checks one member-hour: cached totals of an identical proof, a
+// known empty hour, or its rows hashed and counted against the proof.
+func (v analysisHourlyView) hourTotals(s UsageFactMemberState, key analysisHourKey) (analysis.Totals, bool) {
+	if t, ok := v.checked[key]; ok {
+		return t, true
+	}
+	rows := v.facts[key]
+	if len(rows) == 0 && analysisKnownEmpty(s, analysis.Window{From: key.hour, To: key.hour + 3600}) {
+		return analysis.Totals{}, true
+	}
+	proof, exists := v.proofs[key]
+	cacheKey := v.cacheKey(proof)
+	if !exists || cacheKey.hash == "" || !usageFactMemberMetricsMatchState(factsMetrics(rows), proof) || usageFactContentHash(rows) != proof.ContentHash {
+		return analysis.Totals{}, false
+	}
+	totals := analysis.Totals{}
+	for _, row := range rows {
+		if row.PromptTokens < 0 || row.CompletionTokens < 0 || !addAnalysisTotals(&totals, analysis.Totals{Requests: row.Requests, Tokens: row.PromptTokens + row.CompletionTokens, ConsumeQuota: row.ConsumeQuota, RefundQuota: row.RefundQuota}) {
+			return analysis.Totals{}, false
+		}
+	}
+	v.cache.put(cacheKey, totals)
+	return totals, true
 }
 
 func (r customerAnalysisReader) readHours(ctx context.Context, p analysis.Plan) (map[analysis.Window]analysis.Value, error) {
@@ -434,7 +493,7 @@ func (r customerAnalysisReader) readHours(ctx context.Context, p analysis.Plan) 
 	}
 	out := map[analysis.Window]analysis.Value{}
 	err := r.m.usageFactsInteractiveReadStore().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		view, err := loadAnalysisHourlyView(tx, r.ids, p.Windows())
+		view, err := loadAnalysisHourlyView(tx, r.ids, p.Windows(), &r.m.analysisHours)
 		if err != nil {
 			return err
 		}
@@ -507,7 +566,7 @@ func (r customerAnalysisReader) verifiedMinuteHours(ctx context.Context, day int
 	var native analysisHourlyView
 	err := r.m.usageFactsInteractiveReadStore().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var e error
-		native, e = loadAnalysisHourlyView(tx, r.ids, []analysis.Window{w})
+		native, e = loadAnalysisHourlyView(tx, r.ids, []analysis.Window{w}, &r.m.analysisHours)
 		return e
 	})
 	if err != nil {

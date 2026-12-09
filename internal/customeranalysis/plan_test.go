@@ -186,3 +186,51 @@ func TestPlanHistoryAndFocusedScope(t *testing.T) {
 		t.Fatal("unbounded day window")
 	}
 }
+
+func TestPlanWorkdayAndExplicitDateBaselines(t *testing.T) {
+	now := at("2026-12-09 13:40") // Wednesday
+	first := func(r Request) Pair {
+		t.Helper()
+		p, err := BuildPlan(r, now, now.Unix())
+		if err != nil || len(p.Pairs) == 0 {
+			t.Fatalf("%+v: %v", r, err)
+		}
+		return p.Pairs[0]
+	}
+	// Monday 12-07 compares with Friday 12-04 at the same time of day.
+	if pair := first(Request{Date: "2026-12-07", Grain: "hour", Baseline: "workday"}); pair.Baseline.From != at("2026-12-04 00:00").Unix() {
+		t.Fatal("Monday did not compare with Friday", time.Unix(pair.Baseline.From, 0).In(CST))
+	}
+	for date, want := range map[string]string{"2026-12-08": "2026-12-07 00:00", "2026-12-06": "2026-12-04 00:00", "2026-12-05": "2026-12-04 00:00"} {
+		if pair := first(Request{Date: date, Grain: "hour", Baseline: "workday"}); pair.Baseline.From != at(want).Unix() {
+			t.Fatal(date, "workday baseline", time.Unix(pair.Baseline.From, 0).In(CST))
+		}
+	}
+	// The daily chart applies "workday" per day: Monday → Friday, Tuesday → Monday.
+	p, err := BuildPlan(Request{Date: "2026-12-08", Grain: "day", Baseline: "workday"}, now, now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon, tue := p.Pairs[len(p.Pairs)-2], p.Pairs[len(p.Pairs)-1]
+	if mon.Baseline.From != at("2026-12-04 00:00").Unix() || tue.Baseline.From != at("2026-12-07 00:00").Unix() {
+		t.Fatal("per-day workday shift", mon, tue)
+	}
+	// An explicit date keeps the same minute range and today's progress.
+	pair := first(Request{Date: "2026-12-09", Grain: "minute", Hour: 9, Baseline: "date:2026-11-20"})
+	if pair.Baseline.From != at("2026-11-20 09:00").Unix() || pair.Current.To-pair.Current.From != pair.Baseline.To-pair.Baseline.From {
+		t.Fatal("explicit date window", pair)
+	}
+	today, err := BuildPlan(Request{Date: "2026-12-09", Grain: "hour", Baseline: "date:2026-12-01"}, now, now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := today.Pairs[len(today.Pairs)-1]
+	if last.Current.To != at("2026-12-09 13:00").Unix() || last.Baseline.To != at("2026-12-01 13:00").Unix() {
+		t.Fatal("explicit date did not clip to today's progress", last)
+	}
+	for _, bad := range []string{"date:2026-12-09", "date:2026-12-10", "date:2025-12-01", "date:2026-02-30", "date:", "date:12-01"} {
+		if _, err := BuildPlan(Request{Date: "2026-12-09", Grain: "hour", Baseline: bad}, now, now.Unix()); !errors.Is(err, ErrInput) {
+			t.Fatal(bad, err)
+		}
+	}
+}

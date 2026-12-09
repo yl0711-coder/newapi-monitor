@@ -359,6 +359,7 @@ type Monitor struct {
 	// 用量分析专用泳道：最多占共享读取预算中的一个槽位。
 	customerAnalysisGateOnce sync.Once
 	customerAnalysisGate     chan struct{}
+	analysisHours            analysisHourCache
 	usageFactsReadMetrics    usageFactsReadBudgetMetrics
 	// 只有已通过完整性校验并原子发布的事实快照才置 true。它不是配置
 	// 开关：名单或回填窗口变化时，新版在候选区继续补数，页面仍读上一份
