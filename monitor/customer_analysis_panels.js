@@ -47,6 +47,11 @@ window.createCustomerAnalysisPanels=function(H){
  function setOverview(data){overview=data;$('caOverviewPeriod').value=data.period||'day';$('caOverview').hidden=false;renderOverview();}
  function clearDetails(){details=null;dispose();$('caDailyChart').textContent='正在读取日用量…';$('caDetailStatus').textContent='正在读取日趋势、忙闲、分布和质量…';for(const id of ['caHeat','caBreakRows','caQualityCards'])$(id).innerHTML='';for(const id of ['caBreakRange','caQualityRange','caPeakNote','caHeatScale','caDailyRange','caQualitySignal'])$(id).textContent='';}
  function setDetails(data){details=data;$('caDetailStatus').textContent='';renderDetails();}
+ // The heat map and request quality arrive after the core result. A part
+ // from another summary version is not mixed in: the user is asked to refresh.
+ function setExtra(extra){if(!details)return;details.__extra='done';if(extra.version!==details.version){details.__extra='stale';}else{for(const k of ['heat','heat_reason','quality','baseline_quality','quality_note'])details[k]=extra[k];}renderHeat();renderQuality();}
+ function extraError(message){if(!details)return;details.__extra='error';details.__extraError=message;renderHeat();renderQuality();}
+ function extraPending(){const s=details?.__extra;if(!s||s==='done')return '';return s==='pending'?'正在读取…':s==='stale'?'汇总版本刚刚更新，请点击更新分析重新读取。':'暂未取得：'+(details.__extraError||'请稍后重试');}
  function detailsError(message){$('caDetailStatus').textContent=message;}
  function renderDetails(){
   if(!details)return;renderDaily();renderHeat();renderBreakdown();renderQuality();
@@ -59,6 +64,7 @@ window.createCustomerAnalysisPanels=function(H){
  }
  function renderDaily(){if(!details)return;const count=Number($('caDays').value)||7,points=(details.daily?.points||[]).slice(-count),missing=points.filter(p=>!p.current.available).length;plot('caDailyChart',points,'bar',p=>onDay(day(p.current_window.from)));$('caDailyRange').textContent=points.length?'近'+points.length+'天日用量'+(missing?'（其中 '+missing+' 天资料未取得，图中留空，不按零计算）':'')+'；今天只包含已完成时段。切换天数仅改本图，不改变所选分析范围；点击柱子才切换日期。':'该范围暂无已完成日汇总。';}
  function renderHeat(){
+  if(extraPending()){$('caHeat').innerHTML='<span class="ca-heat-empty">'+esc(extraPending())+'</span>';$('caHeatScale').innerHTML='';$('caPeakNote').textContent='';return;}
   const points=details.heat?.points||[],values=points.map(p=>metric(p.current,p.current_window)),max=Math.max(0,...values.filter(x=>x!==null)),known=points.filter(p=>p.current.available).length;
   if(points.length!==168||(!known&&details.heat_reason)){$('caHeat').innerHTML='<span class="ca-heat-empty">'+esc(details.heat_reason||'该范围小时资料未取得。')+'</span>';$('caHeatScale').innerHTML='';$('caPeakNote').textContent='不从日总量推算小时分布。';return;}
   let html='<div></div>'+Array.from({length:24},(_,h)=>'<div class="ca-heat-label">'+String(h).padStart(2,'0')+'</div>').join('');
@@ -89,6 +95,7 @@ window.createCustomerAnalysisPanels=function(H){
    (d.rows[which]||[]).map(r=>[r.label,tot(r.point.current,'requests'),tot(r.point.baseline_value,'requests'),tot(r.point.current,'tokens'),tot(r.point.baseline_value,'tokens'),yuan(r.point.current),yuan(r.point.baseline_value),r.split?.input_tokens??'',r.split?.output_tokens??'',r.baseline_split?.input_tokens??'',r.baseline_split?.output_tokens??'']));
  }
  function renderQuality(){
+  if(extraPending()){$('caQualityRange').textContent=extraPending();$('caQualityCards').innerHTML='';$('caQualitySignal').textContent='';return;}
   const a=details.quality,b=details.baseline_quality,w=details.window,other=details.baseline_window,D=window.customerAnalysisDisplay;
   const qa=a?.window?.to?a.window:w,qb=b?.window?.to?b.window:other;
   $('caQualityRange').textContent='本期 '+stamp(qa.from)+' → '+stamp(qa.to)+'；对照 '+stamp(qb.from)+' → '+stamp(qb.to)+'（北京）。'+(!a?.available?'本期：'+(a?.reason||'未取得')+'。':'')+(!b?.available?'对照：'+(b?.reason||'未取得')+'。':'')+(details.quality_note?' '+details.quality_note+'。':'');
@@ -114,5 +121,5 @@ window.createCustomerAnalysisPanels=function(H){
  }
  function dispose(){for(const c of charts.values())c.dispose();charts.clear();}
  function resize(){for(const c of charts.values())c.resize();}
- return {install,setOverview,clearDetails,setDetails,detailsError,renderDaily,renderDetails,dispose,resize,exportOverview,exportBreakdown};
+ return {install,setOverview,clearDetails,setDetails,setExtra,extraError,detailsError,renderDaily,renderDetails,dispose,resize,exportOverview,exportBreakdown};
 };
