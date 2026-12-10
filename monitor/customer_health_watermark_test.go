@@ -7,6 +7,71 @@ import (
 	"time"
 )
 
+func TestOfflineCustomerHealthUsesSnapshotDayAndIndependentSpend(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	m.cfg.LocalSnapshotOnly = true
+	m.cfg.CapacityEnabled = false
+	m.cfg.UsageFactsReadEnabled = true
+	chSeedCompany(t, m, "快照公司", 101)
+	now := chTestNow()
+	from, through := customerHealthSourceRange(now)
+	if err := m.storeDB.Create(&[]CapacityUserMinuteSample{
+		{BucketTs: from + 60, UserID: 101, ChannelID: 7, ModelName: "covered", Grp: "g", Success: 3, Quota: 2 * quotaPerUSD, RefundQuota: quotaPerUSD},
+		{BucketTs: through, UserID: 101, ChannelID: 7, ModelName: "unproven", Grp: "g", Success: 100, Quota: 10 * quotaPerUSD},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	read := func(at time.Time) CustomerHealthReport {
+		t.Helper()
+		report, err := m.buildCustomerHealthReport(context.Background(), at)
+		if err != nil || len(report.Rows) != 1 {
+			t.Fatalf("report unavailable: %+v %v", report, err)
+		}
+		if report.Collection.Enabled || report.Collection.Running || report.Collection.Mode != "local_snapshot" || report.Collection.LagSeconds != nil {
+			t.Fatalf("snapshot appeared to be live: %+v", report.Collection)
+		}
+		return report
+	}
+	assertMissing := func(report CustomerHealthReport) {
+		t.Helper()
+		if report.Collection.MetricsAvailable || report.Collection.State != "coverage_gap" || report.Day != "" || report.ToTs != 0 ||
+			report.Rows[0].MetricsReady || report.Rows[0].TodaySpendUSD != nil {
+			t.Fatalf("unverified facts became usable: %+v", report)
+		}
+	}
+	assertMissing(read(now))
+	if err := publishCustomerMoneyMinutes(m.storeDB, from, through); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.saveCustomerHealthSourceCursor(from, through); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{now, now.Add(time.Hour), now.Add(48 * time.Hour)} {
+		report := read(at)
+		row := report.Rows[0]
+		if report.Day != now.In(cstLocation).Format("2006-01-02") || report.FromTs != from || report.ToTs != through ||
+			report.Collection.ThroughTs != through || !report.Collection.CoverageComplete || !row.MetricsReady || row.Total != 3 ||
+			row.SpendFromTs != from || row.SpendThroughTs != through || row.TodaySpendUSD == nil || *row.TodaySpendUSD != 1 {
+			t.Fatalf("incorrect snapshot day, reported prefix or charge minus refund: %+v", report)
+		}
+	}
+	if err := m.storeDB.Model(&CustomerHealthSourceCursor{}).Where("id = 1").Update("through_ts", from).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(read(now)) // An older same-day ledger cannot override the cursor.
+	if err := m.saveCustomerHealthSourceCursor(from, through); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.saveCustomerHealthSourceCursor(from+86400, from+86400); err != nil {
+		t.Fatal(err)
+	}
+	report := read(now.Add(48 * time.Hour))
+	if report.ToTs != through || report.Rows[0].SpendThroughTs != through || report.Rows[0].TodaySpendUSD == nil {
+		t.Fatalf("saved day ledger unavailable after the cursor moved: %+v", report)
+	}
+}
+
 func TestCustomerHealthWatermarkUsableAcrossMinuteRefreshAndRecovery(t *testing.T) {
 	for _, independent := range []bool{false, true} {
 		name := "source_worker"
@@ -69,6 +134,20 @@ func TestCustomerHealthWatermarkUsableAcrossMinuteRefreshAndRecovery(t *testing.
 				t.Fatalf("recovery did not advance the common report window: %+v", report)
 			}
 		})
+	}
+}
+
+func TestCustomerHealthCollectionStatusHonorsCanceledPageContext(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	m.cfg.CapacityEnabled = true
+	m.sourceWorkerRunning.Store(true)
+	from, target := customerHealthSourceRange(chTestNow())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got := m.customerHealthCollectionStatusWithContext(ctx, from, target)
+	if got.MetricsAvailable || got.Ready || got.State != "source_unavailable" {
+		t.Fatalf("canceled local status query must fail closed: %+v", got)
 	}
 }
 

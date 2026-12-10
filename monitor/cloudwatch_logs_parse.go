@@ -93,13 +93,42 @@ func (p *cloudWatchEvidenceParser) parseInsightsResult(result cloudWatchInsights
 
 func (p *cloudWatchEvidenceParser) appendEvidence(batch *cloudWatchEvidenceBatch, in cloudWatchEvidenceInput) {
 	evidence, err := p.parse(in)
+	if err == nil && p.customerDiagnostics && evidence.Diagnostic != nil && evidence.Diagnostic.ParseFailed {
+		err = newCloudWatchEvidenceParseError(cwParseMalformed, in.Source)
+	}
 	if err == nil {
 		batch.Evidence = append(batch.Evidence, evidence)
 		batch.Parsed++
 		return
 	}
 	batch.ParseFailed++
-	batch.Failures = append(batch.Failures, cloudWatchEvidenceParseFailure{EventRef: p.base(in).EventRef, Kind: cwParseErrorKind(err)})
+	base := p.base(in)
+	failure := cloudWatchEvidenceParseFailure{EventRef: base.EventRef, Kind: cwParseErrorKind(err)}
+	if p.customerDiagnostics {
+		failure.StreamRef, failure.EventMS, failure.IngestedMS = base.StreamRef, in.TimestampMS, in.IngestedMS
+		failure.ParserVersion = "customer-" + string(in.Source) + "-v4"
+		failure.Format, failure.MessageBytes = cloudWatchTroubleshootingFormat(in), len(in.Message)
+	}
+	batch.Failures = append(batch.Failures, failure)
+}
+
+// Describe the input envelope, without retaining any text from the failed row.
+func cloudWatchTroubleshootingFormat(in cloudWatchEvidenceInput) string {
+	message := strings.TrimSpace(in.Message)
+	switch {
+	case len(in.Message) > cloudWatchEvidenceMaxMessageBytes:
+		return "oversized"
+	case len(in.Fields) > 0:
+		return "insights_fields"
+	case strings.HasPrefix(message, "{"):
+		return "json_object"
+	case in.Source == cwSourceWorkerNewAPI && cwNewAPITimestamp.MatchString(message):
+		return "newapi_log_header"
+	case message == "":
+		return "empty"
+	default:
+		return "text"
+	}
 }
 
 func cwJSONFields(message string) (map[string]string, error) {

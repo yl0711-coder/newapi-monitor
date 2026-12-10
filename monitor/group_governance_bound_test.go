@@ -9,14 +9,14 @@ import (
 	"time"
 )
 
-// Production 2026-12-03: report 3.9 MB + control 12.9 MB. Each part is within
-// the reader's per-part bound, so the writer must accept and the reader must
-// read it back; only a part over 16 MiB is refused.
-func TestGroupGovernancePublicationBoundIsPerPart(t *testing.T) {
+func TestGroupGovernancePublicationBound(t *testing.T) {
 	report := bytes.Repeat([]byte("r"), 4<<20)
-	control := bytes.Repeat([]byte("c"), 13<<20)
+	control := bytes.Repeat([]byte("c"), 12<<20)
 	if err := ggCheckPublicationBound(report, control); err != nil {
-		t.Fatalf("parts within bound refused: %v", err)
+		t.Fatalf("combined payload at the bound refused: %v", err)
+	}
+	if err := ggCheckPublicationBound(report, append(control, byte('c'))); err == nil {
+		t.Fatal("combined payload above the bound accepted")
 	}
 	for _, part := range [][]byte{report, control} {
 		packed, err := ggPackPublication(part)

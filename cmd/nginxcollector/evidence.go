@@ -1,8 +1,6 @@
 package main
 
 import (
-	"github.com/yl0711-coder/newapi-monitor/internal/metering"
-
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -21,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yl0711-coder/newapi-monitor/internal/metering"
 )
 
 const evidenceSchemaVersion = 1
@@ -62,6 +62,7 @@ type evidenceTelemetry struct {
 }
 
 type evidenceEvent struct {
+	metering.Transport
 	RequestLength        *int64 `json:"request_length,omitempty"`
 	RequestLengthState   string `json:"request_length_state,omitempty"`
 	RequestLengthVersion string `json:"request_length_version,omitempty"`
@@ -118,7 +119,9 @@ type evidenceGapRef struct {
 }
 
 type rawEvidenceLine struct {
-	RequestLength json.RawMessage `json:"request_length"`
+	ContentLength   json.RawMessage `json:"content_length"`
+	ContentEncoding json.RawMessage `json:"content_encoding"`
+	RequestLength   json.RawMessage `json:"request_length"`
 
 	LogSchema         flexNumber       `json:"log_schema"`
 	UpstreamStatus    upstreamSequence `json:"upstream_status"`
@@ -328,11 +331,19 @@ func makeEvidenceEvent(c config, data []byte, raw rawLine, row sample, inode uin
 	_, _ = identity.Write(lineDigest[:])
 	eventID := hex.EncodeToString(identity.Sum(nil))
 	requestLength, lengthState := metering.RequestLength(extra.RequestLength)
+	var transport metering.Transport
+	hasTransport := len(extra.ContentLength) > 0 || len(extra.ContentEncoding) > 0
+	if hasTransport {
+		transport = metering.ParseTransport(extra.ContentLength, extra.ContentEncoding)
+	}
 	if _, err := metering.Object(data, 1<<20, 12); err != nil {
 		requestLength, lengthState = nil, "invalid"
+		if hasTransport {
+			transport = metering.Transport{ContentLengthState: "invalid", ContentEncoding: "unknown"}
+		}
 	}
 	return evidenceEvent{
-		RequestLength: requestLength, RequestLengthState: lengthState, RequestLengthVersion: "request-length-v1",
+		RequestLength: requestLength, RequestLengthState: lengthState, RequestLengthVersion: "request-length-v1", Transport: transport,
 		EventID: eventID, EventMS: rawEventMS(raw), Route: row.Route, Method: row.Method, Status: row.Status,
 		UpstreamStatus: row.UpstreamStatus, UpstreamAttempts: len(statuses), UpstreamStatuses: statuses,
 		RequestMS: row.RequestTimeSumMS, UpstreamMS: row.UpstreamTimeSumMS, UpstreamPresent: row.UpstreamTimeCount == 1,

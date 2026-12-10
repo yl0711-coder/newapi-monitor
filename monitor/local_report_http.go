@@ -67,9 +67,21 @@ func serveModelReport[T any](c *gin.Context, gate *modelReportReadGate, failure 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), modelStatisticsQueryTimeout)
 	defer cancel()
 	started := time.Now()
-	payload, compressed, err := prepareModelReport(ctx, gate, groupGovernanceAcceptsGzip(c.GetHeader("Accept-Encoding")), build)
+	payload, compressed, timing, err := prepareModelReportTimed(ctx, gate, groupGovernanceAcceptsGzip(c.GetHeader("Accept-Encoding")), build)
 	if err == nil {
 		err = ctx.Err()
+	}
+	// The report itself is read from the local facts store, so expose the
+	// bounded read stages to the browser without adding fields to the report
+	// contract.  This makes gate contention and JSON/gzip work distinguishable
+	// from the underlying SQLite read in normal browser traces.
+	if timing != nil {
+		writeReportServerTiming(c, time.Since(started),
+			reportStageTiming{Name: "gate", Duration: timing.gateWait},
+			reportStageTiming{Name: "build", Duration: timing.build},
+			reportStageTiming{Name: "encode", Duration: timing.encode},
+			reportStageTiming{Name: "compress", Duration: timing.compress},
+		)
 	}
 	if elapsed := time.Since(started); elapsed >= 2*time.Second {
 		slog.Info("模型报表读取及编码耗时", "route", c.FullPath(), "elapsed_ms", elapsed.Milliseconds(), "deadline", errors.Is(err, context.DeadlineExceeded), "canceled", isCanceledUsageRequest(c, err))
@@ -91,34 +103,55 @@ func serveModelReport[T any](c *gin.Context, gate *modelReportReadGate, failure 
 var errModelReportEncode = errors.New("model report encoding failed")
 
 func prepareModelReport[T any](ctx context.Context, gate *modelReportReadGate, compress bool, build func(context.Context) (T, error)) ([]byte, bool, error) {
+	payload, compressed, _, err := prepareModelReportTimed(ctx, gate, compress, build)
+	return payload, compressed, err
+}
+
+type modelReportReadTiming struct {
+	gateWait time.Duration
+	build    time.Duration
+	encode   time.Duration
+	compress time.Duration
+}
+
+func prepareModelReportTimed[T any](ctx context.Context, gate *modelReportReadGate, compress bool, build func(context.Context) (T, error)) ([]byte, bool, *modelReportReadTiming, error) {
+	timing := &modelReportReadTiming{}
+	gateStarted := time.Now()
 	release, err := gate.acquire(ctx, modelReportQueueWait)
+	timing.gateWait = time.Since(gateStarted)
 	if err != nil {
-		return nil, false, err
+		return nil, false, timing, err
 	}
 	defer release()
+	buildStarted := time.Now()
 	report, err := build(ctx)
+	timing.build = time.Since(buildStarted)
 	if err != nil {
-		return nil, false, err
+		return nil, false, timing, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, false, timing, err
 	}
+	encodeStarted := time.Now()
 	encoded, err := json.Marshal(report)
+	timing.encode = time.Since(encodeStarted)
 	if err != nil {
-		return nil, false, errModelReportEncode
+		return nil, false, timing, errModelReportEncode
 	}
 	if err := ctx.Err(); err != nil || !compress {
-		return encoded, false, err
+		return encoded, false, timing, err
 	}
+	compressStarted := time.Now()
 	var compressed bytes.Buffer
 	w, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
 	if _, err = w.Write(encoded); err == nil {
 		err = w.Close()
 	}
+	timing.compress = time.Since(compressStarted)
 	if err != nil {
-		return nil, false, errModelReportEncode
+		return nil, false, timing, errModelReportEncode
 	}
-	return compressed.Bytes(), true, ctx.Err()
+	return compressed.Bytes(), true, timing, ctx.Err()
 }
 
 func writeModelReportError(c *gin.Context, err error, failure string) {

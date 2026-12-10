@@ -279,7 +279,9 @@ func TestGGComparisonsSmallPopulationAndLongTail(t *testing.T) {
 	if math.Abs(*ms[4].Comparison.P90-2800) > 1e-6 || ms[4].Comparison.Count != 5 {
 		t.Fatal(ms[4].Comparison)
 	}
-	ms[4].FRT.P50Ms = ggFloat(1000)
+	if ms[4].Comparison.P90OfP50Ms == nil || *ms[4].Comparison.P90OfP50Ms != 750 {
+		t.Fatal("a mean outlier changed the channels' P50 comparison line", ms[4].Comparison)
+	}
 	ms[4].Over5sPct = ggFloat(2)
 	ggCompare(vs, p)
 	if !ms[4].LongTail || ggEvaluate(&ms[4], p)[1].Hit {
@@ -294,6 +296,7 @@ func TestGGComparisonsSmallPopulationAndLongTail(t *testing.T) {
 		t.Fatal("single channel invented baseline")
 	}
 	vs[0].Baseline.MeanMs = ggFloat(500)
+	vs[0].Baseline.frtRange = ggFRTRange{lower: 500, upper: 500}
 	if !ggEvaluate(vs[0], p)[0].Hit {
 		t.Fatal("single channel did not use baseline")
 	}
@@ -617,14 +620,16 @@ func TestGGSmallChannelActualGapAndBaselineExclusion(t *testing.T) {
 	p := groupGovernancePolicy()
 	values := ggTestMetrics(2, 1000)
 	values[1].FRT.MeanMs = ggFloat(1600)
-	values[1].FRT.P50Ms = ggFloat(1500)
+	values[1].FRT.P50Ms = ggFloat(1200)
 	values[1].Baseline.MeanMs = ggFloat(1000)
+	values[1].Baseline.frtRange = ggFRTRange{lower: 750, upper: 750}
 	ggCompare([]*ggMetrics{&values[0], &values[1]}, p)
 	if !ggEvaluate(&values[1], p)[1].Hit {
 		t.Fatal("60 percent actual gap lost in two-channel median")
 	}
 	v := values[1]
 	v.From = 5100
+	v.minutes = nil // No independently proven replacement baseline in this fixture.
 	mem := ggMemory{Last: 6000, Normal: []ggPoint{{At: 5000}, {At: 5200}, {At: 5400}}}
 	ggPrepareBaseline(&v, &mem, p)
 	if len(mem.Normal) != 1 {

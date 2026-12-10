@@ -61,17 +61,15 @@ const (
 	nginxEvidence
 	nginxReplay
 	nginxRepair
-	nginxRecent
 )
 
 func (l cloudWatchNginxLane) String() string {
-	return [...]string{"forward", "evidence", "replay", "repair", "recent_evidence"}[l]
+	return [...]string{"forward", "evidence", "replay", "repair"}[l]
 }
 
 type cloudWatchNginxSchedule struct {
-	next                 int
-	due                  [5]time.Time
-	recentFrom, recentTo int64
+	next int
+	due  [4]time.Time
 }
 
 func cloudWatchNginxReplayWindow(state CloudWatchNginxCursor, now time.Time, poll time.Duration) (int64, int64, int64, bool) {
@@ -95,9 +93,6 @@ func cloudWatchNginxReplayWindow(state CloudWatchNginxCursor, now time.Time, pol
 // so a newly finalized minute never moves the goalposts of a split replay.
 func (s *cloudWatchNginxSchedule) choose(state CloudWatchNginxCursor, target int64, now time.Time, poll time.Duration) (cloudWatchNginxLane, int64, int64, int64, bool) {
 	lanes := []cloudWatchNginxLane{nginxForward, nginxEvidence, nginxForward, nginxReplay, nginxForward, nginxRepair}
-	if s.recentTo > s.recentFrom {
-		lanes = []cloudWatchNginxLane{nginxRecent, nginxForward, nginxRecent, nginxEvidence, nginxRecent, nginxReplay, nginxRecent, nginxRepair}
-	}
 	for i := 0; i < len(lanes); i++ {
 		lane := lanes[s.next%len(lanes)]
 		s.next = (s.next + 1) % len(lanes)
@@ -107,8 +102,6 @@ func (s *cloudWatchNginxSchedule) choose(state CloudWatchNginxCursor, target int
 		var from, to, end int64
 		var ok bool
 		switch lane {
-		case nginxRecent:
-			from, to, ok = s.recentFrom, s.recentTo, s.recentTo > s.recentFrom
 		case nginxForward:
 			from, to = cloudWatchNginxNextWindow(state, target)
 			ok = to > from

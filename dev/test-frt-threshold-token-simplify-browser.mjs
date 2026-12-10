@@ -22,6 +22,9 @@ const html = readFileSync(path.join(root, 'monitor/page.html'), 'utf8');
 const embedSource = readFileSync(path.join(root, 'monitor/server.go'), 'utf8');
 const embedMap = new Map([...embedSource.matchAll(/\/\/go:embed ([^\r\n]+)\r?\nvar (\w+)/g)].map(m => [m[2], m[1]]));
 const assets = new Map([...embedSource.matchAll(/r\.GET\("([^"\n]+\.(?:js|css))",[\s\S]*?c\.Data\(http\.StatusOK, "[^"]+", (?:\[\]byte\()?([\w]+)\)?\)/g)].map(m => [m[1], embedMap.get(m[2])]));
+for (const m of embedSource.matchAll(/"([^"\n]+\.(?:js|css))":\s*\{(\w+),\s*"(?:text\/css|application\/javascript); charset=utf-8"\}/g)) {
+  assets.set(m[1], embedMap.get(m[2]));
+}
 
 const requests = [], checks = [], exceptions = [], external = [], consoleErrors = [];
 const end = Date.UTC(2026, 9, 16, 8, 20) / 1000;
@@ -86,11 +89,12 @@ const tokenDetectionHealth = () => ({
 const emptyTokenReport = () => ({
   range: {from: end - 86400, to: end, source_epoch: 'epoch'},
   summary: {unique_candidate_dimensions: {customers: 0, channels: 0, groups: 0, models: 0},
-    source_complete: true, unprocessed_requests: 0, observed_results: 0, candidate_requests: 0,
+    source_complete: tokenScenario === 'all-on', unprocessed_requests: 0, insufficient_requests: 0, observed_results: 0, candidate_requests: 0, matched_results: 0,
     amounts: {}, unavailable_by_method_and_reason: {}, gaps: []},
-  analysis: {status_counts: {candidate: 0, insufficient: 0, not_hit: 0},
+  analysis: {status_counts: {candidate: 0, insufficient: 0, not_hit: 0, pending: 0},
     calculable_candidates: {historical_formula_v1: 0, input_upper_reference_v1: 0}, breakdown: []},
   items: [], has_more: false, generated_at: end,
+  latest_progress: {sample_count:0,states:{candidate:0,insufficient:0,not_hit:0,pending:0}},
 });
 
 function json(res, status, data) {
@@ -256,7 +260,7 @@ try {
   await check('阈值筛选：严格大于，命中渠道子树保留，不可计算渠道单独提示', async () => {
     await typeInto('#frtMeanGt', '2');
     await click('#frtFilters button[type=submit]');
-    await waitFor("document.getElementById('frtTree').innerText.includes('slow-channel')");
+    await waitFor("document.querySelectorAll('#frtTree .frt-channel').length===1 && document.getElementById('frtTree').innerText.includes('slow-channel')");
     const tree = await evaluate("document.getElementById('frtTree').innerText");
     assert.match(tree, /slow-channel/, '均值 5 秒应命中');
     assert.doesNotMatch(tree, /fast-channel/, '均值 1 秒不应命中');
@@ -301,22 +305,23 @@ try {
     return {h};
   });
 
-  await check('Token 页默认只展示摘要与统计，其余收进折叠区', async () => {
+  await check('Token 首屏展示查询与逐笔请求，统计和健康默认折叠', async () => {
     // 先滚到页面中部，验证切页会回到顶部
     await evaluate("window.scrollTo({top:600})");
     await click('[data-tab="anomalies"]');
-    await waitFor("document.getElementById('taBreakdown')!==null && document.getElementById('taCoverage').innerText.length>0");
+    await waitFor("document.querySelector('#taList .ta-empty')!==null");
     assert.equal(await evaluate("Math.round(window.scrollY)"), 0, '进入 Token 页应回到顶部');
-    // 默认展开的只有统计面板；健康、金额、明细、导出、通知均折叠
-    const open = await evaluate("[...document.querySelectorAll('#tokenAnomalyView details.ta-panel')].map(d=>({t:d.querySelector('summary').textContent.trim(),open:d.open}))");
+    // 可从折叠区查看汇总、健康、金额、导出和通知。
+    const open = await evaluate("[...document.querySelectorAll('#taCollection,#tokenAnomalyView details.ta-panel')].map(d=>({t:d.querySelector('summary').textContent.trim(),open:d.open}))");
     assert.ok(open.length >= 5, '应有 5 个折叠面板，实为 ' + open.length);
     for (const d of open) assert.equal(d.open, false, '默认应折叠：' + d.t);
     const titles = open.map(d => d.t).join('|');
-    for (const want of ['健康', '金额', '请求明细', '导出', '通知']) {
+    for (const want of ['采集详情', '金额', '汇总', '导出', '通知']) {
       assert.ok(titles.includes(want), '折叠区应含 ' + want + '：' + titles);
     }
-    // 统计面板本身不是折叠的
-    assert.ok(await evaluate("document.getElementById('taBreakdown').closest('details')===null"), '统计表不应被折叠');
+    assert.ok(await evaluate("document.getElementById('taList').closest('details')===null"), '逐笔列表应在展开区外');
+    assert.ok(await evaluate("!!document.getElementById('taBreakdown').closest('details:not([open])')"), '统计表应在展开区内');
+    assert.equal(await evaluate("document.getElementById('taStatusFilter').value"), '');
     // 默认维度为渠道
     assert.equal(await evaluate("document.getElementById('taDimension').value"), 'channel_id');
     await screenshot('05-token-simplified');
@@ -324,7 +329,7 @@ try {
   });
 
   await check('Token 空态显示采集未启用的具体原因', async () => {
-    const text = await evaluate("document.getElementById('taBreakdown').innerText");
+    const text = await evaluate("document.getElementById('taCoverage').innerText");
     assert.match(text, /采集未启用/, '空态应指出采集未启用：' + text);
     assert.doesNotMatch(text, /当前窗口无结果/);
     await screenshot('06-token-empty-facts-disabled');
@@ -334,13 +339,13 @@ try {
   await check('Token 空态随健康状态变化给出不同原因', async () => {
     tokenScenario = 'source-down';
     await click('#taRefresh');
-    await waitFor("document.getElementById('taBreakdown').innerText.includes('来源不可用')");
-    const down = await evaluate("document.getElementById('taBreakdown').innerText");
+    await waitFor("document.getElementById('taCoverage').innerText.includes('仍在补采')");
+    const down = await evaluate("document.getElementById('taFactsHealth').textContent");assert.match(down,/来源不可用/);
     assert.doesNotMatch(down, /采集未启用/);
     tokenScenario = 'all-on';
     await click('#taRefresh');
-    await waitFor("document.getElementById('taBreakdown').innerText.includes('当前窗口无结果')");
-    const on = await evaluate("document.getElementById('taBreakdown').innerText");
+    await waitFor("document.getElementById('taCoverage').innerText.includes('采集及首判已完成')");
+    const on = await evaluate("document.getElementById('taCoverage').innerText");
     assert.doesNotMatch(on, /采集未启用|来源不可用|检测未启用/);
     await screenshot('07-token-empty-window-no-result');
     return {down, on};
@@ -350,7 +355,7 @@ try {
     assert.equal(await evaluate("document.querySelector('.ta-more-filters').open"), false);
     await click('.ta-more-filters>summary');
     await waitFor("document.querySelector('.ta-more-filters').open===true");
-    for (const id of ['taStatusFilter', 'taRule', 'taEvidence', 'taMethod']) {
+    for (const id of ['taChannel', 'taGroup', 'taModel', 'taRule', 'taEvidence', 'taMethod']) {
       assert.ok(await evaluate(`!!document.getElementById('${id}')&&document.getElementById('${id}').offsetParent!==null`), id + ' 展开后应可见');
     }
     await screenshot('08-token-more-filters');

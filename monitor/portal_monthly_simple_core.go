@@ -58,6 +58,7 @@ type simpleOrgInput struct {
 	Days          []simpleFactDay // date_ts < Snapshot.TailFrom
 	SourceFloor   map[int64]int64 // first logged hour per member (0 = unknown)
 	Frozen        map[simpleBoundaryKey]simpleFrozen
+	SingleMonth   bool  // reconcile against the local opening and closing only
 	ResidualLimit int64 // quota
 	Now           time.Time
 	SourceRef     string
@@ -132,6 +133,48 @@ func simpleMonthStart(month string) (time.Time, error) {
 
 func simpleMonthOf(ts int64) string { return time.Unix(ts, 0).In(usageCST).Format("2006-01") }
 
+func simpleCheckMonthBoundaries(uid, registered int64, start, end time.Time, frozen map[simpleBoundaryKey]simpleFrozen) error {
+	for _, boundary := range []time.Time{start, end} {
+		month := boundary.Format("2006-01")
+		b, ok := frozen[simpleBoundaryKey{uid, month}]
+		if registered >= boundary.Unix() && b != (simpleFrozen{}) {
+			return errSimpleReview("non-zero balance before registration")
+		}
+		if !ok && registered < boundary.Unix() {
+			return fmt.Errorf("%w: account %d missing frozen boundary %s", errSimpleOnDemandNotPrepared, uid, month)
+		}
+	}
+	return nil
+}
+
+func simpleFirstBillMonth(in simpleOrgInput, members []int64, start, end time.Time) (string, error) {
+	first := ""
+	for _, uid := range members {
+		reg := in.Snapshot.Registered[uid]
+		if reg <= 0 {
+			return "", errSimpleReview("registration time missing")
+		}
+		if floor := in.SourceFloor[uid]; floor > 0 && reg < floor-86400 {
+			return "", errSimpleReview("account registered before the retained log history")
+		}
+		if in.SingleMonth {
+			if err := simpleCheckMonthBoundaries(uid, reg, start, end, in.Frozen); err != nil {
+				return "", err
+			}
+		}
+		if m := simpleMonthOf(reg); first == "" || m < first {
+			first = m
+		}
+	}
+	if in.Month < first {
+		return "", errSimpleReview("month before registration")
+	}
+	if in.SingleMonth {
+		return in.Month, nil
+	}
+	return first, nil
+}
+
 type simpleUserMonth struct {
 	logConsume, logRefund int64
 	requests, tokens      int64
@@ -160,21 +203,9 @@ func simpleBuildOrgMonth(in simpleOrgInput) (simpleOrgOutput, error) {
 	sort.Slice(members, func(i, j int) bool { return members[i] < members[j] })
 
 	// Organization chain: from the earliest member registration month.
-	first := ""
-	for _, uid := range members {
-		reg, ok := in.Snapshot.Registered[uid]
-		if !ok || reg <= 0 {
-			return out, errSimpleReview("registration time missing")
-		}
-		if floor := in.SourceFloor[uid]; floor > 0 && reg < floor-86400 {
-			return out, errSimpleReview("account registered before the retained log history")
-		}
-		if m := simpleMonthOf(reg); first == "" || m < first {
-			first = m
-		}
-	}
-	if in.Month < first {
-		return out, errSimpleReview("month before registration")
+	first, err := simpleFirstBillMonth(in, members, target, end)
+	if err != nil {
+		return out, err
 	}
 	firstStart, _ := simpleMonthStart(first)
 	var months []time.Time
@@ -339,14 +370,17 @@ func simpleBuildOrgMonth(in simpleOrgInput) (simpleOrgOutput, error) {
 		// wallet against the log-implied balance at the end of the chain. A
 		// large difference means money moved outside the logs (for example an
 		// unlogged balance edit) and the bill is held for review.
-		residual := reconstruct(uid, end.Unix()) - rb[len(boundaries)-1]
-		if residual < 0 {
-			// The wallet holds less than the logs imply: most likely a request
-			// charged but not logged yet. Retry; a persistent case is held.
-			return out, errSimpleRetry(fmt.Sprintf("account %d balance below its logs", uid))
-		}
-		if residual > in.ResidualLimit {
-			return out, errSimpleReview(fmt.Sprintf("account %d balance/log difference over limit", uid))
+		var residual int64
+		if !in.SingleMonth {
+			residual = reconstruct(uid, end.Unix()) - rb[len(boundaries)-1]
+			if residual < 0 {
+				// The wallet holds less than the logs imply: most likely a request
+				// charged but not logged yet. Retry; a persistent case is held.
+				return out, errSimpleRetry(fmt.Sprintf("account %d balance below its logs", uid))
+			}
+			if residual > in.ResidualLimit {
+				return out, errSimpleReview(fmt.Sprintf("account %d balance/log difference over limit", uid))
+			}
 		}
 		raw[uid], settled[uid], residualAt[uid] = rb, st, residual
 	}

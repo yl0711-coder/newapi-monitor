@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -97,9 +98,10 @@ func TestOwnedPathsRetainedCustomerAmount(t *testing.T) {
 	seen := map[int64]bool{}
 	byMinute := map[int64]*CapacityUserMinuteSample{}
 	var net int64
-	for _, name := range []string{"online-customer-source-sample-41.json", "online-customer-source-sample-41-page2.json"} {
+	for i, name := range []string{"online-customer-source-sample-41.json", "online-customer-source-sample-41-page2.json"} {
 		var page struct {
-			Rows []LogChainRow `json:"rows"`
+			Rows    []LogChainRow `json:"rows"`
+			HasMore bool          `json:"has_more"`
 		}
 		b, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
@@ -107,6 +109,9 @@ func TestOwnedPathsRetainedCustomerAmount(t *testing.T) {
 		}
 		if err = json.Unmarshal(b, &page); err != nil {
 			t.Fatal(err)
+		}
+		if page.HasMore != (i == 0) {
+			t.Fatal("incomplete retained charge page sequence")
 		}
 		for _, r := range page.Rows {
 			if seen[r.ID] {
@@ -120,6 +125,14 @@ func TestOwnedPathsRetainedCustomerAmount(t *testing.T) {
 				t.Fatal("unexpected source customer/type")
 			}
 			quota := int64(math.Round(r.CostUSD * quotaPerUSD))
+			if r.QuotaPresent {
+				quota, err = strconv.ParseInt(r.QuotaText, 10, 64)
+				if err != nil {
+					t.Fatal("invalid retained source quota", err)
+				}
+			} else if quota == 0 {
+				t.Fatal("legacy amount cannot distinguish a zero charge from missing quota")
+			}
 			net += quota
 			bucket := r.CreatedAt / 60 * 60
 			if byMinute[bucket] == nil {
@@ -143,6 +156,9 @@ func TestOwnedPathsRetainedCustomerAmount(t *testing.T) {
 	if len(refunds.Rows) != 0 || refunds.HasMore {
 		t.Fatal("fixture refund proof changed")
 	}
+	if len(seen) != 124 {
+		t.Fatal("incomplete retained charge set", len(seen))
+	}
 	for _, r := range byMinute {
 		if err = m.storeDB.Create(r).Error; err != nil {
 			t.Fatal(err)
@@ -151,9 +167,12 @@ func TestOwnedPathsRetainedCustomerAmount(t *testing.T) {
 	if err = m.saveCustomerHealthSourceCursor(from, to); err != nil {
 		t.Fatal(err)
 	}
+	if err = publishCustomerMoneyMinutes(m.storeDB, from, to); err != nil {
+		t.Fatal(err)
+	}
 	rows := []CustomerHealthRow{{Members: []CustomerHealthMember{{UserID: 151}}}}
 	m.attachCustomerHealthCollectedSpendBatch(context.Background(), rows, []int64{151}, from, to)
-	if len(seen) != 124 || rows[0].TodaySpendUSD == nil || math.Abs(*rows[0].TodaySpendUSD-float64(net)/quotaPerUSD) > 1e-12 {
+	if rows[0].TodaySpendUSD == nil || math.Abs(*rows[0].TodaySpendUSD-float64(net)/quotaPerUSD) > 1e-12 {
 		t.Fatal("retained source amount mismatch", len(seen), net, rows)
 	}
 	t.Logf("retained production rows=%d source_net_quota=%d amount=%.6f through=%d; Usage enabled", len(seen), net, *rows[0].TodaySpendUSD, rows[0].SpendThroughTs)

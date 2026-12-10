@@ -19,8 +19,9 @@ type LogChainDiagnosticRequestID struct {
 }
 
 type logChainDiagnosticContext struct {
-	owner   string
-	attempt string
+	owner              string
+	attempt            string
+	embeddedWorkerText bool
 }
 
 var logChainDiagnosticParentheticalID = regexp.MustCompile(`(?i)\((?:(platform|newapi|oneapi|upstream|relay|provider|model[ _]provider)[ _]+)?request[ _]id\s*:\s*([^\s()]+)\s*\)`)
@@ -214,7 +215,7 @@ func (f *LogChainDiagnosticFacts) hasUpstreamIdentity() bool {
 }
 
 func (f *LogChainDiagnosticFacts) identityConflict() bool {
-	if f.RequestIDsTruncated {
+	if f.RequestIDsTruncated || f.CustomerIdentityConflict || f.retainedProviderConflict {
 		return true
 	}
 	for _, id := range f.RequestIDs {
@@ -225,14 +226,59 @@ func (f *LogChainDiagnosticFacts) identityConflict() bool {
 	return false
 }
 
+func (f *LogChainDiagnosticFacts) explicitAttemptIDConflict() bool {
+	attempt := f.value("attempt_id")
+	if attempt == "" {
+		return false
+	}
+	if !f.RequestIDsTruncated {
+		for _, id := range f.RequestIDs {
+			if id.Explicit && id.AttemptID == attempt && id.Status == "conflict" {
+				return true
+			}
+		}
+	}
+	return f.explicitProviderDisagreement(attempt)
+}
+
+// A cut-off list can hide a contradiction, but cannot undo two distinct IDs
+// already observed in the same attempt and explicit upstream namespace.
+func (f *LogChainDiagnosticFacts) explicitProviderDisagreement(attempt string) bool {
+	return f.explicitProviderDisagreementIn(attempt, "")
+}
+
+func (f *LogChainDiagnosticFacts) explicitProviderDisagreementIn(attempt, owner string) bool {
+	seen := map[string]string{}
+	for _, id := range f.RequestIDs {
+		if !id.Explicit || id.AttemptID != attempt || id.Status != "ambiguous" || id.Owner == "platform" || id.Owner == "unknown" || owner != "" && id.Owner != owner {
+			continue
+		}
+		if first, ok := seen[id.Owner]; ok && first != id.Value {
+			return true
+		}
+		seen[id.Owner] = id.Value
+	}
+	return false
+}
+
 func logChainCloneDiagnosticFacts(f *LogChainDiagnosticFacts) *LogChainDiagnosticFacts {
 	out := &LogChainDiagnosticFacts{Fields: map[string]LogChainDiagnosticField{}}
 	if f == nil {
 		return out
 	}
+	out.savedErrorOwner = f.savedErrorOwner
+	out.retainedProviderConflict = f.retainedProviderConflict
 	out.Errors = append([]LogChainDiagnosticError(nil), f.Errors...)
+	out.Attempts = append([]LogChainDiagnosticAttempt(nil), f.Attempts...)
 	out.RequestIDs = append([]LogChainDiagnosticRequestID(nil), f.RequestIDs...)
+	out.ProtocolResults = append([]string(nil), f.ProtocolResults...)
+	out.ProtocolEvents = append([]string(nil), f.ProtocolEvents...)
+	out.ProtocolIncomplete = append([]string(nil), f.ProtocolIncomplete...)
+	out.ProtocolRejectReasons = append([]string(nil), f.ProtocolRejectReasons...)
+	out.ProtocolClaudeReasons = append([]string(nil), f.ProtocolClaudeReasons...)
 	out.Truncated, out.RequestIDsTruncated = f.Truncated, f.RequestIDsTruncated
+	out.ParseFailed, out.SignalConflict = f.ParseFailed, f.SignalConflict
+	out.CustomerIdentityConflict = f.CustomerIdentityConflict
 	for k, v := range f.Fields {
 		out.Fields[k] = v
 	}
@@ -244,6 +290,32 @@ func (f *LogChainDiagnosticFacts) mergeRequestIDs(extra *LogChainDiagnosticFacts
 		f.addRequestID(id.Value, id.Owner, id.Source, id.ObservedAt, id.AttemptID, id.Explicit)
 	}
 	f.RequestIDsTruncated = f.RequestIDsTruncated || extra.RequestIDsTruncated
+}
+
+func (f *LogChainDiagnosticFacts) mergeProtocolValues(extra *LogChainDiagnosticFacts) {
+	if extra == nil {
+		return
+	}
+	f.ParseFailed = f.ParseFailed || extra.ParseFailed
+	f.SignalConflict = f.SignalConflict || extra.SignalConflict
+	if logChainCancelOwnersConflict(f.value("cancel_source"), extra.value("cancel_source")) {
+		f.SignalConflict = true
+	}
+	for _, value := range extra.ProtocolResults {
+		appendLogChainProtocolValue(&f.ProtocolResults, value)
+	}
+	for _, value := range extra.ProtocolEvents {
+		appendLogChainProtocolValue(&f.ProtocolEvents, value)
+	}
+	for _, value := range extra.ProtocolIncomplete {
+		appendLogChainProtocolValue(&f.ProtocolIncomplete, value)
+	}
+	for _, value := range extra.ProtocolRejectReasons {
+		appendLogChainProtocolValue(&f.ProtocolRejectReasons, value)
+	}
+	for _, value := range extra.ProtocolClaudeReasons {
+		appendLogChainProtocolValue(&f.ProtocolClaudeReasons, value)
+	}
 }
 
 func (f *LogChainDiagnosticFacts) identityMissingReason() string {

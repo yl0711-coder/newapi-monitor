@@ -348,32 +348,34 @@ func (m *Monitor) attachCustomerHealthCollectedSpendBatch(ctx context.Context, r
 	}
 	in, args := usageIn("user_id", ids)
 	type rowNet struct {
-		UserID int64 `gorm:"column:user_id"`
-		Net    int64 `gorm:"column:net"`
+		UserID      int64 `gorm:"column:user_id"`
+		Net         int64 `gorm:"column:net"`
+		Obsolete    bool  `gorm:"column:obsolete"`
+		UnknownFrom int64
 	}
 	var netRows []rowNet
 	qctx, cancel := context.WithTimeout(ctx, customerHealthQueryTimeout)
 	defer cancel()
 	err := m.storeDB.WithContext(qctx).Transaction(func(tx *gorm.DB) error {
-		if !m.cfg.CapacityEnabled && !m.cfg.CustomerHealthSourceEnabled {
-			return nil
-		}
-		var proof CustomerHealthSourceCursor
-		if err := tx.Where("id=1").Limit(1).Find(&proof).Error; err != nil {
+		cutoff, err := m.customerHealthSpendCoverage(tx, dayTs)
+		if err != nil {
 			return err
 		}
-		if proof.DayTs != dayTs || proof.SemanticsVersion != customerHealthStabilityPolicyVersion || proof.ThroughTs <= dayTs {
-			return nil
-		}
-		through = min(proof.ThroughTs, dayEnd)
+		through = min(cutoff, dayEnd)
 		if through <= dayTs {
 			return nil
 		}
-		queryArgs := append([]any{dayTs, through, stabilityTrafficClassificationVersion}, args...)
-		return tx.Raw(`SELECT user_id,
-CAST(COALESCE(SUM(quota),0)-COALESCE(SUM(refund_quota),0) AS INTEGER) AS net
+		verified, err := customerMoneyMinutesCovered(tx, dayTs, through)
+		if err != nil || !verified {
+			through = 0
+			return err
+		}
+		queryArgs := append([]any{stabilityTrafficClassificationVersion, dayTs, through}, args...)
+		return tx.Raw(`SELECT user_id, MAX(COALESCE(traffic_class_version,0) <> ?) AS obsolete,
+CAST(COALESCE(SUM(quota),0)-COALESCE(SUM(refund_quota),0) AS INTEGER) AS net,
+COALESCE(MIN(CASE WHEN quota IS NULL OR refund_quota IS NULL OR COALESCE(money_unknown_quota,1)>0 THEN bucket_ts END),0) AS unknown_from
 FROM capacity_user_minute_samples
-WHERE bucket_ts >= ? AND bucket_ts < ? AND +traffic_class_version = ? AND `+in+`
+WHERE bucket_ts >= ? AND bucket_ts < ? AND `+in+`
 GROUP BY user_id`, queryArgs...).Scan(&netRows).Error
 	})
 	if err != nil {
@@ -387,20 +389,41 @@ GROUP BY user_id`, queryArgs...).Scan(&netRows).Error
 		for i := range rows {
 			rows[i].TodaySpendUSD = nil
 			rows[i].SpendState = customerHealthSpendUnavailable
-			rows[i].SpendNote = "客户维护独立分钟事实尚未连续覆盖今日数据；金额暂不展示，不使用 Usage 金额替代。"
+			rows[i].SpendNote = "客户维护独立分钟事实缺少该统计日的连续覆盖证明，金额暂不展示。"
 		}
 		return
 	}
 	for _, item := range netRows {
-		net[item.UserID] = item.Net
+		if item.Obsolete || item.UnknownFrom > 0 {
+			delete(net, item.UserID)
+		} else {
+			net[item.UserID] = item.Net
+		}
 	}
 	for i := range rows {
 		rows[i].SpendFromTs, rows[i].SpendThroughTs = dayTs, through
 		applyCustomerHealthSpend(&rows[i], net, customerHealthSpendSampled,
-			"客户维护独立分钟事实已连续覆盖今日 00:00 至 "+
-				time.Unix(through, 0).In(cstLocation).Format("15:04")+
-				"（CST）；金额来自生产 logs 的只读聚合并仅写本地 SQLite，已扣退款。")
+			"客户维护独立分钟事实已从统计日零点连续覆盖至 "+
+				time.Unix(through, 0).In(cstLocation).Format("2006-01-02 15:04")+"（北京时间），金额已扣退款。")
 	}
+}
+
+func (m *Monitor) customerHealthSpendCoverage(tx *gorm.DB, dayTs int64) (int64, error) {
+	if m.cfg.LocalSnapshotOnly {
+		proof, err := customerHealthSnapshotDayCoverage(tx, dayTs, dayTs)
+		return proof.ThroughTs, err
+	}
+	if !m.cfg.CapacityEnabled && !m.cfg.CustomerHealthSourceEnabled {
+		return 0, nil
+	}
+	var proof CustomerHealthSourceCursor
+	if err := tx.Where("id=1").Limit(1).Find(&proof).Error; err != nil {
+		return 0, err
+	}
+	if proof.DayTs != dayTs || proof.SemanticsVersion != customerHealthStabilityPolicyVersion {
+		return 0, nil
+	}
+	return proof.ThroughTs, nil
 }
 
 // applyCustomerHealthSpend 把 quota 折成美元写进行与成员。
@@ -437,7 +460,7 @@ func applyCustomerHealthSpend(row *CustomerHealthRow, net map[int64]int64, state
 		row.TodaySpendUSD = nil
 		row.SpendState = customerHealthSpendPartial
 		row.SpendNote = "公司合计不可给出：" + strconv.Itoa(len(row.Members)) + " 个成员中有 " +
-			strconv.Itoa(missing) + " 个今日消耗取不到（多为刚加入名单、用量事实尚未发布完成），" +
+			strconv.Itoa(missing) + " 个在统计窗口内取不到金额，" +
 			"已取到的成员金额单独列出。合计要等全部成员都有事实后才给，避免给出偏小的数。"
 		return
 	}

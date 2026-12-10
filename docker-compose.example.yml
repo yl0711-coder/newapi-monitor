@@ -6,6 +6,7 @@ services:
     image: ${MONITOR_IMAGE:?set an immutable tag or digest in .env}
     container_name: newapi-monitor
     restart: always
+    stop_signal: SIGTERM
     # HTTP 优雅关闭 5s + 来源 epoch 最长退场 20s，预留额外时间避免 SIGKILL/WAL 中断。
     stop_grace_period: 40s
     ports:

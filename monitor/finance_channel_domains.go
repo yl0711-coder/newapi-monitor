@@ -34,7 +34,7 @@ func financeDomain(domain string) string {
 
 // Only successful authoritative directory refreshes call this, in the same
 // transaction as their snapshot update. Rename/disable/delete never move money.
-func recordFinanceChannelDomains(tx *gorm.DB, incoming []ChannelSnap, now int64) error {
+func recordFinanceChannelDomains(tx *gorm.DB, incoming []ChannelSnap, now int64, tokenMeterEnabled bool) error {
 	if len(incoming) == 0 {
 		return nil
 	}
@@ -57,9 +57,13 @@ func recordFinanceChannelDomains(tx *gorm.DB, incoming []ChannelSnap, now int64)
 	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(baselines, 200).Error; err != nil {
 		return err
 	}
+	var stable []ChannelSnap
 	for _, snap := range incoming {
 		old, exists := byID[snap.ID]
 		if !exists || financeDomain(old.BaseDomain) == financeDomain(snap.BaseDomain) {
+			if tokenMeterEnabled && now > 0 && (!exists || old.UpdatedAt <= now) {
+				stable = append(stable, snap)
+			}
 			continue
 		}
 		if now <= 0 {
@@ -85,9 +89,40 @@ func recordFinanceChannelDomains(tx *gorm.DB, incoming []ChannelSnap, now int64)
 			return err
 		}
 	}
-	return nil
+	return seedTokenMeterStableDomains(tx, stable, now)
 }
 
+// A zero-hour finance baseline does not attest to old requests. After an
+// authoritative observation, the next whole hour can have a proven owner.
+// Insert a same-value boundary only once and only when no effective-dated
+// change already exists. The surrounding snapshot transaction owns the write.
+func seedTokenMeterStableDomains(tx *gorm.DB, rows []ChannelSnap, now int64) error {
+	for len(rows) > 0 {
+		batch := rows[:min(200, len(rows))]
+		rows = rows[len(batch):]
+		args := make([]any, 0, len(batch)*2+1)
+		for _, s := range batch {
+			domain := strings.ToLower(strings.TrimSpace(s.BaseDomain))
+			label, ok := cwBusinessLabel(domain, 253)
+			if s.ID > 0 && ok && label != "" && label == domain && normalizeChannelBaseDomain("https://"+domain) == domain {
+				args = append(args, s.ID, domain)
+			}
+		}
+		if len(args) == 0 {
+			continue
+		}
+		values := strings.TrimSuffix(strings.Repeat("(?,?),", len(args)/2), ",")
+		args = append(args, now/3600*3600+3600)
+		if err := tx.Exec(`WITH observed(ch,domain) AS (VALUES `+values+`)
+			INSERT OR IGNORE INTO finance_channel_domain_periods(channel_id,from_hour_ts,domain)
+			SELECT o.ch,?,o.domain FROM observed o JOIN finance_channel_domain_periods b
+			ON b.channel_id=o.ch AND b.from_hour_ts=0 AND b.domain=o.domain
+			WHERE NOT EXISTS (SELECT 1 FROM finance_channel_domain_periods p WHERE p.channel_id=o.ch AND p.from_hour_ts>0)`, args...).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func financeChannelDomainTableExists(db *gorm.DB) (bool, error) {
 	// Old immutable offline snapshots have no new table. This check is read-only;
 	// unlike HasTable, an I/O/context error must not become a silent fallback.

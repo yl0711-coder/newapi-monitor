@@ -113,3 +113,52 @@ test('valid watermark retains normal delay display after collection resumes',()=
   view.render(data);
   assert.doesNotMatch(view.element('chMeta').textContent,/延迟|尚未采集／未知/);
 });
+
+test('company balance, verified subtotal and member agree at both half-cent boundaries',()=>{
+  const view=healthView(), data=report(), row=data.rows[0];
+  view.ch.expanded.add(row.group_id);
+  for(const [quota,expected] of [[502500,'$1.01'],[-502500,'$-1.01']]){
+    const usd=quota/500000;
+    row.members=[{user_id:11,balance:{state:'current',quota,usd,captured_at:through}}];
+    row.company_balance={state:'low',members:1,verified_members:1,verified_usd:usd};
+    view.render(data);
+    const full=view.element('chRows').innerHTML;
+    assert.equal(full.match(/<td class="ch-company-balance[^"]*"[^>]*><b>([^<]+)<\/b>/)?.[1],expected);
+    assert.ok(full.includes('可用余额 <b>'+expected+'</b>'));
+
+    row.members.push({user_id:12,balance:{state:'missing'}});
+    row.company_balance={...row.company_balance,state:'partial',members:2};
+    view.render(data);
+    const partial=view.element('chRows').innerHTML;
+    assert.ok(partial.includes('已核实小计 <b>'+expected+'</b>'));
+    assert.ok(partial.includes('可用余额 <b>'+expected+'</b>'));
+    assert.ok(partial.includes('余额未核全（已核实 1/2）'));
+  }
+});
+
+test('offline snapshot shows the actual reporting day and separate amount cutoff',async()=>{
+  const view=healthView(), data=report();
+  data.generated_at=through+2*86400;
+  data.collection.mode='local_snapshot';
+  data.collection.lag_seconds=2*86400;
+  data.rows[0].today_spend_usd=1;
+  data.rows[0].spend_state='sampled';
+  data.rows[0].spend_through_ts=through-60;
+  data.rows[0].channel_scope='no_problem';
+  view.ch.expanded.add(1);
+  view.replies.push(data,data);
+  await view.load();await view.load();
+  assert.match(view.element('chMeta').textContent,/统计日 2026-10-08.*快照截止 .*15:56:00/);
+  assert.doesNotMatch(view.element('chMeta').textContent,/延迟|正在采集/);
+  assert.match(view.element('chRows').innerHTML,/\$1\.00.*截至 .*15:55:00/s);
+  assert.match(view.element('chRows').innerHTML,/统计窗口内无问题/);
+  assert.doesNotMatch(view.element('chRows').innerHTML,/今日日志记录|今日消耗|今天无问题/);
+  assert.equal(view.element('chSpendHeading').textContent,'消耗');
+
+  const missing=report({available:false,state:'coverage_gap',note:'快照没有连续覆盖证明'});
+  missing.day='';missing.collection.mode='local_snapshot';missing.collection.through_ts=0;
+  view.render(missing);
+  assert.match(view.element('chMeta').textContent,/统计日 未知.*快照没有连续覆盖证明/);
+  assert.doesNotMatch(view.element('chMeta').textContent,/正在采集/);
+  assert.doesNotMatch(view.element('chRows').innerHTML,/\$1\.00|\$0\.00/);
+});

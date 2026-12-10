@@ -186,7 +186,12 @@ try{
  await check('Token default is filters, one status and records; evidence remains available',async()=>{
   await navigate('anomalies');await waitFor("document.querySelector('[data-ta-detail]')");
   const fixtureFrom=new Date((token.at-86400+28800)*1000).toISOString().slice(0,16),fixtureTo=new Date((token.at+3600+28800)*1000).toISOString().slice(0,16);
-  await ev(`taFrom.value=${JSON.stringify(fixtureFrom)};taTo.value=${JSON.stringify(fixtureTo)};taFilters.requestSubmit()`);await waitFor("taList.getAttribute('aria-busy')==='false'");
+  await ev(`(() => {
+    [taFromDate.value, taFromTime.value] = ${JSON.stringify(fixtureFrom)}.split('T');
+    [taToDate.value, taToTime.value] = ${JSON.stringify(fixtureTo)}.split('T');
+    taToTime.dispatchEvent(new Event('input', {bubbles:true}));
+    taFilters.requestSubmit();
+  })()`);await waitFor("taList.getAttribute('aria-busy')==='false'");
   assert.equal(await ev("document.querySelectorAll('#tokenAnomalyView>h2').length"),0);assert.equal(await ev("document.querySelector('#taMore').open"),false);await click('[data-ta-detail]');await waitFor("document.getElementById('taDetailBody').innerText.includes('原判定时间')");await click('#taDetailClose');await b.screenshot(path.join(out,'token-default.png'));return {from:token.at-86400,to:token.at+3600,request_at:token.at+10};
  });
  await check('Token empty states never confuse disabled, detection, incomplete or failed with healthy empty',async()=>{

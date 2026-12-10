@@ -88,6 +88,19 @@ type LogChainUpstreamMatch struct {
 	CandidateChannels string `json:"candidate_channels,omitempty"`
 }
 
+func (m *Monitor) attachLogChainUpstreamMatches(ctx context.Context, rows []LogChainRow) error {
+	matches, err := m.correlateUpstreamErrors(ctx, rows)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if match, ok := matches[rows[i].ID]; ok {
+			rows[i].UpstreamMatch = &match
+		}
+	}
+	return nil
+}
+
 // correlateUpstreamErrors 给一页我方错误行批量找上游对应。
 //
 // ★ 批量而不是逐行查 ★

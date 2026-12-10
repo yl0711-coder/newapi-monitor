@@ -531,10 +531,6 @@ func (m *Monitor) publishCloudWatchNginxWindowLane(ctx context.Context, state *C
 // optional store is unavailable, the CloudWatch watermark must not advance
 // past a window whose request-level evidence was lost.
 func (m *Monitor) persistCloudWatchNginxRequestEvidence(ctx context.Context, evidence []cloudWatchStructuredEvidence, from, to int64, batchID string) error {
-	return m.persistCloudWatchNginxEvidenceMode(ctx, evidence, from, to, batchID, false)
-}
-
-func (m *Monitor) persistCloudWatchNginxEvidenceMode(ctx context.Context, evidence []cloudWatchStructuredEvidence, from, to int64, batchID string, recent bool) error {
 	if m == nil || m.nginxEvidenceDB == nil || nginxEvidenceMode(m.cfg.NginxEvidenceMode) == "off" {
 		return nil
 	}
@@ -581,37 +577,18 @@ func (m *Monitor) persistCloudWatchNginxEvidenceMode(ctx context.Context, eviden
 			UpstreamStatus: upstreamStatus, UpstreamAttempts: len(statuses), UpstreamStatuses: string(statusesJSON),
 			RequestMS: valueOrZero(item.RequestMS), UpstreamMS: valueOrZero(item.UpstreamMS), UpstreamPresent: len(statuses) > 0,
 			ConnectMS: valueOrZero(item.ConnectMS), HeaderMS: valueOrZero(item.HeaderMS), BytesSent: valueOrZero(item.BytesSent),
-			RequestLength: item.RequestLength, RequestLengthState: item.RequestLengthState, RequestLengthVersion: item.RequestLengthVersion,
+			RequestLength: item.RequestLength, RequestLengthState: item.RequestLengthState, RequestLengthVersion: item.RequestLengthVersion, Transport: item.Transport,
 			Completion: item.Completion, NginxIDHMAC: item.NginxIDHMAC, OneAPIIDHMAC: item.OneAPIIDHMAC, OneAPIRequestID: item.OneAPIRequestID,
 			HMACKeyID: item.HMACKeyID, BatchID: batchID, ReceivedAt: time.Now().Unix(),
 		}
 		if !validNginxEvidenceEvent(nginxEvidenceEvent{EventID: row.EventID, EventMS: row.EventMS, Route: row.Route, Method: row.Method,
 			Status: row.Status, UpstreamStatus: row.UpstreamStatus, UpstreamAttempts: row.UpstreamAttempts, UpstreamStatuses: statuses,
 			RequestMS: row.RequestMS, UpstreamMS: row.UpstreamMS, UpstreamPresent: row.UpstreamPresent, ConnectMS: row.ConnectMS,
-			HeaderMS: row.HeaderMS, BytesSent: row.BytesSent, RequestLength: row.RequestLength, RequestLengthState: row.RequestLengthState, RequestLengthVersion: row.RequestLengthVersion, Completion: row.Completion, NginxIDHMAC: row.NginxIDHMAC, OneAPIIDHMAC: row.OneAPIIDHMAC},
+			HeaderMS: row.HeaderMS, BytesSent: row.BytesSent, RequestLength: row.RequestLength, RequestLengthState: row.RequestLengthState, RequestLengthVersion: row.RequestLengthVersion, Transport: row.Transport, Completion: row.Completion, NginxIDHMAC: row.NginxIDHMAC, OneAPIIDHMAC: row.OneAPIIDHMAC},
 			time.Now().UnixMilli(), m.cfg.NginxEvidenceRetentionHours) {
 			continue
 		}
 		rows = append(rows, row)
-	}
-	if recent {
-		// Append/update immutable exact events. A provisional observation never
-		// deletes prior evidence or touches the historical continuity proof.
-		for start := 0; start < len(rows); start += cloudWatchNginxEvidencePersistBatchSize {
-			end := min(start+cloudWatchNginxEvidencePersistBatchSize, len(rows))
-			if err := m.nginxEvidenceDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				fields := []string{"route", "method", "status", "upstream_status", "request_ms", "request_length", "request_length_state", "request_length_version", "oneapi_id_hmac", "oneapi_request_id", "hmac_key_id", "completion"}
-				changed := make([]string, 0, len(fields))
-				for _, field := range fields {
-					changed = append(changed, "nginx_request_evidences."+field+" IS NOT excluded."+field)
-				}
-				return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoUpdates: clause.AssignmentColumns(append(fields, "received_at", "batch_id")), Where: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: strings.Join(changed, " OR ")}}}}).CreateInBatches(rows[start:end], end-start).Error
-			}); err != nil {
-				return err
-			}
-		}
-		m.signalTokenAssociationWake()
-		return nil
 	}
 	// A replay/repair window is a replacement, not an increment.  Remove
 	// only this source's rows; old collector evidence remains untouched.  The
@@ -948,39 +925,21 @@ func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 				return
 			}
 			now := time.Now()
-			historyReady := true
 			if err := m.refreshCloudWatchNginxEvidenceCursor(ctx, &state, now); err != nil {
 				m.recordCloudWatchNginxEvidenceFailure(&state, err, now.Unix())
-				historyReady = false
+				if !waitSourceLifecycle(ctx, poll) {
+					return
+				}
+				continue
 			}
 			_, target := cloudWatchNginxRange(now, m.cfg.CloudWatchNginxLookbackHours)
 			state.TargetThroughTs = target
-			if m.cfg.TokenFactsEnabled && state.EvidenceStatus != "disabled" && m.nginxEvidenceDB != nil {
-				w, found, e := selectCloudWatchNginxRecentWindow(m.nginxEvidenceDB.WithContext(ctx), now.Unix())
-				if e == nil && found {
-					schedule.recentFrom, schedule.recentTo = w.StartAt, w.EndAt
-				} else {
-					schedule.recentFrom, schedule.recentTo = 0, 0
-				}
-				if e != nil {
-					slog.Warn("CloudWatch Nginx recent scheduling deferred", "detail", cloudWatchNginxErrorDetail(e))
-				}
-			}
 			lane, from, to, replayEnd, ok := schedule.choose(state, target, now, poll)
-			if !historyReady {
-				lane, from, to, replayEnd = nginxRecent, schedule.recentFrom, schedule.recentTo, 0
-				ok = to > from && !now.Before(schedule.due[nginxRecent])
-			}
 			if !ok {
 				if !waitSourceLifecycle(ctx, schedule.idleDelay(now, poll)) {
 					return
 				}
 				continue
-			}
-			if m.cfg.TokenFactsEnabled && state.EvidenceStatus != "disabled" && lane != nginxRecent {
-				// Historical work keeps its left boundary and proof; a small turn
-				// lets the recent lane run between remote queries without extra concurrency.
-				to = min(to, from+60)
 			}
 			// Persist a newly scheduled replay before reading. Its unfinished
 			// suffix survives cancellation/restart without changing NextTs.
@@ -996,38 +955,23 @@ func (m *Monitor) startCloudWatchNginx(ctx context.Context) {
 			}
 			var queries int
 			var runErr error
-			workCtx, finishTurn := context.WithCancel(ctx)
-			if m.cfg.TokenFactsEnabled && state.EvidenceStatus != "disabled" {
-				finishTurn()
-				workCtx, finishTurn = context.WithTimeout(ctx, 20*time.Second)
-			}
-			if lane == nginxRecent {
-				queries, runErr = m.runCloudWatchNginxRecentWindow(workCtx, from, to)
-			} else if lane == nginxEvidence {
-				queries, runErr = m.runCloudWatchNginxEvidenceWindow(workCtx, &state, from, to, target)
-				if runErr != nil && workCtx.Err() == nil {
+			if lane == nginxEvidence {
+				queries, runErr = m.runCloudWatchNginxEvidenceWindow(ctx, &state, from, to, target)
+				if runErr != nil && ctx.Err() == nil {
 					narrowCloudWatchNginxEvidenceRead(&state, to-from, runErr)
 					m.recordCloudWatchNginxEvidenceFailure(&state, runErr, time.Now().Unix())
 				}
 			} else {
-				queries, runErr = m.runCloudWatchNginxWindowLane(workCtx, &state, from, to, target, lane == nginxRepair, lane == nginxReplay)
-				if runErr != nil && workCtx.Err() == nil {
+				queries, runErr = m.runCloudWatchNginxWindowLane(ctx, &state, from, to, target, lane == nginxRepair, lane == nginxReplay)
+				if runErr != nil && ctx.Err() == nil {
 					m.recordCloudWatchNginxFailure(&state, runErr, time.Now().Unix())
 				}
 			}
-			yielded := runErr != nil && workCtx.Err() != nil && ctx.Err() == nil
-			finishTurn()
 			if ctx.Err() != nil {
 				return
 			}
-			if yielded {
-				schedule.due[lane] = time.Now().Add(cloudWatchNginxCatchupDelay)
-				slog.Info("CloudWatch Nginx 窗口延期(保留水位重试)", "lane", lane.String(), "from", from, "to", to, "queries", queries, "state", "deferred")
-			} else if runErr != nil {
+			if runErr != nil {
 				schedule.due[lane] = time.Now().Add(cloudWatchNginxRetryDelay(runErr, poll))
-				if lane == nginxRecent {
-					schedule.due[lane] = time.Now().Add(cloudWatchNginxCatchupDelay)
-				}
 				slog.Warn("CloudWatch Nginx 窗口失败(保留水位重试)", "lane", lane.String(), "from", from, "to", to, "queries", queries,
 					"stage", cloudWatchNginxTimeoutStage(runErr), "class", cloudWatchPreRouteErrorCode(runErr), "detail", cloudWatchNginxErrorDetail(runErr))
 			} else {

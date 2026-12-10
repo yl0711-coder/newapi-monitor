@@ -253,6 +253,9 @@ var sourcePreflightQueries = []string{
 const usageFactFullHistoryIndexPreflightQuery = "SELECT id FROM logs FORCE INDEX (idx_user_created_type) WHERE 1=0"
 
 func sourcePreflightQueriesForSettings(cfg Settings) []string {
+	if cfg.LogChainOnDemandOnly {
+		return []string{sourcePreflightQueries[0]}
+	}
 	// 客户排障验收环境只需要直查 logs，并用 channels 补渠道名/上游域名。
 	// 显式模式之外一律保持原来的完整权限校验，不能让生产因少授权而假健康。
 	if cfg.LogChainOnlySource {
@@ -294,6 +297,7 @@ func (m *Monitor) probeSource(ctx context.Context) error {
 				return sourceOperationFailure("preflight_receive", started, err)
 			}
 		}
+		m.probeOptionalLogColumns(ctx, conn)
 		return nil
 	})
 }
@@ -975,8 +979,17 @@ func (m *Monitor) superviseSource(ctx context.Context) {
 }
 
 func (m *Monitor) startSourceEpoch(ctx context.Context, group *sourceEpochGroup) {
+	if !m.cfg.LocalSnapshotOnly && !m.cfg.LogChainOnDemandOnly && (m.cfg.CustomerHealthSourceEnabled || (!m.cfg.LogChainOnlySource && m.cfg.CapacityEnabled)) {
+		group.Go(ctx, m.runCustomerHealthMoney)
+	}
+	if m.cfg.TokenMeterEnabled && !m.cfg.LogChainOnDemandOnly && !m.cfg.LocalSnapshotOnly {
+		group.Go(ctx, m.runTokenMeterSource)
+	}
 	if m.cfg.LogChainOnlySource {
-		group.Go(ctx, func(workerCtx context.Context) { m.startLogChainChannelSync(workerCtx) })
+		if m.cfg.LogChainOnDemandOnly {
+			return
+		}
+		group.Go(ctx, m.startLogChainChannelSync)
 		if m.cfg.GroupGovernanceEnabled {
 			group.Go(ctx, m.runGroupGovernanceLoop)
 		}
@@ -990,7 +1003,6 @@ func (m *Monitor) startSourceEpoch(ctx context.Context, group *sourceEpochGroup)
 		// logchain-only，startSampler 整条不运行，只挂普通分支等于永不执行。
 		// 自身按 CORE_ENABLED && INGEST_ENABLED 总开关判断是否真的起循环。
 		group.Go(ctx, func(workerCtx context.Context) { m.startIncidentIngest(workerCtx) })
-		group.Go(ctx, func(workerCtx context.Context) { m.startTokenMetering(workerCtx) })
 		return
 	}
 	if m.cfg.sourceWorkerStart != nil {
@@ -999,7 +1011,6 @@ func (m *Monitor) startSourceEpoch(ctx context.Context, group *sourceEpochGroup)
 	}
 	group.Go(ctx, func(workerCtx context.Context) { m.startSampler(workerCtx) })
 	group.Go(ctx, func(workerCtx context.Context) { m.startIncidentIngest(workerCtx) })
-	group.Go(ctx, func(workerCtx context.Context) { m.startTokenMetering(workerCtx) })
 	if m.usageFactsEnabled() {
 		group.Go(ctx, func(workerCtx context.Context) { m.superviseUsageFactsSync(workerCtx) })
 		if m.usageFactsFullHistoryEnabled() {
@@ -1288,12 +1299,14 @@ type readyEffectiveConfig struct {
 	LocalSnapshotOnly                 bool   `json:"local_snapshot_only"`
 	SourceWorkerEnabled               bool   `json:"source_worker_enabled"`
 	LogChainOnlySource                bool   `json:"logchain_only_source"`
+	LogChainOnDemandOnly              bool   `json:"logchain_on_demand_only"`
 	SourceLeaseRequired               bool   `json:"source_lease_required"`
 	SampleSeconds                     int    `json:"sample_seconds"`
 	CapacityEnabled                   bool   `json:"capacity_enabled"`
 	StabilityEnabled                  bool   `json:"stability_enabled"`
 	StabilityProblemSourceEnabled     bool   `json:"stability_problem_source_enabled"`
 	CustomerHealthSourceEnabled       bool   `json:"customer_health_source_enabled"`
+	CustomerHealthSourceShortWindow   bool   `json:"customer_health_source_short_window"`
 	UsageFactsEnabled                 bool   `json:"usage_facts_enabled"`
 	UsageFactsReadEnabled             bool   `json:"usage_facts_read_enabled"`
 	CloudWatchPreRouteEnabled         bool   `json:"cloudwatch_preroute_enabled"`
@@ -1476,6 +1489,37 @@ func (m *Monitor) problemSourceReadyCoverage() readyCoverageStatus {
 	return status
 }
 
+func (s Settings) readyEffectiveConfig() readyEffectiveConfig {
+	return readyEffectiveConfig{
+		LocalSnapshotOnly:                 s.LocalSnapshotOnly,
+		SourceWorkerEnabled:               s.sourceWorkerIsEnabled(),
+		LogChainOnlySource:                s.LogChainOnlySource,
+		LogChainOnDemandOnly:              s.LogChainOnDemandOnly,
+		SourceLeaseRequired:               s.sourceLeaseIsRequired(),
+		SampleSeconds:                     s.SampleSeconds,
+		CapacityEnabled:                   s.CapacityEnabled,
+		StabilityEnabled:                  s.StabilityEnabled,
+		StabilityProblemSourceEnabled:     s.StabilityProblemSourceEnabled,
+		CustomerHealthSourceEnabled:       s.CustomerHealthSourceEnabled,
+		CustomerHealthSourceShortWindow:   s.CustomerHealthSourceShortWindow,
+		UsageFactsEnabled:                 s.UsageFactsEnabled,
+		UsageFactsReadEnabled:             s.UsageFactsReadEnabled,
+		CloudWatchPreRouteEnabled:         s.CloudWatchPreRouteEnabled,
+		CloudWatchPreRoutePollSeconds:     s.CloudWatchPreRoutePollSeconds,
+		CloudWatchPreRouteLivePollSeconds: s.CloudWatchPreRouteLivePollSeconds,
+		CloudWatchPreRouteLookbackHrs:     s.CloudWatchPreRouteLookbackHours,
+		CloudWatchNginxEnabled:            s.CloudWatchNginxEnabled,
+		CloudWatchNginxPollSeconds:        s.CloudWatchNginxPollSeconds,
+		CloudWatchNginxLookbackHrs:        s.CloudWatchNginxLookbackHours,
+		CloudWatchLogsEnabled:             s.CloudWatchLogsEnabled,
+		NginxEnabled:                      s.NginxEnabled,
+		NginxSourceV2Enabled:              s.NginxSourceV2Enabled,
+		NginxSourceV2CutoverEnabled:       s.NginxSourceV2CutoverEnabled,
+		NginxEvidenceMode:                 nginxEvidenceMode(s.NginxEvidenceMode),
+		AlertsDisabled:                    s.AlertsDisabled,
+	}
+}
+
 func (m *Monitor) readyStatus(now time.Time) (readyStatusResponse, int) {
 	mainOK := m.localStoreProbeOK.Load() && m.storeIntegrityOK.Load()
 	factsOK := m.localFactsProbeOK.Load()
@@ -1501,32 +1545,7 @@ func (m *Monitor) readyStatus(now time.Time) (readyStatusResponse, int) {
 		Status:       "ready",
 		GitSHA:       gitSHA,
 		ImageVersion: imageVersion,
-		Config: readyEffectiveConfig{
-			LocalSnapshotOnly:                 m.cfg.LocalSnapshotOnly,
-			SourceWorkerEnabled:               m.cfg.sourceWorkerIsEnabled(),
-			LogChainOnlySource:                m.cfg.LogChainOnlySource,
-			SourceLeaseRequired:               m.cfg.sourceLeaseIsRequired(),
-			SampleSeconds:                     m.cfg.SampleSeconds,
-			CapacityEnabled:                   m.cfg.CapacityEnabled,
-			StabilityEnabled:                  m.cfg.StabilityEnabled,
-			StabilityProblemSourceEnabled:     m.cfg.StabilityProblemSourceEnabled,
-			CustomerHealthSourceEnabled:       m.cfg.CustomerHealthSourceEnabled,
-			UsageFactsEnabled:                 m.cfg.UsageFactsEnabled,
-			UsageFactsReadEnabled:             m.cfg.UsageFactsReadEnabled,
-			CloudWatchPreRouteEnabled:         m.cfg.CloudWatchPreRouteEnabled,
-			CloudWatchPreRoutePollSeconds:     m.cfg.CloudWatchPreRoutePollSeconds,
-			CloudWatchPreRouteLivePollSeconds: m.cfg.CloudWatchPreRouteLivePollSeconds,
-			CloudWatchPreRouteLookbackHrs:     m.cfg.CloudWatchPreRouteLookbackHours,
-			CloudWatchNginxEnabled:            m.cfg.CloudWatchNginxEnabled,
-			CloudWatchNginxPollSeconds:        m.cfg.CloudWatchNginxPollSeconds,
-			CloudWatchNginxLookbackHrs:        m.cfg.CloudWatchNginxLookbackHours,
-			CloudWatchLogsEnabled:             m.cfg.CloudWatchLogsEnabled,
-			NginxEnabled:                      m.cfg.NginxEnabled,
-			NginxSourceV2Enabled:              m.cfg.NginxSourceV2Enabled,
-			NginxSourceV2CutoverEnabled:       m.cfg.NginxSourceV2CutoverEnabled,
-			NginxEvidenceMode:                 nginxEvidenceMode(m.cfg.NginxEvidenceMode),
-			AlertsDisabled:                    m.cfg.AlertsDisabled,
-		},
+		Config:       m.cfg.readyEffectiveConfig(),
 		Collectors: map[string]readyCoverageStatus{
 			"source_worker": {
 				FromTs: m.sourceWorkerCoverageFrom.Load(), ThroughTs: m.sourceWorkerCoverageThrough.Load(), TargetTs: m.sourceWorkerCoverageTarget.Load(),

@@ -57,8 +57,8 @@ const (
 	// v54 combines v1.18.3's v53 customer/CloudWatch models with v1.17.15's
 	// v43 internal-account and business-group models. Both layouts need a new
 	// rollback snapshot; neither parent's migration plan can be reused.
-	preMigrationPlanID               = "main-facts-schema-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
-	preMigrationCombinedPlanID       = "main-facts-schema-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-nginx-source-v2-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
+	preMigrationPlanID               = "main-facts-schema-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
+	preMigrationCombinedPlanID       = "main-facts-schema-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-nginx-source-v2-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
 	preMigrationSnapshotPrefix       = "pre-migrate-"
 	preMigrationReferencePrefix      = ".pre-migration-plan-"
 	preMigrationReferenceSuffix      = ".json"
@@ -81,14 +81,17 @@ type sqliteLogicalInventory struct {
 }
 
 type preMigrationSnapshotStore struct {
-	Role         string           `json:"role"`
-	SourceFile   string           `json:"source_file"`
-	Present      bool             `json:"present"`
-	SnapshotFile string           `json:"snapshot_file,omitempty"`
-	SizeBytes    int64            `json:"size_bytes,omitempty"`
-	FileSHA256   string           `json:"file_sha256,omitempty"`
-	SchemaSHA256 string           `json:"schema_sha256,omitempty"`
-	TableRows    map[string]int64 `json:"table_rows,omitempty"`
+	Role          string           `json:"role"`
+	SourceFile    string           `json:"source_file"`
+	Present       bool             `json:"present"`
+	SnapshotFile  string           `json:"snapshot_file,omitempty"`
+	SizeBytes     int64            `json:"size_bytes,omitempty"`
+	FileSHA256    string           `json:"file_sha256,omitempty"`
+	Encoding      string           `json:"encoding,omitempty"`
+	EncodedBytes  int64            `json:"encoded_bytes,omitempty"`
+	EncodedSHA256 string           `json:"encoded_sha256,omitempty"`
+	SchemaSHA256  string           `json:"schema_sha256,omitempty"`
+	TableRows     map[string]int64 `json:"table_rows,omitempty"`
 }
 
 type preMigrationSnapshotManifest struct {
@@ -181,7 +184,14 @@ func sqliteReadWriteDSN(path string) string {
 }
 
 func sqliteQuickCheckQuery(ctx context.Context, q sqliteQueryer) error {
-	rows, err := q.QueryContext(ctx, "PRAGMA quick_check")
+	// This driver defers the last statement to Rows.Next, which no longer owns
+	// its context interrupt watcher. Materialize every quick_check row while
+	// QueryContext is executing, so cancellation interrupts the actual scan.
+	// Only connection-local TEMP state is written, including for mode=ro files.
+	rows, err := q.QueryContext(ctx, `DROP TABLE IF EXISTS temp.monitor_integrity_result;
+		CREATE TEMP TABLE monitor_integrity_result(quick_check TEXT);
+		INSERT INTO temp.monitor_integrity_result SELECT quick_check FROM pragma_quick_check(100, 'main');
+		SELECT quick_check FROM temp.monitor_integrity_result`)
 	if err != nil {
 		return err
 	}
@@ -262,7 +272,9 @@ ORDER BY type, name`)
 	for _, table := range tableNames {
 		var count int64
 		query := "SELECT COUNT(*) FROM " + quoteSQLiteIdentifier(table)
-		if err := q.QueryRowContext(ctx, query).Scan(&count); err != nil {
+		if err := runStoreStage(ctx, "table_inventory", table, func() error {
+			return q.QueryRowContext(ctx, query).Scan(&count)
+		}); err != nil {
 			return sqliteLogicalInventory{}, fmt.Errorf("统计表 %q 行数失败: %w", table, err)
 		}
 		tableRows[table] = count
@@ -469,8 +481,9 @@ func verifySQLiteSnapshotFileTimed(ctx context.Context, path string, want sqlite
 	if !info.Mode().IsRegular() {
 		return "", 0, fmt.Errorf("快照不是普通文件: %s", filepath.Base(path))
 	}
-	// Verify exactly the standalone bytes that RestorePreMigrationSnapshot
-	// copies. Unlike the live-store check, this view must never include a WAL.
+	// Verify the standalone file that RestorePreMigrationSnapshot copies.
+	// A later WAL must not change the logical view while the main-file hash stays
+	// the same.
 	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path)+"&immutable=1")
 	if err != nil {
 		return "", 0, err
@@ -642,6 +655,7 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 		return result, false, nil
 	}
 	snapshotDir := filepath.Join(dir, reference.SnapshotDir)
+	sources := preMigrationSources(mainPath, factsPath)
 	var manifest preMigrationSnapshotManifest
 	err = timer.snapshotOperation(ctx, "pinned_snapshot_verification", "pair", func() error {
 		var err error
@@ -668,7 +682,6 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 			releaseStartupSQLiteCache(ctx, filepath.Join(snapshotDir, store.SnapshotFile), timer, store.Role)
 		}
 	}
-	sources := preMigrationSources(mainPath, factsPath)
 	if len(sources) != len(manifest.Stores) {
 		return result, true, errors.New("迁移计划引用的数据库集合与当前配置不一致")
 	}
@@ -687,7 +700,9 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 			warmStartupSQLite(ctx, source.path, timer, source.role)
 			err = timer.snapshotOperation(ctx, "live_"+source.role+"_integrity", source.role, func() error {
 				var err error
-				checked, err = preflightStartupStoreIntegrity(ctx, source.path)
+				checkCtx, cancel := context.WithTimeout(ctx, storeStartupIntegrityTimeout)
+				defer cancel()
+				checked, err = preflightStoreIntegrityContext(checkCtx, source.path)
 				return err
 			})
 		}
@@ -702,6 +717,87 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 		}
 		if i+1 < len(sources) {
 			releaseStartupSQLiteCache(ctx, source.path, timer, source.role)
+		}
+	}
+	result.SnapshotDir = snapshotDir
+	result.Reused = true
+	return result, true, nil
+}
+
+func reusePreMigrationPlanSnapshotWithMarkers(ctx context.Context, dir, mainPath, factsPath, planID string, markers map[string]bool) (preMigrationSnapshotResult, bool, error) {
+	result := preMigrationSnapshotResult{checked: make(map[string]bool)}
+	reference, found, err := readPreMigrationPlanReference(dir, mainPath, factsPath)
+	if err != nil || !found {
+		return result, found, err
+	}
+	if reference.MigrationPlan != planID {
+		// A later schema plan supersedes the pointer only after its own snapshot is
+		// durable. The prior plan is not an error and remains recoverable meanwhile.
+		return result, false, nil
+	}
+	snapshotDir := filepath.Join(dir, reference.SnapshotDir)
+	ctx = storeOperationContext(ctx, "restart")
+	sources := preMigrationSources(mainPath, factsPath)
+	if len(sources) == 0 {
+		return result, true, errors.New("migration plan reference has no SQLite stores to verify")
+	}
+	useSnapshotControl := true
+	for _, source := range sources {
+		markerUsed := markers[normalizedStorePath(source.path)]
+		checked := markerUsed
+		var checkErr error
+		if !markerUsed {
+			checked, markerUsed, checkErr = preflightStartupStoreIntegrityMode(ctx, source.path)
+		}
+		if checkErr != nil {
+			return result, true, fmt.Errorf("current %s SQLite integrity check failed: %w", source.role, checkErr)
+		}
+		if !markerUsed {
+			useSnapshotControl = false
+		}
+		if checked {
+			result.checked[normalizedStorePath(source.path)] = true
+		}
+	}
+	var manifest preMigrationSnapshotManifest
+	var manifestHash string
+	if useSnapshotControl {
+		err = runStoreStage(ctx, "pinned_snapshot_control", snapshotDir, func() error {
+			var loadErr error
+			manifest, manifestHash, loadErr = loadPinnedPreMigrationSnapshotControl(ctx, snapshotDir, reference.ManifestSHA256)
+			return loadErr
+		})
+	} else {
+		err = runStoreStage(ctx, "pinned_snapshot_validation", snapshotDir, func() error {
+			var loadErr error
+			manifest, manifestHash, loadErr = loadAndVerifyPinnedPreMigrationSnapshot(ctx, snapshotDir, reference.ManifestSHA256)
+			return loadErr
+		})
+	}
+	if err != nil {
+		return result, true, fmt.Errorf("已固定的迁移前快照不可用: %w", err)
+	}
+	if manifest.MigrationPlan != planID || manifestHash != reference.ManifestSHA256 {
+		return result, true, errors.New("迁移计划引用与快照 manifest 不一致")
+	}
+	manifestStores := make(map[string]preMigrationSnapshotStore, len(manifest.Stores))
+	for _, store := range manifest.Stores {
+		manifestStores[store.Role] = store
+	}
+	if len(sources) != len(manifest.Stores) {
+		return result, true, errors.New("迁移计划引用的数据库集合与当前配置不一致")
+	}
+	for _, source := range sources {
+		store, ok := manifestStores[source.role]
+		if !ok || store.SourceFile != source.sourceFile {
+			return result, true, fmt.Errorf("迁移计划引用缺少当前 %s 数据库", source.role)
+		}
+		checked := result.checkedPath(source.path)
+		if store.Present && !checked {
+			return result, true, fmt.Errorf("当前 %s SQLite 丢失；拒绝用空库越过已固定快照", source.role)
+		}
+		if checked {
+			result.checked[normalizedStorePath(source.path)] = true
 		}
 	}
 	result.SnapshotDir = snapshotDir
@@ -725,7 +821,7 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
 	dir := m.storeBackupDir()
-	planID, err := m.startupPreMigrationPlan(ctx, mainPath)
+	planID, err := m.preMigrationPlanForStore(ctx, mainPath)
 	if err != nil {
 		return result, err
 	}
@@ -831,11 +927,78 @@ func (m *Monitor) createPreMigrationSnapshot(parent context.Context, mainPath, f
 	return result, err
 }
 
-func (m *Monitor) startupPreMigrationPlan(ctx context.Context, mainPath string) (string, error) {
-	started := time.Now()
+// reusePreMigrationSnapshotAtStartup is the startup-only migration gate. It
+// consumes offline integrity proofs and reads the already-published migration
+// reference, but it never creates a new snapshot. Creating a snapshot (and the
+// associated VACUUM/copy of a large SQLite store) belongs to an explicit
+// offline maintenance command. A persistent store without a fixed reference
+// therefore fails closed before schema probing or AutoMigrate.
+func (m *Monitor) reusePreMigrationSnapshotAtStartup(parent context.Context, mainPath, factsPath string) (preMigrationSnapshotResult, error) {
+	result := preMigrationSnapshotResult{checked: make(map[string]bool)}
+	sources := preMigrationSources(mainPath, factsPath)
+	if len(sources) == 0 {
+		return result, nil
+	}
+
+	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
+	defer cancel()
+	dir := m.storeBackupDir()
+	// Check for a published reference before consuming one-shot proofs. This
+	// preserves the proof when an operator still needs to prepare the offline
+	// recovery set.
+	if anyPresent, err := anyExistingPreMigrationSource(sources); err != nil {
+		return result, err
+	} else if !anyPresent {
+		return result, nil
+	}
+	if _, found, err := readPreMigrationPlanReference(dir, mainPath, factsPath); err != nil {
+		return result, fmt.Errorf("读取已固定迁移前快照引用失败: %w", err)
+	} else if !found {
+		return result, errors.New("启动迁移门禁缺少固定迁移前快照；请先停止写入并运行离线 prepare-migration-recovery")
+	}
+
+	markers := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		reused, err := consumeStartupIntegrityMarker(ctx, source.path)
+		if err != nil {
+			return result, err
+		}
+		markers[normalizedStorePath(source.path)] = reused
+	}
+	for _, source := range sources {
+		present, err := existingRegularStore(source.path)
+		if err != nil {
+			return result, err
+		}
+		if present && !markers[normalizedStorePath(source.path)] {
+			return result, fmt.Errorf("%s SQLite 缺少已验证候选库/优雅关停证明；启动阶段拒绝执行完整扫描", source.role)
+		}
+	}
 	planID, err := m.preMigrationPlanForStore(ctx, mainPath)
-	m.startupTimer.snapshotStep("migration_plan", started, err)
-	return planID, err
+	if err != nil {
+		return result, err
+	}
+	reused, found, err := reusePreMigrationPlanSnapshotWithMarkers(ctx, dir, mainPath, factsPath, planID, markers)
+	if err != nil {
+		return result, fmt.Errorf("复核已固定迁移前快照失败: %w", err)
+	}
+	if !found || !reused.Reused {
+		return result, errors.New("启动迁移门禁缺少当前 migration plan 的固定快照；请先离线重新发布候选恢复点")
+	}
+	return reused, nil
+}
+
+func anyExistingPreMigrationSource(sources []*preMigrationSource) (bool, error) {
+	for _, source := range sources {
+		present, err := existingRegularStore(source.path)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *Monitor) preMigrationPlanForStore(ctx context.Context, mainPath string) (string, error) {
@@ -996,13 +1159,46 @@ func readSnapshotControlFile(path string) ([]byte, error) {
 }
 
 func loadAndVerifyPreMigrationSnapshot(ctx context.Context, snapshotDir string) (preMigrationSnapshotManifest, string, error) {
-	return loadPreMigrationSnapshot(ctx, snapshotDir, "")
+	return verifyPreMigrationSnapshot(ctx, snapshotDir, "")
 }
 
-// A nonempty pinnedManifestHash comes only from the previously published
-// migration-plan reference, not from a user-supplied restore directory. The
-// publisher validated the SQLite contents before committing that reference.
+// loadPreMigrationSnapshot keeps the pinned-digest test and maintenance
+// callers compatible with the detailed verifier below.
 func loadPreMigrationSnapshot(ctx context.Context, snapshotDir, pinnedManifestHash string) (preMigrationSnapshotManifest, string, error) {
+	return verifyPreMigrationSnapshot(ctx, snapshotDir, pinnedManifestHash)
+}
+
+// The pinned manifest was published only after full quick_check, logical
+// inventory and byte verification. Matching its anchored manifest and every
+// file byte proves that same recovery point on ordinary restarts. Creation and
+// offline restore still perform the full logical validation.
+func loadAndVerifyPinnedPreMigrationSnapshot(ctx context.Context, snapshotDir, manifestHash string) (preMigrationSnapshotManifest, string, error) {
+	if len(manifestHash) != sha256.Size*2 {
+		return preMigrationSnapshotManifest{}, "", errors.New("固定快照 manifest hash 无效")
+	}
+	return verifyPreMigrationSnapshot(ctx, snapshotDir, manifestHash)
+}
+
+// loadPinnedPreMigrationSnapshotControl validates the small, durable control
+// plane (READY, manifest hash, schema/table inventory and file sizes) without
+// rereading every byte of an immutable rollback file. A full quick_check and
+// byte hash still run when a snapshot is created, restored, or when an
+// ordinary restart has no clean-shutdown proof to anchor the current store.
+func loadPinnedPreMigrationSnapshotControl(ctx context.Context, snapshotDir, manifestHash string) (preMigrationSnapshotManifest, string, error) {
+	if len(manifestHash) != sha256.Size*2 {
+		return preMigrationSnapshotManifest{}, "", errors.New("固定快照 manifest hash 无效")
+	}
+	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, manifestHash, false)
+}
+
+func verifyPreMigrationSnapshot(ctx context.Context, snapshotDir, pinnedManifestHash string) (preMigrationSnapshotManifest, string, error) {
+	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, pinnedManifestHash, true)
+}
+
+func verifyPreMigrationSnapshotMode(ctx context.Context, snapshotDir, pinnedManifestHash string, verifyFiles bool) (preMigrationSnapshotManifest, string, error) {
+	if err := ctx.Err(); err != nil {
+		return preMigrationSnapshotManifest{}, "", err
+	}
 	info, err := os.Lstat(snapshotDir)
 	if err != nil {
 		return preMigrationSnapshotManifest{}, "", err
@@ -1066,14 +1262,88 @@ func loadPreMigrationSnapshot(ctx context.Context, snapshotDir, pinnedManifestHa
 			return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s store manifest 校验字段不完整", store.Role)
 		}
 		path := filepath.Join(snapshotDir, store.SnapshotFile)
-		if err := verifyPreMigrationSnapshotMember(ctx, path, store, pinnedManifestHash != ""); err != nil {
-			return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照验证失败: %w", store.Role, err)
+		if store.Encoding != "" {
+			if err := verifyCompressedMigrationSnapshot(ctx, path, store, verifyFiles, pinnedManifestHash != ""); err != nil {
+				return preMigrationSnapshotManifest{}, "", err
+			}
+			continue
+		}
+		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
+		if verifyFiles {
+			var fileHash string
+			var size int64
+			var err error
+			if pinnedManifestHash == "" {
+				fileHash, size, err = verifySQLiteSnapshotFile(ctx, path, inventory)
+			} else {
+				fileHash, size, err = verifyPinnedSQLiteSnapshotBytes(ctx, path)
+			}
+			if err != nil {
+				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照验证失败: %w", store.Role, err)
+			}
+			if size != store.SizeBytes || fileHash != store.FileSHA256 {
+				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照文件哈希/大小与 manifest 不一致", store.Role)
+			}
+		} else {
+			info, err := os.Lstat(path)
+			if err != nil {
+				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照文件不可用: %w", store.Role, err)
+			}
+			if !info.Mode().IsRegular() || info.Size() != store.SizeBytes {
+				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照文件类型/大小与 manifest 不一致", store.Role)
+			}
 		}
 	}
 	if present == 0 {
 		return preMigrationSnapshotManifest{}, "", errors.New("manifest 不包含任何现有 SQLite")
 	}
 	return manifest, manifestHash, nil
+}
+
+func verifyPinnedSQLiteSnapshotBytes(ctx context.Context, path string) (string, int64, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("快照不是普通文件: %s", filepath.Base(path))
+	}
+	if err := verifyPinnedSnapshotSidecars(path); err != nil {
+		return "", 0, err
+	}
+	digest, size, err := fileSHA256Context(ctx, path)
+	if err != nil {
+		return "", 0, err
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) || size != after.Size() {
+		return "", 0, errors.New("固定快照在字节校验期间变化")
+	}
+	if err := verifyPinnedSnapshotSidecars(path); err != nil {
+		return "", 0, err
+	}
+	return digest, size, nil
+}
+
+func verifyPinnedSnapshotSidecars(path string) error {
+	// VACUUM INTO publishes a self-contained file. A later journal/WAL must
+	// never make matching main-file bytes conceal changed snapshot contents.
+	for _, suffix := range []string{"-wal", "-journal"} {
+		sidecar, err := os.Lstat(path + suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !sidecar.Mode().IsRegular() || sidecar.Size() != 0 {
+			return fmt.Errorf("固定快照存在活动边文件: %s", filepath.Base(path+suffix))
+		}
+	}
+	return nil
 }
 
 func verifyPreMigrationSnapshotMember(ctx context.Context, path string, store preMigrationSnapshotStore, pinned bool) error {
@@ -1098,7 +1368,29 @@ func verifyPreMigrationSnapshotMember(ctx context.Context, path string, store pr
 // directory. It never overwrites an existing file. Database files are copied to
 // hidden staging names and verified again; the READY marker is written last, so
 // an interrupted restore is visibly incomplete and must never be started.
+// writePreMigrationRestoreReady creates (never overwrites) and fsyncs the
+// restore-ready marker naming the manifest that was restored.
+func writePreMigrationRestoreReady(targetDir, manifestHash string) error {
+	readyPath := filepath.Join(targetDir, preMigrationRestoreReadyName)
+	readyData := []byte("snapshot_manifest_sha256:" + manifestHash + "\n")
+	readyFile, err := os.OpenFile(readyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := readyFile.Write(readyData)
+	syncErr := readyFile.Sync()
+	closeErr := readyFile.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir string) error {
+	parent = storeOperationContext(parent, "offline_restore")
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
 	manifest, manifestHash, err := loadAndVerifyPreMigrationSnapshot(ctx, snapshotDir)
@@ -1161,11 +1453,7 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 			tmp:   filepath.Join(targetDir, "."+store.SourceFile+".restore-tmp"),
 			final: filepath.Join(targetDir, store.SourceFile),
 		}
-		source := filepath.Join(snapshotDir, store.SnapshotFile)
-		if _, err := checkSealedSnapshotSidecars(source); err != nil {
-			return err
-		}
-		src, err := os.Open(source)
+		src, err := os.Open(filepath.Join(snapshotDir, store.SnapshotFile))
 		if err != nil {
 			return err
 		}
@@ -1177,8 +1465,29 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 		// Register the staging path immediately so copy/fsync/verification errors
 		// cannot leave a plausible-looking partial database behind.
 		staged = append(staged, item)
-		if err := copySealedRestoreStore(ctx, dst, src, store); err != nil {
-			return err
+		copyErr := copyMigrationSnapshot(ctx, dst, src, store)
+		syncErr := dst.Sync()
+		dstCloseErr := dst.Close()
+		srcCloseErr := src.Close()
+		if copyErr != nil {
+			return fmt.Errorf("复制 %s 快照失败: %w", store.Role, copyErr)
+		}
+		if syncErr != nil {
+			return fmt.Errorf("恢复 %s 快照落盘失败: %w", store.Role, syncErr)
+		}
+		if dstCloseErr != nil {
+			return dstCloseErr
+		}
+		if srcCloseErr != nil {
+			return srcCloseErr
+		}
+		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
+		fileHash, size, err := verifySQLiteSnapshotFile(ctx, item.tmp, inventory)
+		if err != nil || fileHash != store.FileSHA256 || size != store.SizeBytes {
+			if err == nil {
+				err = errors.New("恢复文件哈希/大小不一致")
+			}
+			return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
 		}
 	}
 	if err := syncDirectory(targetDir); err != nil {
@@ -1194,60 +1503,12 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 			return fmt.Errorf("清理恢复暂存文件 %s 失败: %w", filepath.Base(item.tmp), err)
 		}
 	}
-	readyPath := filepath.Join(targetDir, preMigrationRestoreReadyName)
-	readyData := []byte("snapshot_manifest_sha256:" + manifestHash + "\n")
-	readyFile, err := os.OpenFile(readyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := writePreMigrationRestoreReady(targetDir, manifestHash); err != nil {
 		return err
-	}
-	_, writeErr := readyFile.Write(readyData)
-	syncErr := readyFile.Sync()
-	closeErr := readyFile.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if syncErr != nil {
-		return syncErr
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	if err := syncDirectory(targetDir); err != nil {
 		return err
 	}
 	cleanup = false
-	return nil
-}
-
-// copySealedRestoreStore owns both handles. The caller must register the
-// staging path for cleanup before calling it and publish only after it succeeds.
-func copySealedRestoreStore(ctx context.Context, dst, src *os.File, store preMigrationSnapshotStore) error {
-	_, copyErr := io.Copy(dst, src)
-	syncErr := dst.Sync()
-	dstCloseErr := dst.Close()
-	srcCloseErr := src.Close()
-	if copyErr != nil {
-		return fmt.Errorf("复制 %s 快照失败: %w", store.Role, copyErr)
-	}
-	if syncErr != nil {
-		return fmt.Errorf("恢复 %s 快照落盘失败: %w", store.Role, syncErr)
-	}
-	if dstCloseErr != nil {
-		return dstCloseErr
-	}
-	if srcCloseErr != nil {
-		return srcCloseErr
-	}
-	if _, err := checkSealedSnapshotSidecars(src.Name()); err != nil {
-		return err
-	}
-	inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
-	fileHash, size, err := verifySQLiteSnapshotFile(ctx, dst.Name(), inventory)
-	if err != nil || fileHash != store.FileSHA256 || size != store.SizeBytes {
-		if err == nil {
-			err = errors.New("恢复文件哈希/大小不一致")
-		}
-		return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
-	}
 	return nil
 }

@@ -316,78 +316,157 @@ AND CAST(COALESCE(JSON_EXTRACT(t.private_data,'$.subscription_id'),0) AS SIGNED)
 // after tailFrom is removed from the wallet tail; earlier usage is returned per
 // token and day so it can be split out of the local daily facts.
 func (s *simpleReplicaSource) subscriptionUsage(ctx context.Context, tx *sql.Tx, ids []int64, in string, args []any, tailFrom int64, out *simpleSnapshot) error {
-	rows, err := tx.QueryContext(ctx, "SELECT /*+ MAX_EXECUTION_TIME(8000) */ id, user_id, plan_id, start_time, end_time, COALESCE(status,''), COALESCE(source,'') FROM user_subscriptions WHERE user_id IN ("+in+") ORDER BY id", args...)
+	subs, err := readSimpleSubscriptions(ctx, tx, "user_id IN ("+in+")", args)
 	if err != nil {
-		if strings.Contains(err.Error(), "1146") { // NewAPI without subscriptions
-			return nil
-		}
-		return fmt.Errorf("subscriptions: %w", err)
+		return err
 	}
+	out.Subscriptions = subs
 	from := map[int64]int64{}
-	for rows.Next() {
-		var sub simpleSubscription
-		if err := rows.Scan(&sub.ID, &sub.UserID, &sub.PlanID, &sub.Start, &sub.End, &sub.Status, &sub.Source); err != nil {
-			rows.Close()
-			return err
-		}
-		out.Subscriptions = append(out.Subscriptions, sub)
+	for _, sub := range subs {
 		if f, ok := from[sub.UserID]; !ok || sub.Start < f {
 			from[sub.UserID] = sub.Start
 		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	const window = 3 * 86400
 	for _, uid := range ids {
 		start, ok := from[uid]
 		if !ok {
 			continue
 		}
-		for t := start; t < out.CapturedAt+60; t += window {
-			rows, err := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(15000) */ FLOOR((created_at+28800)/86400)*86400-28800, token_id, type,
-COALESCE(SUM(quota),0), COALESCE(SUM(CAST(COALESCE(JSON_EXTRACT(other,'$.wallet_quota_deducted'),0) AS SIGNED)),0)
-FROM logs FORCE INDEX (idx_user_created_type) WHERE user_id = ? AND created_at >= ? AND created_at < ? AND type IN (2,6)
-AND (JSON_UNQUOTE(JSON_EXTRACT(other,'$.billing_source')) = 'subscription'`+simpleSubscriptionTaskLogSQL+`) GROUP BY 1, 2, 3`, uid, t, t+window)
-			if err != nil {
-				return fmt.Errorf("subscription usage: %w", err)
-			}
-			for rows.Next() {
-				var day, token, quota, wallet int64
-				var typ int
-				if err := rows.Scan(&day, &token, &typ, &quota, &wallet); err != nil {
-					rows.Close()
-					return err
-				}
-				part := quota - wallet
-				if part < 0 || wallet < 0 {
-					rows.Close()
-					return errSimpleReview(fmt.Sprintf("account %d subscription split out of range", uid))
-				}
-				if day >= tailFrom {
-					if typ == 2 {
-						out.TailNet[uid] -= part
-					} else {
-						out.TailNet[uid] += part
-					}
-					continue
-				}
-				d := simpleSubDay{UserID: uid, TokenID: token, DateTS: day}
-				if typ == 2 {
-					d.Consume = part
-				} else {
-					d.Refund = part
-				}
-				out.SubDays = append(out.SubDays, d)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
+		for t := start; t < out.CapturedAt+60; t += simpleSubscriptionWindow {
+			if err := readSimpleSubscriptionUsage(ctx, tx, uid, t, t+simpleSubscriptionWindow, tailFrom, out); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func readSimpleSubscriptions(ctx context.Context, tx *sql.Tx, predicate string, args []any) ([]simpleSubscription, error) {
+	const query = "SELECT /*+ MAX_EXECUTION_TIME(8000) */ id, user_id, plan_id, start_time, end_time, COALESCE(status,''), COALESCE(source,'') FROM user_subscriptions WHERE "
+	rows, err := tx.QueryContext(ctx, query+predicate+" ORDER BY id", args...)
+	if err != nil {
+		if strings.Contains(err.Error(), "1146") { // NewAPI without subscriptions
+			return nil, nil
+		}
+		return nil, fmt.Errorf("subscriptions: %w", err)
+	}
+	defer rows.Close()
+	subs := []simpleSubscription{} // nil reports a source without the subscription table
+	for rows.Next() {
+		var sub simpleSubscription
+		if err := rows.Scan(&sub.ID, &sub.UserID, &sub.PlanID, &sub.Start, &sub.End, &sub.Status, &sub.Source); err != nil {
+			return nil, err
+		}
+		subs = append(subs, sub)
+	}
+	return subs, rows.Err()
+}
+
+const simpleSubscriptionWindow = 3 * 86400
+
+func readSimpleSubscriptionUsage(ctx context.Context, tx *sql.Tx, uid, from, to, tailFrom int64, out *simpleSnapshot) error {
+	rows, err := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(15000) */ FLOOR((created_at+28800)/86400)*86400-28800, token_id, type,
+COALESCE(SUM(quota),0), COALESCE(SUM(CAST(COALESCE(JSON_EXTRACT(other,'$.wallet_quota_deducted'),0) AS SIGNED)),0)
+FROM logs FORCE INDEX (idx_user_created_type) WHERE user_id = ? AND created_at >= ? AND created_at < ? AND type IN (2,6)
+AND (JSON_UNQUOTE(JSON_EXTRACT(other,'$.billing_source')) = 'subscription'`+simpleSubscriptionTaskLogSQL+`) GROUP BY 1, 2, 3`, uid, from, to)
+	if err != nil {
+		return fmt.Errorf("subscription usage: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var day, token, quota, wallet int64
+		var typ int
+		if err := rows.Scan(&day, &token, &typ, &quota, &wallet); err != nil {
+			return err
+		}
+		part := quota - wallet
+		if part < 0 || wallet < 0 {
+			return errSimpleReview(fmt.Sprintf("account %d subscription split out of range", uid))
+		}
+		if day >= tailFrom {
+			if typ == 2 {
+				out.TailNet[uid] -= part
+			} else {
+				out.TailNet[uid] += part
+			}
+			continue
+		}
+		d := simpleSubDay{UserID: uid, TokenID: token, DateTS: day}
+		if typ == 2 {
+			d.Consume = part
+		} else {
+			d.Refund = part
+		}
+		out.SubDays = append(out.SubDays, d)
+	}
+	return rows.Err()
+}
+
+// readSimpleClosedMonth never reads current wallets, previous months, later
+// tail usage, or site-wide admin logs. That evidence comes from local facts.
+func readSimpleClosedMonth(ctx context.Context, db *sql.DB, ids []int64, from, to int64) (simpleSnapshot, error) {
+	out := simpleSnapshot{CapturedAt: time.Now().Unix(), TailFrom: to}
+	month := time.Unix(from, 0).In(usageCST)
+	if db == nil || len(ids) == 0 || len(ids) > simpleOnDemandMaxMembers ||
+		from != usageFactDayStart(from) || month.Day() != 1 || month.AddDate(0, 1, 0).Unix() != to {
+		return out, errors.New("invalid on-demand monthly source window")
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	in, args := simpleInList(ids)
+	args = append(args, from, to)
+	if err := readSimpleMonthFunding(ctx, tx, in, args, &out); err != nil {
+		return out, err
+	}
+	out.Subscriptions, err = readSimpleSubscriptions(ctx, tx, "user_id IN ("+in+") AND start_time >= ? AND start_time < ?", args)
+	if err != nil || out.Subscriptions == nil {
+		return out, err
+	}
+	for _, uid := range ids {
+		for at := from; at < to; at += simpleSubscriptionWindow {
+			if err := readSimpleSubscriptionUsage(ctx, tx, uid, at, min(to, at+simpleSubscriptionWindow), to, &out); err != nil {
+				return out, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func readSimpleMonthFunding(ctx context.Context, tx *sql.Tx, in string, args []any, out *simpleSnapshot) error {
+	rows, err := tx.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(15000) */ id, user_id, created_at, type,
+CASE WHEN COALESCE(OCTET_LENGTH(content),0)<=4096 THEN COALESCE(content,'') END,
+CASE WHEN COALESCE(OCTET_LENGTH(other),0)<=65536 THEN COALESCE(other,'') END
+FROM logs FORCE INDEX (idx_user_created_type)
+WHERE user_id IN (`+in+`) AND created_at >= ? AND created_at < ? AND type IN (1,4) ORDER BY id`, args...)
+	if err != nil {
+		return fmt.Errorf("monthly funding rows: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r monthlysource.FundingLog
+		var content, other sql.NullString
+		if err := rows.Scan(&r.ID, &r.UserID, &r.CreatedAt, &r.Type, &content, &other); err != nil {
+			return err
+		}
+		if !content.Valid || !other.Valid {
+			return errSimpleReview("oversized funding evidence")
+		}
+		r.Content, r.Other = content.String, other.String
+		res := simpleClassifyFunding(r)
+		switch res.Status {
+		case monthlysource.FundingMovement:
+			if res.TargetUserID != r.UserID || res.DeltaQuota == nil || *res.DeltaQuota == 0 {
+				return errSimpleReview("funding beneficiary or amount mismatch")
+			}
+			out.Events = append(out.Events, simpleEvent{ID: r.ID, UserID: r.UserID, At: r.CreatedAt, Delta: *res.DeltaQuota, Kind: res.Kind, Method: res.Method})
+		case monthlysource.FundingReview:
+			out.Review = append(out.Review, r.ID)
+		}
+	}
+	return rows.Err()
 }
 
 // ---- local usage facts ----

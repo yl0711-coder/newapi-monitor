@@ -83,93 +83,6 @@ func TestBackgroundSourceLowFIFOAndCanceledHead(t *testing.T) {
 	}
 }
 
-func TestTokenMeteringWaitDoesNotConsumeReadRound(t *testing.T) {
-	m, now, _ := tokenMeteringFixture(t)
-	start := tokenMeteringStateRead(t, m).ScanThrough
-	tokenMeteringSourceRow(t, m, 1, start+1, "waited")
-	// A real shared-lane wait longer than the old entire round. No SQL or
-	// local facts can be committed while the source lane is held.
-	release, err := m.acquireBackgroundSourceLow(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	timer := time.AfterFunc(5500*time.Millisecond, release)
-	defer timer.Stop()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pages, err := m.runTokenMeteringRound(ctx, time.Unix(now, 0))
-	if err != nil || pages == 0 {
-		t.Fatalf("wait exhausted active work budget: pages=%d err=%v", pages, err)
-	}
-	var facts int64
-	if err := m.tokenStore().Model(&TokenMeteringFact{}).Count(&facts).Error; err != nil || facts != 1 {
-		t.Fatal("source row not committed", facts, err)
-	}
-	if s := tokenMeteringStateRead(t, m); s.ScanThrough <= start || s.LastReason != "" {
-		t.Fatal("healthy wait poisoned coverage", s)
-	}
-}
-
-func TestTokenMeteringCanceledQueueDoesNotFailWindow(t *testing.T) {
-	m, now, _ := tokenMeteringFixture(t)
-	release, err := m.acquireBackgroundSourceLow(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer cancel()
-	_, err = m.runTokenMeteringRound(ctx, time.Unix(now, 0))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	var failed int64
-	if err := m.tokenStore().Model(&TokenMeteringWindow{}).Where("attempts > 0 OR next_at > 0 OR last_reason <> ''").Count(&failed).Error; err != nil || failed != 0 {
-		t.Fatal("queue cancellation became a source failure", failed, err)
-	}
-}
-
-func TestTokenMeteringQueueBudgetYieldsAndResumesWithoutSourceFailure(t *testing.T) {
-	m, now, _ := tokenMeteringHistoryFixture(t)
-	defer m.Close()
-	start := tokenMeteringStateRead(t, m).ScanThrough
-	source := &tokenWorkloadSource{start: start, windows: map[int64]int64{start: 1}, payload: `{}`}
-	m.prodDB = sql.OpenDB(source)
-	t.Cleanup(func() { _ = m.prodDB.Close() })
-	release, err := m.acquireBackgroundSourceLow(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	// Let the real twenty-second queue allowance expire while another
-	// collector owns the source. The caller remains live; no SQL may run.
-	pages, err := m.runTokenMeteringRound(context.Background(), time.Unix(now, 0))
-	if err != nil || pages != 0 || source.queries != 0 {
-		t.Fatal("queue budget became a source failure or ran SQL", pages, source.queries, err)
-	}
-	state := tokenMeteringStateRead(t, m)
-	if state.FactCount != 0 || state.ScanThrough != start || state.LastReason != "source_slot_wait" || state.LastFailureAt != 0 {
-		t.Fatal("waiting published facts or changed the source frontier", state)
-	}
-	var window TokenMeteringWindow
-	if err := m.tokenStore().First(&window, "source_epoch=? AND start_at=?", state.SourceEpoch, start).Error; err != nil ||
-		window.Attempts != 0 || window.NextAt != 0 || window.Done || window.SourceComplete || window.CursorID != 0 {
-		t.Fatal("queue budget poisoned the durable window", window, err)
-	}
-	if delay := m.tokenMeteringRoundDelay(context.Background(), pages, err, now); delay != 2*time.Second {
-		t.Fatal("runnable forward work entered a global failure backoff", delay)
-	}
-	release()
-	if _, err := m.runTokenMeteringRound(context.Background(), time.Unix(now+21, 0)); err != nil {
-		t.Fatal(err)
-	}
-	state = tokenMeteringStateRead(t, m)
-	if state.FactCount != 1 || state.ScanThrough != start+300 || state.CompleteThrough != start+300 || source.queries != 1 {
-		t.Fatal("released source did not resume the original window", state, source.queries)
-	}
-}
-
 func TestCustomerHealthTodayProgressesWhileYesterdayFails(t *testing.T) {
 	m := newTestMonitor(t)
 	defer m.Close()
@@ -231,7 +144,11 @@ func TestCustomerHealthSamplerReleasesSourceBeforeSQLite(t *testing.T) {
 	from, _ := customerHealthSourceRange(chTestNow())
 	frtRecomputeInsertLog(t, m.prodDB, 1, from+1, 1, 2, 1, 1, "g", "model", `{"frt":100}`, 1)
 	checked := false
-	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("source_release_before_write", func(tx *gorm.DB) {
+	writer := m.queuedWriteStore()
+	if err := writer.Callback().Create().Before("gorm:create").Register("source_release_before_write", func(tx *gorm.DB) {
+		if tx.Statement.Table != "capacity_user_minute_samples" {
+			return
+		}
 		m.backgroundSourceScheduleMu.Lock()
 		active := m.backgroundSourceActive
 		m.backgroundSourceScheduleMu.Unlock()
@@ -243,7 +160,7 @@ func TestCustomerHealthSamplerReleasesSourceBeforeSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := m.storeDB.Callback().Create().Remove("source_release_before_write"); err != nil {
+		if err := writer.Callback().Create().Remove("source_release_before_write"); err != nil {
 			t.Error(err)
 		}
 	}()

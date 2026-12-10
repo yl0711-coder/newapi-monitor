@@ -298,12 +298,17 @@ func TestCustomerDiagnosticReviewRequestIDSupplementIsolation(t *testing.T) {
 	}
 	before, _ := json.Marshal(e)
 	got := run(e)
-	if got[0].Diagnosis.CauseKnown || !got[1].Diagnosis.CauseKnown || !strings.Contains(got[1].FaultReason, "thinking") {
-		t.Fatal("raw ID failed to bind correct retry")
+	if got[0].Diagnosis.CauseKnown || got[1].Diagnosis.CauseKnown {
+		t.Fatal("an application message without attempt_id was attached to a SQL retry")
 	}
 	after, _ := json.Marshal(e)
 	if string(before) != string(after) {
 		t.Fatal("shared evidence mutated")
+	}
+	e.Diagnostic = logChainParseDiagnosticFacts("status_code=502, future-model requires adaptive thinking (request id: up-b)", `{"attempt_id":"try-b"}`, "cloudwatch:newapi", 100)
+	got = run(e)
+	if got[0].Diagnosis.CauseKnown || !got[1].Diagnosis.CauseKnown || !strings.Contains(got[1].FaultReason, "thinking") {
+		t.Fatal("matching attempt and upstream identity failed to refine the selected row")
 	}
 	e.Diagnostic = logChainParseDiagnosticFacts("status_code=502, future-model requires adaptive thinking (request id: up-b)", `{"attempt_id":"try-a"}`, "cloudwatch:newapi", 100)
 	got = run(e)

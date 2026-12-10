@@ -157,12 +157,11 @@ func attachSQLAuditFixture(t *testing.T, m *Monitor) {
 	if activeSQLPlanCapture == nil {
 		return
 	}
-	// Deterministic ordering: a legacy shared handle is labeled main; a
-	// physically independent Token/evidence fixture retains its own identity.
+	// Token audit uses the main handle. Facts and evidence can use their own handles.
 	for _, store := range []struct {
 		label string
 		db    *gorm.DB
-	}{{"main", m.storeDB}, {"facts", m.usageFactsDB}, {"token", m.tokenDB}, {"token-reader", m.tokenReadDB}, {"evidence", m.nginxEvidenceDB}} {
+	}{{"main", m.storeDB}, {"facts", m.usageFactsDB}, {"evidence", m.nginxEvidenceDB}} {
 		label, db := store.label, store.db
 		if db == nil || db.Dialector.Name() != "sqlite" {
 			continue

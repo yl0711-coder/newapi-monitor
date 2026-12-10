@@ -30,6 +30,8 @@ type cloudWatchInsightsRequest struct {
 	To    time.Time
 	Value string
 	Limit int
+	// Continue completed result pages only for an explicit troubleshooting task.
+	ReadRemainingPages bool
 }
 
 type cloudWatchInsightsResult struct {
@@ -40,6 +42,7 @@ type cloudWatchInsightsResult struct {
 	BytesScanned   uint64
 	RecordsMatched uint64
 	RecordsScanned uint64
+	PageLimitHit   bool
 }
 
 // cloudWatchPreRouteRejectPattern is deliberately a closed vocabulary. The
@@ -100,14 +103,14 @@ func buildCloudWatchInsightsQuery(req cloudWatchInsightsRequest) (cloudWatchLogS
 			return cloudWatchLogSource{}, "", 0, err
 		}
 		sourceID = cwSourceWorkerNginx
-		query = fmt.Sprintf("filter @logStream like /^nginx\\// | filter oneapi_request_id = %s | fields @timestamp, @logStream, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, request_completion", cloudWatchQueryLiteral(value))
+		query = fmt.Sprintf("filter @logStream like /^nginx\\// | filter oneapi_request_id = %s | fields @timestamp, @logStream, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, content_length, content_encoding, request_completion", cloudWatchQueryLiteral(value))
 	case cwQueryWorkerPath:
 		value, err := validateCloudWatchQueryValue(req.Value, 1024)
 		if err != nil || !strings.HasPrefix(value, "/") {
 			return cloudWatchLogSource{}, "", 0, newCloudWatchLogsError(cwLogsErrInvalid, "path", err)
 		}
 		sourceID = cwSourceWorkerNginx
-		query = fmt.Sprintf("filter @logStream like /^nginx\\// | filter uri = %s | fields @timestamp, @logStream, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, request_completion", cloudWatchQueryLiteral(value))
+		query = fmt.Sprintf("filter @logStream like /^nginx\\// | filter uri = %s | fields @timestamp, @logStream, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, content_length, content_encoding, request_completion", cloudWatchQueryLiteral(value))
 	case cwQueryWorkerFixedErrors:
 		if strings.TrimSpace(req.Value) != "" {
 			return cloudWatchLogSource{}, "", 0, newCloudWatchLogsError(cwLogsErrInvalid, "fixed_query_value", nil)
@@ -130,7 +133,7 @@ func buildCloudWatchInsightsQuery(req cloudWatchInsightsRequest) (cloudWatchLogS
 		sourceID = cwSourceWorkerNginx
 		// 只允许结构化 access 和标准 error.log 行进入解析器。nginx/ 前缀下
 		// 的启动/运行噪声既不是请求事实也不是错误分类，必须在 AWS 查询侧排除。
-		query = "filter @logStream like /^nginx\\// | filter (ispresent(request_method) and ispresent(uri) and ispresent(status) and ispresent(request_time)) or @message like /\\[(emerg|alert|crit|error|warn|notice)\\]/ | fields @timestamp, @logStream, @ptr, @message, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, request_completion"
+		query = "filter @logStream like /^nginx\\// | filter (ispresent(request_method) and ispresent(uri) and ispresent(status) and ispresent(request_time)) or @message like /\\[(emerg|alert|crit|error|warn|notice)\\]/ | fields @timestamp, @logStream, @ptr, @message, nginx_request_id, oneapi_request_id, request_method, uri, status, request_time, upstream_status, upstream_response_time, upstream_connect_time, upstream_header_time, bytes_sent, request_length, content_length, content_encoding, request_completion"
 	case cwQueryWorkerEgressTimeout:
 		if strings.TrimSpace(req.Value) != "" {
 			return cloudWatchLogSource{}, "", 0, newCloudWatchLogsError(cwLogsErrInvalid, "egress_query_value", nil)
@@ -204,9 +207,14 @@ func (r *cloudWatchLogsRuntime) insights(ctx context.Context, req cloudWatchInsi
 		}
 	}()
 
+	getInput := &cloudwatchlogs.GetQueryResultsInput{QueryId: aws.String(queryID)}
+	seenTokens := make(map[string]bool)
 	for {
+		if req.ReadRemainingPages {
+			getInput.MaxItems = aws.Int32(int32(limit - len(result.Rows)))
+		}
 		getCtx, getCancel := context.WithTimeout(totalCtx, cloudWatchLogsCallTimeout)
-		output, getErr := client.GetQueryResults(getCtx, &cloudwatchlogs.GetQueryResultsInput{QueryId: aws.String(queryID)})
+		output, getErr := client.GetQueryResults(getCtx, getInput)
 		getCancel()
 		if getErr != nil {
 			return result, newCloudWatchLogsError(classifyCloudWatchLogsError(getErr), "get_query_results", getErr)
@@ -216,9 +224,9 @@ func (r *cloudWatchLogsRuntime) insights(ctx context.Context, req cloudWatchInsi
 		}
 		result.Status = output.Status
 		if output.Statistics != nil {
-			result.BytesScanned = nonNegativeUint64(output.Statistics.BytesScanned)
-			result.RecordsMatched = nonNegativeUint64(output.Statistics.RecordsMatched)
-			result.RecordsScanned = nonNegativeUint64(output.Statistics.RecordsScanned)
+			result.BytesScanned = max(result.BytesScanned, nonNegativeUint64(output.Statistics.BytesScanned))
+			result.RecordsMatched = max(result.RecordsMatched, nonNegativeUint64(output.Statistics.RecordsMatched))
+			result.RecordsScanned = max(result.RecordsScanned, nonNegativeUint64(output.Statistics.RecordsScanned))
 		}
 		switch output.Status {
 		case cwlogtypes.QueryStatusScheduled, cwlogtypes.QueryStatusRunning:
@@ -232,9 +240,30 @@ func (r *cloudWatchLogsRuntime) insights(ctx context.Context, req cloudWatchInsi
 			continue
 		case cwlogtypes.QueryStatusComplete:
 			stopNeeded = false
-			result.Rows = cloudWatchQueryRows(output.Results, limit)
-			result.Truncated = len(output.Results) > len(result.Rows) || strings.TrimSpace(aws.ToString(output.NextToken)) != "" || result.RecordsMatched > uint64(len(result.Rows))
-			return result, nil
+			remaining := limit - len(result.Rows)
+			token := strings.TrimSpace(aws.ToString(output.NextToken))
+			if !req.ReadRemainingPages {
+				result.Rows = cloudWatchQueryRows(output.Results, limit)
+				result.Truncated = len(output.Results) > len(result.Rows) || token != "" || result.RecordsMatched > uint64(len(result.Rows))
+				return result, nil
+			}
+			if token != "" && seenTokens[token] {
+				result.Truncated = true
+				return result, newCloudWatchLogsError(cwLogsErrFailed, "query_result_pagination", nil)
+			}
+			result.Rows = append(result.Rows, cloudWatchQueryRows(output.Results, remaining)...)
+			result.Truncated = len(output.Results) > remaining || token != "" || result.RecordsMatched > uint64(len(result.Rows))
+			result.PageLimitHit = result.Truncated && len(result.Rows) == limit
+			if token == "" || result.PageLimitHit {
+				return result, nil
+			}
+			// An empty page can have a successor. Bound both no-progress loops
+			// and distinct empty pages under the original query deadline.
+			if len(seenTokens) >= limit {
+				return result, newCloudWatchLogsError(cwLogsErrFailed, "query_result_pagination", nil)
+			}
+			seenTokens[token] = true
+			getInput = &cloudwatchlogs.GetQueryResultsInput{QueryId: aws.String(queryID), NextToken: aws.String(token)}
 		case cwlogtypes.QueryStatusFailed:
 			stopNeeded = false
 			return result, newCloudWatchLogsError(cwLogsErrFailed, "query_status", nil)

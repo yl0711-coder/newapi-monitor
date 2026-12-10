@@ -6,6 +6,7 @@ package monitor
 // /customer-health 下，与用户用量的 /usage 写接口完全分开。
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -14,16 +15,22 @@ import (
 
 // serveCustomerHealthReport GET /customer-health/report
 //
-// 读本地分钟事实，不查生产库。参数为空：本页固定看"今天"，不提供时间范围
-// ——要看历史趋势去稳定性报表，要看某条请求去客户排障。
+// 读本地分钟事实。实时实例看今天，离线实例看快照中最新的已证明统计日。
 func (m *Monitor) serveCustomerHealthReport(c *gin.Context) {
+	started := time.Now()
 	// storeDB 为空说明本地库还没初始化完。明确 503，不返回空列表：
 	// 空列表会被读成"一个客户都没加"，而实际是读不到。
 	if m.storeDB == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "本地事实库未就绪，无法出报"})
 		return
 	}
-	report, err := m.buildCustomerHealthReport(c.Request.Context(), time.Now())
+	// Keep the page read bounded as one operation. Individual local queries
+	// retain their own guard, but a sequence of busy reads must not outlive the
+	// browser request and continue competing with the background writer.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), customerHealthQueryTimeout)
+	defer cancel()
+	readStarted := time.Now()
+	report, err := m.buildCustomerHealthReport(ctx, time.Now())
 	if err != nil {
 		if abortCanceledUsageRequest(c, err) {
 			return
@@ -31,5 +38,6 @@ func (m *Monitor) serveCustomerHealthReport(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "客户维护取数失败：" + err.Error()})
 		return
 	}
+	writeReportServerTiming(c, time.Since(started), reportStageTiming{Name: "sql", Duration: time.Since(readStarted)})
 	c.JSON(http.StatusOK, report)
 }

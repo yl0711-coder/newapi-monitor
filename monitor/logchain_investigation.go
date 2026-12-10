@@ -2,8 +2,8 @@ package monitor
 
 // logchain_investigation.go：阶段三的异步排障任务、短缓存与追加式审计。
 //
-// 任务结果只保存在进程内；CloudWatch 仍是原始日志权威源。本地库只追加
-// 不含原始 Request ID、IP、User-Agent 和日志正文的审计摘要。
+// 任务与分页游标保存在进程内；CloudWatch 仍是原始日志权威源。行级结论使用
+// 独立紧凑本地投影恢复，不持久化原始身份、敏感正文或大任务结果。
 
 import (
 	"context"
@@ -39,6 +39,11 @@ type logChainInvestigationCreateRequest struct {
 	AtUnix                      int64  `json:"at_unix"`
 	UserID                      int64  `json:"user_id"`
 	NewAPIRequestID             string `json:"newapi_request_id"`
+	SourceLogID                 int64  `json:"source_log_id,omitempty"`
+	DiagnosticRef               string `json:"diagnostic_ref,omitempty"`
+	ChannelID                   int64  `json:"channel_id,omitempty"`
+	AttemptID                   string `json:"attempt_id,omitempty"`
+	RetryAttempt                string `json:"retry_attempt,omitempty"`
 	CloudFrontRequestID         string `json:"cloudfront_request_id"`
 	Model                       string `json:"model"`
 	Group                       string `json:"group"`
@@ -56,6 +61,12 @@ type logChainInvestigationInput struct {
 	Timezone                    string
 	UserID                      int64
 	NewAPIRequestID             string
+	SourceLogID                 int64
+	SourceCreatedAt             int64
+	DiagnosticRef               string
+	ChannelID                   int64
+	AttemptID                   string
+	RetryAttempt                string
 	CloudFrontRequestID         string
 	Model                       string
 	Group                       string
@@ -73,6 +84,9 @@ type logChainInvestigationScopeView struct {
 	Timezone             string `json:"timezone"`
 	UserID               int64  `json:"user_id,omitempty"`
 	NewAPIRequestRef     string `json:"newapi_request_ref,omitempty"`
+	SourceLogID          int64  `json:"source_log_id,omitempty"`
+	DiagnosticRef        string `json:"diagnostic_ref,omitempty"`
+	ChannelID            int64  `json:"channel_id,omitempty"`
 	CloudFrontRef        string `json:"cloudfront_request_ref,omitempty"`
 	ClientIPRef          string `json:"client_ip_ref,omitempty"`
 	Model                string `json:"model,omitempty"`
@@ -136,6 +150,9 @@ type logChainInvestigationResult struct {
 	associationCandidatesRequired bool
 	associationCandidatesComplete bool
 	associationEdgesComplete      bool
+	// Exact fixed-query cursors and sanitized page prefixes stay in the
+	// bounded task cache. They are never returned to the browser or audit.
+	filterProgress map[string]logChainFilterProgress
 }
 
 type logChainInvestigationTask struct {
@@ -149,11 +166,13 @@ type logChainInvestigationTask struct {
 	Cancel      context.CancelFunc
 	CreatedAt   time.Time
 	CompletedAt time.Time
+	Resume      *logChainInvestigationResult
 }
 
 type logChainInvestigationCacheEntry struct {
 	Result    logChainInvestigationResult
 	ExpiresAt time.Time
+	RetryAt   time.Time
 }
 
 // CloudWatchInvestigationAudit 是追加式事件账本；每个状态变化新增一行，
@@ -188,6 +207,8 @@ func parseLogChainInvestigationInput(in logChainInvestigationCreateRequest, now 
 		SchemaVersion: in.SchemaVersion,
 		Timezone:      strings.TrimSpace(in.Timezone), UserID: in.UserID,
 		NewAPIRequestID: strings.TrimSpace(in.NewAPIRequestID), CloudFrontRequestID: strings.TrimSpace(in.CloudFrontRequestID),
+		SourceLogID: in.SourceLogID, SourceCreatedAt: in.AtUnix, DiagnosticRef: strings.TrimSpace(in.DiagnosticRef), ChannelID: in.ChannelID,
+		AttemptID: strings.TrimSpace(in.AttemptID), RetryAttempt: strings.TrimSpace(in.RetryAttempt),
 		Model: strings.TrimSpace(in.Model), Group: strings.TrimSpace(in.Group), Path: strings.TrimSpace(in.Path),
 		Status: in.Status, ClientIP: strings.TrimSpace(in.ClientIP),
 		IncludeSensitiveDiagnostics: in.IncludeSensitiveDiagnostics, Purpose: strings.TrimSpace(in.Purpose),
@@ -211,6 +232,16 @@ func parseLogChainInvestigationInput(in logChainInvestigationCreateRequest, now 
 	}
 	if out.UserID < 0 {
 		return out, errors.New("user_id 不能为负数")
+	}
+	if out.SourceLogID < 0 || out.ChannelID < 0 || (out.SourceLogID > 0 && (out.NewAPIRequestID == "" || out.DiagnosticRef == "" || out.SourceCreatedAt <= 0)) || (out.SourceLogID == 0 && (out.DiagnosticRef != "" || out.ChannelID != 0 || out.AttemptID != "" || out.RetryAttempt != "")) {
+		return out, errors.New("行内排障必须绑定源日志 ID、诊断引用和发生时间")
+	}
+	for _, identity := range []string{out.DiagnosticRef, out.AttemptID, out.RetryAttempt} {
+		if identity != "" {
+			if _, err := validateCloudWatchFilterToken(identity); err != nil {
+				return out, errors.New("尝试身份或诊断引用不合法")
+			}
+		}
 	}
 	for name, value := range map[string]string{"newapi_request_id": out.NewAPIRequestID, "cloudfront_request_id": out.CloudFrontRequestID} {
 		if value == "" {
@@ -335,7 +366,8 @@ func (m *Monitor) investigationDigest(domain string, values ...string) string {
 
 func (m *Monitor) investigationScopeDigest(in logChainInvestigationInput) string {
 	encoded, _ := json.Marshal([]any{in.SchemaVersion, in.From.Unix(), in.To.Unix(), in.UserID, in.NewAPIRequestID,
-		in.CloudFrontRequestID, in.Model, in.Group, in.Path, in.Status, in.ClientIP, in.IncludeSensitiveDiagnostics, in.Purpose})
+		in.CloudFrontRequestID, in.Model, in.Group, in.Path, in.Status, in.ClientIP, in.IncludeSensitiveDiagnostics, in.Purpose,
+		in.SourceLogID, in.SourceCreatedAt, in.DiagnosticRef, in.ChannelID, in.AttemptID, in.RetryAttempt})
 	return m.investigationDigest("cloudwatch-investigation-scope", string(encoded))
 }
 
@@ -345,6 +377,7 @@ func (m *Monitor) investigationScopeView(in logChainInvestigationInput) logChain
 		FromUTC:   in.From.Format(time.RFC3339), ToUTC: in.To.Format(time.RFC3339), Timezone: in.Timezone,
 		UserID: in.UserID, Model: in.Model, Group: in.Group, Path: in.Path, Status: in.Status,
 		SensitiveDiagnostics: in.IncludeSensitiveDiagnostics,
+		SourceLogID:          in.SourceLogID, DiagnosticRef: in.DiagnosticRef, ChannelID: in.ChannelID,
 	}
 	if in.NewAPIRequestID != "" {
 		view.NewAPIRequestRef = m.investigationDigest("oneapi-request-id", in.NewAPIRequestID)
@@ -441,11 +474,16 @@ type logChainInvestigationActiveError struct {
 	Status string
 }
 
+var errLogChainInvestigationTarget = errors.New("诊断引用与当前源日志不匹配，请刷新后重试")
+
 func (e *logChainInvestigationActiveError) Error() string {
 	return "当前操作者已有排障任务正在运行"
 }
 
 func (m *Monitor) createLogChainInvestigation(ownerName string, in logChainInvestigationInput) (*logChainInvestigationResult, error) {
+	if in.SourceLogID > 0 && !hmac.Equal([]byte(in.DiagnosticRef), []byte(m.logChainDiagnosticReference(LogChainRow{ID: in.SourceLogID, CreatedAt: in.SourceCreatedAt, RequestID: in.NewAPIRequestID}))) {
+		return nil, errLogChainInvestigationTarget
+	}
 	if !m.cloudWatchEvidenceAvailable() {
 		return nil, errors.New("CloudWatch Logs 排障未启用")
 	}
@@ -459,7 +497,7 @@ func (m *Monitor) createLogChainInvestigation(ownerName string, in logChainInves
 	now := time.Now()
 	owner := m.investigationDigest("cloudwatch-investigation-operator", ownerName)
 	digest := m.investigationScopeDigest(in)
-	cacheKey := m.investigationDigest("cloudwatch-investigation-cache", owner, digest)
+	cacheKey := m.investigationDigest("cloudwatch-investigation-cache", owner, digest, logChainDiagnosticRuleHash(), m.cfg.CloudWatchEvidenceHMACKeyID)
 
 	m.investigationMu.Lock()
 	if m.shuttingDown.Load() {
@@ -475,7 +513,12 @@ func (m *Monitor) createLogChainInvestigation(ownerName string, in logChainInves
 		}
 		delete(m.investigationByOwner, owner)
 	}
-	if cached, ok := m.investigationCache[cacheKey]; ok && now.Before(cached.ExpiresAt) {
+	var resume *logChainInvestigationResult
+	if cached, ok := m.investigationCache[cacheKey]; ok && now.Before(cached.ExpiresAt) && !cached.RetryAt.IsZero() && !now.Before(cached.RetryAt) {
+		copy := cloneLogChainInvestigationResult(cached.Result)
+		resume = &copy
+	}
+	if cached, ok := m.investigationCache[cacheKey]; ok && now.Before(cached.ExpiresAt) && resume == nil {
 		result := cached.Result
 		// 缓存只复用证据，不能把原始 partial 或历史审计缺口升级成完整。
 		// 本次审计失败时还会追加缺口，先隔离切片，避免污染原缓存。
@@ -499,7 +542,7 @@ func (m *Monitor) createLogChainInvestigation(ownerName string, in logChainInves
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	task := &logChainInvestigationTask{ID: id, Owner: owner, Input: in, ScopeDigest: digest, CacheKey: cacheKey, Status: "queued", Cancel: cancel, CreatedAt: now}
+	task := &logChainInvestigationTask{ID: id, Owner: owner, Input: in, ScopeDigest: digest, CacheKey: cacheKey, Status: "queued", Cancel: cancel, CreatedAt: now, Resume: resume}
 	m.investigationTasks[id] = task
 	m.investigationByOwner[owner] = id
 	// Add 必须发生在任务对 Close 可见之前。否则 Close 可能在 unlock 与 Add
@@ -572,7 +615,7 @@ func (m *Monitor) runLogChainInvestigationTask(parent context.Context, task *log
 	startedAuditErr := m.appendInvestigationAudit(task, "started", "running", nil)
 
 	ctx, cancel := context.WithTimeout(parent, logChainInvestigationTimeout)
-	result := m.executeLogChainInvestigation(ctx, task.ID, task.Input)
+	result := m.executeLogChainInvestigation(ctx, task.ID, task.Input, task.Resume)
 	cancel()
 	now := time.Now()
 
@@ -599,6 +642,13 @@ func (m *Monitor) runLogChainInvestigationTask(parent context.Context, task *log
 	}
 	// 完成审计确定后再发布终态与缓存，否则并发缓存命中可能丢失本轮审计缺口。
 	m.investigationMu.Unlock()
+	if err := m.saveLogChainDiagnoses(parent, &result, task.CreatedAt.UnixNano()); err != nil {
+		result.BlindSpots = append(result.BlindSpots, "本次结论仍可查看，但本地保存未完成；刷新或重启后可能需要重新补查。")
+	}
+	if result.Summary.Classification == "request_diagnosis" || result.Status == "complete" || result.Status == "partial" {
+		result.Summary = summarizeInvestigation(result.Requests, flattenInvestigationEvidence(result.Evidence), task.Input)
+	}
+	result.Timeline = m.investigationTimeline(result.Requests, result.Evidence, result.SourceStatus, task.Input)
 	if err := m.appendInvestigationAudit(task, "finished", result.Status, &result); err != nil {
 		result.AuditRecorded = false
 		result.BlindSpots = append(result.BlindSpots, "排障结果已生成，但完成事件的审计写入失败。")
@@ -616,7 +666,11 @@ func (m *Monitor) runLogChainInvestigationTask(parent context.Context, task *log
 		if task.Input.NewAPIRequestID != "" || task.Input.CloudFrontRequestID != "" {
 			ttl = logChainInvestigationExactTTL
 		}
-		m.investigationCache[task.CacheKey] = logChainInvestigationCacheEntry{Result: result, ExpiresAt: now.Add(ttl)}
+		entry := logChainInvestigationCacheEntry{Result: result, ExpiresAt: now.Add(ttl)}
+		if logChainInvestigationRetryable(result) {
+			entry.RetryAt = now.Add(30 * time.Second)
+		}
+		m.investigationCache[task.CacheKey] = entry
 	}
 	m.investigationMu.Unlock()
 
@@ -661,6 +715,11 @@ func (m *Monitor) schedulePendingDeliveryRechecks(parent context.Context, task *
 			result.InvestigationID = task.ID
 			result.OK = result.Status != "failed"
 			result.CompletedAt = time.Now().Unix()
+			if err := m.saveLogChainDiagnoses(parent, &result, task.CreatedAt.UnixNano()); err != nil {
+				result.BlindSpots = append(result.BlindSpots, "延迟补证结论本地保存未完成。")
+			}
+			result.Summary = summarizeInvestigation(result.Requests, flattenInvestigationEvidence(result.Evidence), task.Input)
+			result.Timeline = m.investigationTimeline(result.Requests, result.Evidence, result.SourceStatus, task.Input)
 			if err := m.appendInvestigationAudit(task, "rechecked", result.Status, &result); err != nil {
 				result.AuditRecorded = false
 				result.BlindSpots = append(append([]string(nil), result.BlindSpots...), "CloudFront 延迟复查完成，但复查事件的审计写入失败。")

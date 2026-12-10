@@ -32,6 +32,10 @@ const (
 	customerHealthPolicyBackfillRetryDelay = time.Minute
 )
 
+type customerHealthSampleWindow struct {
+	FromTs, ThroughTs int64
+}
+
 func customerHealthSourceRange(now time.Time) (int64, int64) {
 	local := now.In(cstLocation)
 	from := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, cstLocation).Unix()
@@ -468,6 +472,62 @@ func (m *Monitor) finishPreviousCustomerHealthDayWith(ctx context.Context, curre
 // means caught up to target; MetricsAvailable separately certifies a nonempty
 // continuous prefix. Falling behind by a minute never erases that prefix.
 func (m *Monitor) customerHealthCollectionStatus(dayStart, targetTs int64) CustomerHealthCollectionStatus {
+	return m.customerHealthCollectionStatusWithContext(context.Background(), dayStart, targetTs)
+}
+
+// customerHealthCollectionStatusWithContext is used by the page read path so
+// a locked local SQLite reader cannot outlive the request. Background status
+// callers keep the compatibility wrapper above; page queries get the same
+// bounded budget as the rest of the local report.
+func (m *Monitor) customerHealthCollectionStatusWithContext(ctx context.Context, dayStart, targetTs int64) CustomerHealthCollectionStatus {
+	if m.cfg.LocalSnapshotOnly {
+		return m.customerHealthSnapshotStatus(ctx, targetTs)
+	}
+	status := m.customerHealthLiveCollectionStatus(ctx, dayStart, targetTs)
+	if m.cfg.CustomerHealthSourceShortWindow {
+		status.Mode = "short_window_trial"
+		if sampled := m.customerHealthTrialSample.Load(); sampled != nil && sampled.FromTs >= dayStart {
+			status.SampleFromTs, status.SampleThroughTs = sampled.FromTs, sampled.ThroughTs
+		}
+		if status.State == "initial_backfill" {
+			status.State = "coverage_gap"
+		}
+		status.Note = "短窗试验仅采样最近已定稿分钟；报表按常规采集已证明的连续覆盖统计。"
+		if status.LastFailureAt > status.LastSuccessAt {
+			status.Note += "最近一次试验采样失败。"
+		}
+	}
+	return status
+}
+
+func (m *Monitor) customerHealthSnapshotStatus(ctx context.Context, targetTs int64) CustomerHealthCollectionStatus {
+	status := CustomerHealthCollectionStatus{Mode: "local_snapshot"}
+	status.State, status.Note = "source_unavailable", "本地事实库不可用，无法验证快照覆盖"
+	if m.storeDB == nil {
+		return status
+	}
+	qctx, cancel := context.WithTimeout(ctx, customerHealthQueryTimeout)
+	defer cancel()
+	proof, err := customerHealthSnapshotDayCoverage(m.storeDB.WithContext(qctx), 0, customerHealthDayStart(targetTs-1))
+	if err != nil {
+		status.Note = "本地覆盖证明读取失败，快照指标暂不可用"
+		return status
+	}
+	if proof.DayTs == 0 {
+		status.State, status.Note = "coverage_gap", "快照没有从自然日零点开始的连续覆盖证明，指标和金额暂不可用"
+		return status
+	}
+	status.FromTs = proof.DayTs
+	status.TargetTs = min(targetTs, proof.DayTs+86400)
+	status.ThroughTs = min(proof.ThroughTs, status.TargetTs)
+	status.LastSuccessAt = proof.UpdatedAt
+	status.MetricsAvailable, status.CoverageComplete = true, true
+	status.Ready = status.ThroughTs == status.TargetTs
+	status.State, status.Note = "snapshot", "仅展示快照已连续覆盖的数据"
+	return status
+}
+
+func (m *Monitor) customerHealthLiveCollectionStatus(ctx context.Context, dayStart, targetTs int64) CustomerHealthCollectionStatus {
 	status := CustomerHealthCollectionStatus{TargetTs: targetTs}
 	if m.cfg.CustomerHealthSourceEnabled {
 		status.Mode, status.Enabled = "logchain_only", true
@@ -493,7 +553,9 @@ func (m *Monitor) customerHealthCollectionStatus(dayStart, targetTs int64) Custo
 		status.State, status.Note = "source_unavailable", "本地事实库不可用，无法验证指标覆盖"
 		return status
 	}
-	tx := m.storeDB.Where("id = ?", 1).Limit(1).Find(&cursor)
+	qctx, cancel := context.WithTimeout(ctx, customerHealthQueryTimeout)
+	defer cancel()
+	tx := m.storeDB.WithContext(qctx).Where("id = ?", 1).Limit(1).Find(&cursor)
 	switch {
 	case tx.Error != nil:
 		status.State, status.Note = "source_unavailable", "本地覆盖证明读取失败，指标暂不可用"
@@ -637,7 +699,56 @@ func (m *Monitor) startCustomerHealthSource(ctx context.Context) {
 	if !m.cfg.CustomerHealthSourceEnabled || m.prodDB == nil {
 		return
 	}
+	if m.cfg.CustomerHealthSourceShortWindow {
+		m.runCustomerHealthRecentSource(ctx, time.Now, m.sampleCustomerHealthRangeLow, waitSourceLifecycle)
+		return
+	}
 	m.runCustomerHealthSource(ctx, time.Now, m.sampleCustomerHealthRangeLow, waitSourceLifecycle)
+}
+
+// A short local sampling trial only observes recent closed minutes. A cold or
+// stale snapshot can still collect observations without certifying the gap
+// between the saved day prefix and those observations.
+func (m *Monitor) runCustomerHealthRecentSource(ctx context.Context, now func() time.Time,
+	sample metricRangeSampler, wait func(context.Context, time.Duration) bool) {
+	m.customerHealthSourceRunning.Store(true)
+	defer m.customerHealthSourceRunning.Store(false)
+	for ctx.Err() == nil {
+		started := now()
+		err := m.sampleRecentCustomerHealthSource(ctx, started, sample)
+		if ctx.Err() != nil {
+			return
+		}
+		interval := m.customerHealthSourcePollEvery()
+		if err != nil {
+			m.customerHealthSourceLastFailure.Store(now().Unix())
+			slog.Warn("客户维护近期只读采集失败", "err", err)
+			interval = max(interval, customerHealthPolicyBackfillRetryDelay)
+		}
+		if !wait(ctx, sourceCadenceDelay(started, now(), interval)) {
+			return
+		}
+	}
+}
+
+func (m *Monitor) sampleRecentCustomerHealthSource(ctx context.Context, now time.Time, sample metricRangeSampler) error {
+	day, target := customerHealthSourceRange(now)
+	m.customerHealthSourceTarget.Store(target)
+	from := max(day, target-sourceAggregateSliceSec)
+	if from >= target {
+		return nil
+	}
+	if _, err := sample(ctx, from, target); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// This read skips part of the regular late-arrival replay. Record the exact
+	// observed window and leave the durable day proof and retry checkpoint alone.
+	m.customerHealthTrialSample.Store(&customerHealthSampleWindow{FromTs: from, ThroughTs: target})
+	m.customerHealthSourceLastSuccess.Store(now.Unix())
+	return nil
 }
 
 func (m *Monitor) runCustomerHealthSource(ctx context.Context, now func() time.Time,

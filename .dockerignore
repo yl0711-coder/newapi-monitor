@@ -11,6 +11,7 @@
 !restore_command.go
 !finance_backfill_command.go
 !stability_backfill_command.go
+!store_integrity_command.go
 !monitor/
 monitor/**
 !monitor/*.go
@@ -18,6 +19,7 @@ monitor/**
 !monitor/*.js
 !monitor/*.css
 !monitor/logchain_diagnostic_rules.json
+!monitor/token_meter_eval_cases.json
 # Cell styles of the customer-approved monthly statement (embedded).
 !monitor/portal_monthly_simple_styles.xml
 !monitor/public/

@@ -231,14 +231,20 @@ test('a running poll that returns after cancellation cannot revive the cancelled
   assert.equal(v.timers.length,0);
 });
 
-test('legacy row action retains old request-body compatibility and shared creation behavior',async()=>{
+test('row action binds source log, diagnostic reference, channel and available attempt',async()=>{
   const v=view();
-  v.lc.rows=[{id:19,request_id:'row-id',created_at:1791417600,request_path:'/v1/responses',group:'old (group)'}];
+  v.lc.rows=[{id:19,request_id:'row-id',diagnostic_ref:'row-diagnostic-ref',channel_id:97,user_id:7,diagnostic_facts:{fields:{attempt_id:{value:'attempt-1'},retry_attempt:{value:'2'}}},created_at:1791417600,request_path:'/v1/responses',group:'old (group)'}];
   await v.loadCloudWatchEvidence('19');
   assert.equal(v.requests.length,1);
   const body=JSON.parse(v.requests[0].options.body);
   assert.equal(body.newapi_request_id,'row-id');
   assert.equal(body.at_unix,1791417600);
+  assert.equal(body.source_log_id,19);
+  assert.equal(body.diagnostic_ref,'row-diagnostic-ref');
+  assert.equal(body.channel_id,97);
+  assert.equal(body.user_id,7);
+  assert.equal(body.attempt_id,'attempt-1');
+  assert.equal(body.retry_attempt,'2');
   assert.equal(body.path,'/v1/responses');
   assert.equal(body.schema_version,undefined,'old row UI is not silently migrated to the new projection');
   assert.equal(body.group,undefined);

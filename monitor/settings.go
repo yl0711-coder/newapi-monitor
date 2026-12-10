@@ -11,54 +11,34 @@ import (
 
 // Settings 是监控服务的独立配置,全部从环境变量读取——不依赖任何外部 config 包。
 type Settings struct {
-	TokenExportsEnabled                bool
-	TokenExportPolicy                  string
-	TokenNotificationEvaluationEnabled bool
-	TokenNotificationsEnabled          bool
-	TokenNotificationPolicy            string
-	TokenNotificationRecipients        string
-	TokenNotificationBaseURL           string
-	TokenDetectionEnabled              bool
-	TokenDetectionPolicy               string
-	TokenStorePath                     string
-	TokenStoreMinFreeBytes             int64
-	TokenStoreMaxUsedPercent           int
-	TokenProcessingPollSeconds         int
-	TokenProcessingBatchRows           int
-	TokenDetectionWorkers              int
-	TokenDetectionWorkMilliseconds     int
-	TokenDetectionCommitRows           int
-	TokenDetectionMaxRows              int64
-	TokenDetectionMaxBytes             int64
-	TokenDetectionMaxReferences        int64
-	TokenDetectionMaxReferenceRecords  int64
-	TokenDetectionRetentionDays        int
-	TokenDetectionRetentionBasis       string
-	// Token facts are independent of Incident/Usage ingestion; default disabled.
-	TokenFactsEnabled                bool
-	TokenFactsSourceEpoch            string
-	TokenFactsSourceMode             string
-	TokenFactsUsageAdapter           string
-	TokenFactsSemanticBindings       string
-	TokenFactsMaxRows                int64
-	TokenFactsMaxBytes               int64
-	TokenFactsRetentionDays          int
-	TokenFactsInitialLookbackSeconds int
-
-	ECSLogEnabled           bool // Default-off authenticated ECS collection receiver.
-	ECSLogProductionEnabled bool // Second, explicit gate required when ECSLogScope=production.
-	ECSLogOwnershipEnabled  bool // Explicit opt-in for the task/container/lane responsibility ledger.
-	ECSLogScope             string
-	ECSLogAudience          string
-	ECSLogBridgeToken       string
-	ECSLogPoliciesJSON      string
-	ECSArchiveEnabled       bool
-	ECSArchiveBucket        string
-	ECSArchivePrefix        string
-	ECSArchiveAccount       string
-	Addr                    string // 监听地址,默认 :8090
-	ProdDSN                 string // NEWAPI_LOG_DSN:new-api 生产库【只读】DSN
-	StorePath               string // 本地采样库(sqlite)路径,默认 monitor.db
+	TokenMeterEnabled           bool
+	TokenMeterEmailEnabled      bool
+	TokenMeterConsoleURL        string
+	TokenMeterSingleUSD         float64
+	TokenMeterClusterUSD        float64
+	TokenMeterCacheUSD          float64
+	TokenMeterPageSize          int
+	TokenMeterMaxObservations   int
+	TokenMeterMinInput          int
+	TokenMeterMultiple          int
+	TokenMeterHistoricalSamples int
+	TokenMeterVerifiedSources   []tokenMeterVerifiedSource
+	// Operator-authorized supplier, channels, epoch and historical time range for frozen exports.
+	TokenMeterExportScopesJSON string
+	ECSLogEnabled              bool // Default-off authenticated ECS collection receiver.
+	ECSLogProductionEnabled    bool // Second, explicit gate required when ECSLogScope=production.
+	ECSLogOwnershipEnabled     bool // Explicit opt-in for the task/container/lane responsibility ledger.
+	ECSLogScope                string
+	ECSLogAudience             string
+	ECSLogBridgeToken          string
+	ECSLogPoliciesJSON         string
+	ECSArchiveEnabled          bool
+	ECSArchiveBucket           string
+	ECSArchivePrefix           string
+	ECSArchiveAccount          string
+	Addr                       string // 监听地址,默认 :8090
+	ProdDSN                    string // NEWAPI_LOG_DSN:new-api 生产库【只读】DSN
+	StorePath                  string // 本地采样库(sqlite)路径,默认 monitor.db
 	// Monitor 本地 SQLite 是用量事实和运维历史的事实源。启动时始终
 	// 先做 quick_check；在线备份使用 SQLite 一致性快照，不直接拷贝 WAL 运行库。
 	StoreBackupEnabled       bool   // MONITOR_STORE_BACKUP_ENABLED，默认 true
@@ -87,13 +67,14 @@ type Settings struct {
 	// logs/channels，不启动完整采样、用户/令牌同步或 Usage Facts；仅低频刷新
 	// channels 快照供客户排障补全渠道名和上游域名。
 	// 生产环境默认 false，仍执行完整五表预检。
-	LogChainOnlySource  bool   // MONITOR_LOGCHAIN_ONLY_SOURCE，默认 false
-	SourceLeaseRequired bool   // MONITOR_SOURCE_LEASE_REQUIRED，默认 true
-	SourceLeaseName     string // MONITOR_SOURCE_LEASE_NAME，默认 newapi-monitor-source-worker-v1
-	SampleSeconds       int    // 采样间隔秒,默认 60
-	RetentionDays       int    // 分钟级本地留存天数,默认 7
-	HourRetentionDays   int    // 小时级汇总(rollup)留存天数,默认 90;支撑长期趋势 + 同比环比
-	BackfillHours       int    // 来源 epoch 启动缺口上限,默认且自动硬限 1 小时；更久缺口走维护回填
+	LogChainOnlySource   bool   // MONITOR_LOGCHAIN_ONLY_SOURCE，默认 false
+	LogChainOnDemandOnly bool   // MONITOR_LOGCHAIN_ON_DEMAND_ONLY，纯按需排障，默认 false
+	SourceLeaseRequired  bool   // MONITOR_SOURCE_LEASE_REQUIRED，默认 true
+	SourceLeaseName      string // MONITOR_SOURCE_LEASE_NAME，默认 newapi-monitor-source-worker-v1
+	SampleSeconds        int    // 采样间隔秒,默认 60
+	RetentionDays        int    // 分钟级本地留存天数,默认 7
+	HourRetentionDays    int    // 小时级汇总(rollup)留存天数,默认 90;支撑长期趋势 + 同比环比
+	BackfillHours        int    // 来源 epoch 启动缺口上限,默认且自动硬限 1 小时；更久缺口走维护回填
 	// 历史稳定性报表只使用 Monitor 本地汇总。开关关闭时不采集原始错误、
 	// 不执行稳定性长期汇总，但不影响原有模型/用量/服务端监控。
 	StabilityEnabled          bool // MONITOR_STABILITY_ENABLED,默认 true
@@ -110,7 +91,8 @@ type Settings struct {
 	// CustomerHealthSourceEnabled 是 logchain-only 验收环境的客户维护独立只读 lane。
 	// 它只读取生产 logs(type=2/5/6)，把当天的用户分钟统计与净 quota 写入本地 SQLite；
 	// 不读取 users/tokens/options，不启动 Usage Facts，也不写 NewAPI。
-	CustomerHealthSourceEnabled bool // MONITOR_CUSTOMER_HEALTH_SOURCE_ENABLED，默认 false
+	CustomerHealthSourceEnabled     bool // MONITOR_CUSTOMER_HEALTH_SOURCE_ENABLED，默认 false
+	CustomerHealthSourceShortWindow bool // MONITOR_CUSTOMER_HEALTH_SOURCE_SHORT_WINDOW，短窗采样试验，默认 false
 	// 长期小时数据补数直接聚合生产 logs 的单个小时，不写分钟表。查询始终串行，
 	// 片间延迟和来源占用率共同给主站数据库让路。分类规则升级产生的大范围
 	// 缺口只能通过显式 migration 开关自动创建持久任务，不能随普通修洞静默启动。
@@ -436,38 +418,18 @@ func LoadSettings() Settings {
 		Addr:                                     env("MONITOR_ADDR", ":8090"),
 		ProdDSN:                                  env("NEWAPI_LOG_DSN", ""),
 		StorePath:                                env("MONITOR_STORE_PATH", "monitor.db"),
-		TokenExportsEnabled:                      env("MONITOR_TOKEN_EXPORTS_ENABLED", "false") == "true",
-		TokenExportPolicy:                        env("MONITOR_TOKEN_EXPORT_POLICY", ""),
-		TokenNotificationEvaluationEnabled:       env("MONITOR_TOKEN_NOTIFICATION_EVALUATION_ENABLED", "false") == "true",
-		TokenNotificationsEnabled:                env("MONITOR_TOKEN_NOTIFICATIONS_ENABLED", "false") == "true",
-		TokenNotificationPolicy:                  env("MONITOR_TOKEN_NOTIFICATION_POLICY", ""),
-		TokenNotificationRecipients:              env("MONITOR_TOKEN_NOTIFICATION_RECIPIENTS", ""),
-		TokenNotificationBaseURL:                 env("MONITOR_TOKEN_NOTIFICATION_BASE_URL", ""),
-		TokenDetectionEnabled:                    env("MONITOR_TOKEN_DETECTION_ENABLED", "false") == "true",
-		TokenDetectionPolicy:                     env("MONITOR_TOKEN_DETECTION_POLICY", ""),
-		TokenStorePath:                           strings.TrimSpace(env("MONITOR_TOKEN_STORE_PATH", "")),
-		TokenStoreMinFreeBytes:                   envInt64("MONITOR_TOKEN_STORE_MIN_FREE_BYTES", 2<<30),
-		TokenStoreMaxUsedPercent:                 envInt("MONITOR_TOKEN_STORE_MAX_USED_PERCENT", 80),
-		TokenProcessingPollSeconds:               envInt("MONITOR_TOKEN_PROCESSING_POLL_SECONDS", 60),
-		TokenProcessingBatchRows:                 envInt("MONITOR_TOKEN_PROCESSING_BATCH_ROWS", 50),
-		TokenDetectionWorkers:                    envInt("MONITOR_TOKEN_DETECTION_WORKERS", 1),
-		TokenDetectionWorkMilliseconds:           envInt("MONITOR_TOKEN_DETECTION_WORK_MS", 250),
-		TokenDetectionCommitRows:                 envInt("MONITOR_TOKEN_DETECTION_COMMIT_ROWS", 32),
-		TokenDetectionMaxRows:                    envInt64("MONITOR_TOKEN_DETECTION_MAX_ROWS", tokenDetectionMaxRows),
-		TokenDetectionMaxBytes:                   envInt64("MONITOR_TOKEN_DETECTION_MAX_BYTES", tokenDetectionMaxBytes),
-		TokenDetectionMaxReferences:              envInt64("MONITOR_TOKEN_DETECTION_MAX_REFERENCES", tokenDetectionMaxReferences),
-		TokenDetectionMaxReferenceRecords:        envInt64("MONITOR_TOKEN_DETECTION_MAX_REFERENCE_RECORDS", tokenDetectionMaxReferenceRecords),
-		TokenDetectionRetentionDays:              envInt("MONITOR_TOKEN_DETECTION_RETENTION_DAYS", 90),
-		TokenDetectionRetentionBasis:             env("MONITOR_TOKEN_DETECTION_RETENTION_BASIS", "last_evaluated"),
-		TokenFactsEnabled:                        env("MONITOR_TOKEN_FACTS_ENABLED", "false") == "true",
-		TokenFactsSourceEpoch:                    strings.TrimSpace(env("MONITOR_TOKEN_FACTS_SOURCE_EPOCH", "")),
-		TokenFactsSourceMode:                     env("MONITOR_TOKEN_FACTS_SOURCE_MODE", "unverified"),
-		TokenFactsUsageAdapter:                   env("MONITOR_TOKEN_FACTS_USAGE_ADAPTER", "unknown"),
-		TokenFactsSemanticBindings:               env("MONITOR_TOKEN_FACTS_SEMANTIC_BINDINGS", ""),
-		TokenFactsMaxRows:                        envInt64("MONITOR_TOKEN_FACTS_MAX_ROWS", 1000000),
-		TokenFactsMaxBytes:                       envInt64("MONITOR_TOKEN_FACTS_MAX_BYTES", 512<<20),
-		TokenFactsRetentionDays:                  envInt("MONITOR_TOKEN_FACTS_RETENTION_DAYS", 7),
-		TokenFactsInitialLookbackSeconds:         envInt("MONITOR_TOKEN_FACTS_INITIAL_LOOKBACK_SECONDS", 86400),
+		TokenMeterEnabled:                        env("MONITOR_TOKEN_METER_ENABLED", "false") == "true",
+		TokenMeterEmailEnabled:                   env("MONITOR_TOKEN_METER_EMAIL_ENABLED", "false") == "true",
+		TokenMeterConsoleURL:                     env("MONITOR_TOKEN_METER_CONSOLE_URL", ""),
+		TokenMeterSingleUSD:                      tokenMeterAmount("MONITOR_TOKEN_METER_SINGLE_USD", 1),
+		TokenMeterClusterUSD:                     tokenMeterAmount("MONITOR_TOKEN_METER_CLUSTER_USD", 5),
+		TokenMeterCacheUSD:                       tokenMeterAmount("MONITOR_TOKEN_METER_CACHE_USD", 5),
+		TokenMeterPageSize:                       min(500, max(1, envInt("MONITOR_TOKEN_METER_PAGE_SIZE", 500))),
+		TokenMeterMaxObservations:                min(5000000, max(1, envInt("MONITOR_TOKEN_METER_MAX_OBSERVATIONS", tokenMeterDefaultObservationLimit))),
+		TokenMeterMinInput:                       min(10000000, max(1, envInt("MONITOR_TOKEN_METER_MIN_INPUT", 20000))),
+		TokenMeterMultiple:                       min(1000, max(2, envInt("MONITOR_TOKEN_METER_MULTIPLE", 5))),
+		TokenMeterVerifiedSources:                parseTokenMeterVerifiedSources(env("MONITOR_TOKEN_METER_VERIFIED_SOURCES_JSON", "")),
+		TokenMeterHistoricalSamples:              min(192, max(2, envInt("MONITOR_TOKEN_METER_HISTORICAL_SAMPLES", 20))),
 		StoreBackupEnabled:                       env("MONITOR_STORE_BACKUP_ENABLED", "true") == "true",
 		StoreBackupDir:                           strings.TrimSpace(env("MONITOR_STORE_BACKUP_DIR", "")),
 		StoreBackupIntervalHours:                 envInt("MONITOR_STORE_BACKUP_INTERVAL_HOURS", 24),
@@ -480,6 +442,7 @@ func LoadSettings() Settings {
 		LocalAuthBypass:                          env("MONITOR_LOCAL_AUTH_BYPASS", "false") == "true",
 		SourceWorkerEnabled:                      env("MONITOR_SOURCE_WORKER_ENABLED", "true") == "true",
 		LogChainOnlySource:                       env("MONITOR_LOGCHAIN_ONLY_SOURCE", "false") == "true",
+		LogChainOnDemandOnly:                     env("MONITOR_LOGCHAIN_ON_DEMAND_ONLY", "false") == "true",
 		SourceLeaseRequired:                      env("MONITOR_SOURCE_LEASE_REQUIRED", "true") == "true",
 		SourceLeaseName:                          strings.TrimSpace(env("MONITOR_SOURCE_LEASE_NAME", "newapi-monitor-source-worker-v1")),
 		sourceLifecycleConfigured:                true,
@@ -495,6 +458,7 @@ func LoadSettings() Settings {
 		StabilityProblemSourceLookbackHours:      envInt("MONITOR_STABILITY_PROBLEM_SOURCE_LOOKBACK_HOURS", 24),
 		StabilityLegacyCollectorHealthEnabled:    env("MONITOR_STABILITY_LEGACY_COLLECTOR_HEALTH_ENABLED", "true") == "true",
 		CustomerHealthSourceEnabled:              env("MONITOR_CUSTOMER_HEALTH_SOURCE_ENABLED", "false") == "true",
+		CustomerHealthSourceShortWindow:          env("MONITOR_CUSTOMER_HEALTH_SOURCE_SHORT_WINDOW", "false") == "true",
 		BackgroundSourceMinStartIntervalMS:       envInt("MONITOR_BACKGROUND_SOURCE_MIN_START_INTERVAL_MS", 2000),
 		StabilityBackfillDelayMS:                 envInt("MONITOR_STABILITY_BACKFILL_DELAY_MS", 2000),
 		StabilityBackfillTimeoutSec:              envInt("MONITOR_STABILITY_BACKFILL_TIMEOUT_SECONDS", 20),
@@ -522,6 +486,7 @@ func LoadSettings() Settings {
 		NginxEvidencePreviousHMACKeyID:           strings.TrimSpace(env("MONITOR_NGINX_EVIDENCE_PREVIOUS_HMAC_KEY_ID", "")),
 		NewAPIBaseURL:                            env("MONITOR_NEWAPI_BASE_URL", ""),
 		SessionSecret:                            env("MONITOR_SESSION_SECRET", ""),
+		TokenMeterExportScopesJSON:               strings.TrimSpace(env("MONITOR_TOKEN_METER_EXPORT_SCOPES_JSON", "")),
 		UpstreamCredentialSecret:                 env("MONITOR_UPSTREAM_CREDENTIAL_SECRET", ""),
 		UpstreamSyncEnabled:                      env("MONITOR_UPSTREAM_SYNC_ENABLED", "true") == "true",
 		UpstreamSyncMinutes:                      envInt("MONITOR_UPSTREAM_SYNC_MINUTES", 5),

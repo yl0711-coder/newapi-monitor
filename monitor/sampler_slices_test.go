@@ -68,7 +68,7 @@ func slicedMatchesSingle(t *testing.T, governance bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n2, err := single.sampleRangeSlice(ctx, hour, hour+3600, true, true, true, true)
+	n2, _, err := single.sampleRangeSlice(ctx, hour, hour+3600, true, true, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}

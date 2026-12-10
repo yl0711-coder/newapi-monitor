@@ -55,3 +55,12 @@ __pycache__/
 /docs/usage-log-quota-sql-optimization-20261126.md
 /docs/usage-log-stat-latency-fix-20261126.md
 /docs/usage-log-stat-slow-query-audit-20261126.md
+
+
+# Codex-local credentials, evidence and build caches (never commit).
+/.codex/
+
+# Local review evidence, Docker volumes and temporary test workspaces.
+/.cache/
+/.docker-volumes/
+/.tmp/

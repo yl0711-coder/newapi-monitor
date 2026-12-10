@@ -472,7 +472,7 @@ func newFakeProdDB(t *testing.T) *sql.DB {
 	}
 	t.Cleanup(func() { db.Close() })
 	stmts := []string{
-		"CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, email TEXT, quota INTEGER, used_quota INTEGER)",
+		"CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, email TEXT, quota INTEGER, used_quota INTEGER, deleted_at TIMESTAMP)",
 		"CREATE TABLE logs (id INTEGER PRIMARY KEY, user_id INTEGER, channel_id INTEGER DEFAULT 0, created_at INTEGER, type INTEGER, model_name TEXT, quota INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER, `group` TEXT, token_id INTEGER DEFAULT 0, token_name TEXT DEFAULT '', username TEXT DEFAULT '', use_time INTEGER DEFAULT 0, is_stream INTEGER DEFAULT 0, content TEXT DEFAULT '', other TEXT DEFAULT '', request_id TEXT DEFAULT '')",
 		"CREATE TABLE tokens (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, `key` TEXT, `group` TEXT, used_quota INTEGER DEFAULT 0, deleted_at TIMESTAMP)",
 	}
@@ -898,6 +898,55 @@ func requestUsageMatrixForTest(t *testing.T, m *Monitor, path string) usageMatri
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestLogChainOnlyUsageBlocksLegacyAggregatesAndCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	m := newTestMonitor(t)
+	defer m.Close()
+	prodDB, counts := newCountingFakeProdDB(t)
+	m.prodDB, m.usageDayExpr = prodDB, usageDayExprSQLite
+	m.usageCache = newUsageResultCacheForTest(newMemoryByteCacheStore(), 32, 1<<20)
+	group := CustomerGroup{Name: "fixture"}
+	if err := m.storeDB.Create(&group).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.storeDB.Create(&TrackedUser{UserID: 1, GroupID: group.ID, Username: "fixture"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prodDB.Exec("INSERT INTO users (id,username,quota,used_quota) VALUES (1,'fixture',500000,1000000)"); err != nil {
+		t.Fatal(err)
+	}
+	const dates = "?from=2026-07-01&to=2026-07-07"
+	matrixPath := "/usage/matrix" + dates
+	userPath := "/usage/stats" + dates + "&user_id=1"
+	groupPath := "/usage/stats" + dates + "&group_id=" + strconv.FormatInt(group.ID, 10)
+	if !requestUsageMatrixForTest(t, m, matrixPath).MatrixAvailable ||
+		!requestUsageStatsForTest(t, m, userPath).StatsAvailable ||
+		!requestUsageStatsForTest(t, m, groupPath).StatsAvailable || counts.logs.Load() == 0 ||
+		m.usageCache.fills.Load() < 3 {
+		t.Fatal("fixture must first exercise and cache the ordinary legacy aggregates")
+	}
+
+	m.cfg.LogChainOnlySource = true
+	counts.reset()
+	for _, query := range []string{dates, dates + "&refresh=1", "?from=2026-07-01&to=2026-07-08"} {
+		matrix := requestUsageMatrixForTest(t, m, strings.Replace(matrixPath, dates, query, 1))
+		if matrix.MatrixAvailable || matrix.MatrixMessage != errUsageDevelopmentFactsRequired.Error() ||
+			len(matrix.Matrix.Users) != 1 || matrix.Matrix.Users[0].BalanceQuota == nil ||
+			*matrix.Matrix.Users[0].BalanceQuota != 500000 || len(matrix.Matrix.Cells) != 0 {
+			t.Fatalf("unexpected guarded matrix: %+v", matrix)
+		}
+		for _, path := range []string{userPath, groupPath} {
+			stats := requestUsageStatsForTest(t, m, strings.Replace(path, dates, query, 1))
+			if stats.StatsAvailable || stats.BalanceQuota == nil || *stats.BalanceQuota != 500000 {
+				t.Fatalf("unexpected guarded detail for %s: %+v", path, stats)
+			}
+		}
+	}
+	if got := counts.logs.Load(); got != 0 {
+		t.Fatalf("development aggregates issued %d logs queries", got)
+	}
 }
 
 func TestServeUsageMatrixBalancesPerformanceAccuracyAndFreshness(t *testing.T) {

@@ -103,7 +103,7 @@ func TestSampleWindowSQLPlaceholderCount(t *testing.T) {
 		t.Fatalf("用户分钟 SQL 应有 2 个区间参数，实际 %d 个", n)
 	}
 	if !strings.Contains(userQuery, "user_id, MAX(COALESCE(username,'')) AS username") ||
-		!strings.Contains(userQuery, "GROUP BY bucket, channel_id, model_name, grp, user_id") {
+		!strings.Contains(userQuery, "GROUP BY bucket, channel_id, COALESCE(model_name,''), grp, user_id") {
 		t.Error("单次来源扫描必须同时生成用户分钟事实，不能另起第二条全量聚合查询")
 	}
 	if strings.Contains(q, "MAX(COALESCE(username,''))") {

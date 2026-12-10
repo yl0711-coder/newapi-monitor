@@ -32,12 +32,9 @@ const (
 	usageFactProfileBatch         = 200
 	// 历史补数恢复或成员变更后，已完成小时可能很多。每轮只在本地台账中跳过
 	// 一小批，避免每 2 秒重新扫描整段 366 天台账；不触发来源库查询。
-	usageFactBackfillSkipBatch = 168 // 最多一周小时数
-	usageFactGapAuditInterval  = time.Hour
-	usageFactGapAuditMembers   = 10 // 200 人最长 20 小时轮完；单轮不扫全库
-	// 后台事实同步不能排队抢占前台按需查询；占不到生产读取槽位就留待下个
-	// 周期，而不是持续阻塞或叠加连接。
-	usageFactSourceGateWait      = 250 * time.Millisecond
+	usageFactBackfillSkipBatch   = 168 // 最多一周小时数
+	usageFactGapAuditInterval    = time.Hour
+	usageFactGapAuditMembers     = 10 // 200 人最长 20 小时轮完；单轮不扫全库
 	usageFactSourceBackoffBase   = 5 * time.Minute
 	usageFactSourceBackoffMax    = time.Hour
 	usageFactAdaptiveQueryBudget = 8
@@ -397,8 +394,13 @@ func (m *Monitor) resolveUsageAggregateReadRangeWithFloor(fromTs, toTs, readyFro
 		To:            toTs,
 		Available:     toTs > fromTs,
 	}
-	// 旧来源读取模式没有“已发布事实左界”，保持原查询范围。
+	// 正式旧来源读取模式没有“已发布事实左界”，保持原查询范围。
+	// 开发从库模式的范围聚合须在读取缓存前明确降级。
 	if !m.usageFactsReadRequested() {
+		if m.cfg.LogChainOnlySource {
+			r.Available = false
+			r.Message = errUsageDevelopmentFactsRequired.Error()
+		}
 		return r
 	}
 	if !m.usageFactsReadEnabled() {
@@ -1402,39 +1404,30 @@ func (m *Monitor) publishUsageFactsSnapshot(ctx context.Context, now time.Time) 
 	return published, nil
 }
 
-// withUsageFactSourceRead 将后台事实采集纳入高优先级来源调度和现有 usageGate。
-// 来源调度必须等到下一个可用窗口，不能再用 250ms 超时把 Tail 当成“本轮繁忙”
-// 丢弃；Stability migration 在同一调度器中属于 low，必定给已经等待的 Tail 让路。
-// 页面旧读路径和后台采集仍不会并发扫描生产库；取得来源槽后，usageGate 只短等
-// 250ms，继续保留交互查询优先语义。
-// 在取得闸门前后都会检查交互等待标记：只要已有页面请求排队，后台便主动让路，
-// 而不依赖 channel waiter 的偶然调度顺序。
 func (m *Monitor) withUsageFactSourceRead(ctx context.Context, fn func() error) error {
-	if m.usageInteractiveWaiters.Load() > 0 {
-		return errUsageFactSourceBusy
-	}
-	releaseBackground, err := m.acquireBackgroundSource(ctx)
+	release, err := m.acquireUsageFactSource(ctx, backgroundSourceHigh)
 	if err != nil {
 		return err
 	}
-	defer releaseBackground()
-	waitCtx, cancel := context.WithTimeout(ctx, usageFactSourceGateWait)
-	defer cancel()
-	if err := m.acquireUsageGate(waitCtx); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return errUsageFactSourceBusy
-		}
-		return err
-	}
-	defer m.releaseUsageGate()
-	if m.usageInteractiveWaiters.Load() > 0 {
-		return errUsageFactSourceBusy
-	}
+	defer release()
 	return fn()
 }
 
+// A fact keeps its FIFO ticket while waiting for the aggregate lane, the
+// shared usage budget and its background turn. SQL starts with all three.
+func (m *Monitor) acquireUsageFactSource(ctx context.Context, priority backgroundSourcePriority) (func(), error) {
+	const slots = sourceUsageSlot | sourceAggregateSlot | sourceBackgroundSlot
+	if err := m.acquireAggregateSourceSlots(ctx, slots, priority); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errors.Join(errUsageFactSourceBusy, err)
+		}
+		return nil, err
+	}
+	return func() { m.releaseAggregateSourceSlots(slots) }, nil
+}
+
 // withUsageFactSourceQuery 为每一条后台来源查询设置独立的执行上限，并继续遵守
-// usageGate 的前台优先规则。资料同步可能包含多个 200 人批次；不能让第一批的
+// usageGate 和共享来源预算。资料同步可能包含多个 200 人批次；不能让第一批的
 // 耗时吞掉后续批次的全部超时时间，也不能因批次变多而放宽单条来源查询的上限。
 func (m *Monitor) withUsageFactSourceQuery(ctx context.Context, fn func(context.Context) error) error {
 	if m.usageFactSourceBackoffActive(time.Now()) {

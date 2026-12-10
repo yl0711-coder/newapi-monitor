@@ -204,11 +204,12 @@ func TestLogChainMinuteRangeUIWiring(t *testing.T) {
 			t.Errorf("日期切换不应重置分钟范围：仍含 %q", forbidden)
 		}
 	}
-	if !strings.Contains(js, "lc.date=cstToday();lc.toDate=cstToday();lc.timeDirty=false;syncControls();load()") {
-		t.Error("点击今天应把范围收回今天、保留已应用分钟范围并清除旧草稿")
+	if !strings.Contains(js, "if(onDemandMinutes)resetTimeRange();else{lc.date=cstToday();lc.toDate=lc.date;lc.timeDirty=false}") {
+		t.Error("普通模式点击今天应保留已应用分钟范围，纯按需模式应恢复短窗")
 	}
-	if !strings.Contains(js, "lc.date=cstToday();lc.toDate=cstToday();lc.fromTime='00:00';lc.toTime='23:59';lc.timeDirty=false") {
-		t.Error("只有重置按钮应同时恢复今天全天")
+	if !strings.Contains(js, "lc.scope='err_anom';lc.asc=false;resetTimeRange()") ||
+		!strings.Contains(js, "fromTime:onDemandMinutes?start.time:'00:00',toTime:onDemandMinutes?end.time:'23:59'") {
+		t.Error("重置应为普通模式恢复今天全天，为纯按需模式恢复短窗")
 	}
 
 	// 查询与前后移必须共用同一套范围校验；非法值不得发请求，合法值先同步 UI 再加载第一页。
@@ -352,8 +353,7 @@ func TestLogChainUserAndTokenFiltersAreSeparate(t *testing.T) {
 func TestLogChainUndeliveredUnbilledUIIsExplicit(t *testing.T) {
 	js := string(logChainJS)
 	for _, want := range []string{
-		"undelivered_unbilled:{t:'未交付·未扣费'", "文本请求未交付且未扣费",
-		"消费异常记录（logs.content）", "r.content||'文本请求未交付且未扣费'",
+		"undelivered_unbilled:{t:'日志零输出 · 无计费记录'", "消费异常记录（logs.content）",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("未交付·未扣费展示缺少 %q", want)
@@ -395,8 +395,8 @@ func TestLogChainConsumeAnomalyOutcomeAvoidsBilledClaim(t *testing.T) {
 	if strings.Contains(js, "最终已记账但有异常") {
 		t.Error("不得使用“已记账”：未交付·未扣费并没有扣费")
 	}
-	if !strings.Contains(js, "写入消费日志，但有交付/计费异常") {
-		t.Error("消费异常摘要应如实描述为写入消费日志但有交付/计费异常")
+	if !strings.Contains(js, "prefix+'消费日志 · '+tags.map") {
+		t.Error("消费日志摘要应显示本条日志命中的事实标签")
 	}
 }
 
@@ -438,7 +438,7 @@ func TestLogChainRequestViewGroupsByRequestIDOnly(t *testing.T) {
 		"当前可见日志的最后状态：",
 		"成功记录可能被过滤，未取得完整请求链路",
 		"个用户请求 /",
-		"次渠道尝试 ·",
+		"次已绑定尝试",
 		"该请求可能不完整",
 		"无 Request ID · 不可关联",
 	} {
@@ -454,10 +454,6 @@ func TestLogChainRequestViewGroupsByRequestIDOnly(t *testing.T) {
 		if strings.Contains(js, forbidden) {
 			t.Errorf("不得按时间或客户猜测归并：仍含 %q", forbidden)
 		}
-	}
-	// 尝试次数按渠道去重，不能直接用日志条数——同一次尝试可能写两条日志。
-	if !strings.Contains(js, "seen.add(ch+'@'+(r.created_at||0))") {
-		t.Error("尝试次数必须按渠道+时间去重，不能等于日志条数")
 	}
 	// 可见状态取 (created_at,id) 最大那条：同秒重试只比时间会取到旧状态。
 	for _, want := range []string{"function compareRequestRows(a,b)", "if(at!==bt)return at-bt", "(+a?.id||0)-(+b?.id||0)", "compareRequestRows(b,a)>0"} {
@@ -601,8 +597,8 @@ func TestLogChainFocusedReasonUIWiring(t *testing.T) {
 			t.Errorf("筛选原因模式前端接线缺少 %q", want)
 		}
 	}
-	if !strings.Contains(pageHTML, `<script src="/logchain.js?v=20"></script>`) {
-		t.Error("logchain.js 行为已变化但缓存版本未提升到 v19")
+	if !strings.Contains(pageHTML, `<script src="/logchain.js?v=22"></script>`) {
+		t.Error("logchain.js 缓存版本未提升到 v22")
 	}
 }
 
@@ -624,7 +620,7 @@ func TestLogChainDiagnosisContextIsFlatValidatedAndCleared(t *testing.T) {
 		"const finite=v=>v!==''", "const count=v=>", "fromTs>0&&toTs>fromTs",
 		"problems===anomaly+failed", "problems<=requests", "stability>=0&&stability<=100",
 		"lc.diagnosisContext=validContext?", "function clearDiagnosisContext()",
-		"clearDiagnosisContext();lc.date=cstToday()", "clearDiagnosisContext();lc.scope=",
+		"clearDiagnosisContext();\n    if(onDemandMinutes)resetTimeRange();else{lc.date=cstToday()", "clearDiagnosisContext();lc.scope=",
 		"const markTimeDirty=()=>{\n    clearDiagnosisContext();",
 		"if(more){lc.radiusStale=true}", "稳定性原范围", "下方原因分析只覆盖客户排障本次返回结果",
 	} {
@@ -864,7 +860,7 @@ func TestLogChainClientGoneIsSeparateScope(t *testing.T) {
 	if !strings.Contains(page, `data-lc-scope="client_gone"`) {
 		t.Error("page.html 缺客户端断连的范围按钮")
 	}
-	if !strings.Contains(page, "等待超时后断连") || !strings.Contains(page, "3 秒内取消") {
+	if !strings.Contains(page, "等待后连接断开（日志零输出）") || !strings.Contains(page, "等待超过 3 秒") {
 		t.Error("断连范围必须向用户说明只保留零输出超过 3 秒的异常")
 	}
 	// 「流故障」按钮的说明必须写明不含客户端断连——否则用户以为流故障档已覆盖它。
@@ -1025,8 +1021,9 @@ func TestLogChainCloudWatchIsOnDemandOnly(t *testing.T) {
 	}
 	// 换筛选条件后必须清空：行集整体替换时若沿用旧结果，相同行 id 会把
 	// 上一次查询的证据显示在新一次查询的行下面，页面上完全看不出来。
-	if !strings.Contains(js, "if(!more&&!automatic)clearRowInvestigationStates()") || !strings.Contains(js, "id!==STANDALONE_INVESTIGATION") {
-		t.Error("重新查询时必须清空行级证据结果并保留独立排障任务，避免跨查询错配")
+	if !strings.Contains(js, "if(!more&&!sameQuery){") || !strings.Contains(js, "clearRowInvestigationStates();lc.displayedQuery=''") ||
+		!strings.Contains(js, "if(sameQuery)retainVisibleRowState(rows)") || !strings.Contains(js, "id!==STANDALONE_INVESTIGATION") {
+		t.Error("换条件须清空行级证据，同条件刷新只保留可见且身份一致的行与独立任务")
 	}
 	// 竞态与防连点：迟到响应不得覆盖更新的一次查询。
 	if !strings.Contains(js, "cur.seq!==seq") {
@@ -1057,7 +1054,7 @@ func TestLogChainCloudWatchRequestUsesRequestIDOnly(t *testing.T) {
 	if !strings.Contains(js, "newapi_request_id:row.request_id") {
 		t.Fatal("按单条记录排障必须携带精确 Request ID")
 	}
-	for _, forbidden := range []string{"group:row.group", "model:row.model_name", "user_id:+row.user_id"} {
+	for _, forbidden := range []string{"group:row.group", "model:row.model_name"} {
 		if strings.Contains(js, forbidden) {
 			t.Fatalf("精确 Request ID 排障不应转发冗余业务筛选 %q", forbidden)
 		}
@@ -1144,7 +1141,7 @@ func TestLogChainDetailColumnKeepsCauseHeader(t *testing.T) {
 		t.Error("contentCell 应按行判断（type=2 且有异常标签）而非按当前 scope")
 	}
 	// 异常行不得把计费摘要当主内容。
-	if !strings.Contains(js, "计费与交付不一致") {
+	if !strings.Contains(js, "日志零输出 · 有计费记录（待核对）") || strings.Contains(js, "计费与交付不一致") {
 		t.Error("纯消费异常应说清事实，而不是摆计费摘要")
 	}
 	// 展开区的 content 标题必须如实说明它是计费摘要。

@@ -45,6 +45,9 @@ func monthlyGenerationConfig(getenv func(string) string, s monitor.Settings) (mo
 		// ignored so switching back to a previous mode needs no other edits.
 		return cfg, nil
 	}
+	if s.LogChainOnDemandOnly {
+		return cfg, errors.New("纯按需排障模式只支持显式启用 simple 月度账单")
+	}
 	cfg.scopeSource = getenv("MONITOR_PORTAL_MONTHLY_GENERATION_SCOPE_SOURCE")
 	cfg.displaySeriesIndex = getenv("MONITOR_PORTAL_MONTHLY_GENERATION_DISPLAY_SERIES_INDEX")
 	if cfg.displaySeriesIndex != "" && cfg.mode != "automatic-series" {

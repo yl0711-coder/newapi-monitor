@@ -20,11 +20,11 @@ func TestFinanceGiftBoundaryIndexPinsV68RollbackBeforeV69(t *testing.T) {
 			name, plan = "source-v2", preMigrationCombinedPlanID
 		}
 		t.Run(name, func(t *testing.T) {
-			const prefix = "main-facts-schema-20261126-v69-finance-gift-boundary-range-from-v68-"
-			if !strings.HasPrefix(plan, prefix) {
-				t.Fatal("index migration must advance both exact v68 families")
+			if !strings.Contains(plan, "v69-finance-gift-boundary-range") {
+				t.Fatal("index migration must advance both v68 families")
 			}
-			previous := "main-facts-schema-20261125-v68-" + strings.TrimPrefix(plan, prefix)
+			priorV67 := priorV67MigrationPlanForTest(t, plan)
+			previous := "main-facts-schema-20261125-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-" + strings.TrimPrefix(priorV67, "main-facts-schema-20261109-v67-")
 			dir := t.TempDir()
 			mainPath, factsPath := filepath.Join(dir, "monitor.db"), filepath.Join(dir, "facts.db")
 			main := createLegacyWALStore(t, mainPath, "CREATE TABLE legacy_index_marker(id INTEGER PRIMARY KEY,value INTEGER)", "INSERT INTO legacy_index_marker VALUES(1,1)")

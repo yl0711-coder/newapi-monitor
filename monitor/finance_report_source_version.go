@@ -22,6 +22,20 @@ func (m *Monitor) financeReportPeriodSourceFingerprint(ctx context.Context, from
 	return m.financeReportSourceFingerprintForScope(ctx, from, to, false)
 }
 
+// writeFinanceChannelDomainBoundaries hashes the channel's domain at from and
+// every in-interval boundary that actually changes it. A later retarget must
+// not invalidate a pinned closed month; future observations are irrelevant.
+func writeFinanceChannelDomainBoundaries(hash *financeSourceHasher, channelID int, lastDomain string, periods []FinanceChannelDomainPeriod, from, to int64) {
+	_, _ = fmt.Fprintf(hash, "channel-domain|%d|%q\n", channelID, lastDomain)
+	for _, period := range periods {
+		domain := financeDomain(period.Domain)
+		if period.FromHourTs > from && period.FromHourTs < to && domain != lastDomain {
+			_, _ = fmt.Fprintf(hash, "channel-domain-boundary|%d|%d|%q\n", channelID, period.FromHourTs, domain)
+			lastDomain = domain
+		}
+	}
+}
+
 func (m *Monitor) financeReportSourceFingerprintForScope(ctx context.Context, from, to int64, includeCUR bool) (string, error) {
 	if m == nil || m.storeDB == nil {
 		return "", fmt.Errorf("经营核算主库不可用")
@@ -96,14 +110,7 @@ func (m *Monitor) financeReportSourceFingerprintForScope(ctx context.Context, fr
 		}
 		// A later retarget must not invalidate a pinned closed month. Runtime
 		// enable/disable changes likewise do not change historical money.
-		_, _ = fmt.Fprintf(hash, "channel-domain|%d|%q\n", row.ID, attribution.at(row.ID, from))
-		// Only boundaries that can change attribution inside this interval are
-		// material to its cached amounts; future observations are irrelevant.
-		for _, period := range attribution.periods[row.ID] {
-			if period.FromHourTs > from && period.FromHourTs < to {
-				_, _ = fmt.Fprintf(hash, "channel-domain-boundary|%d|%d|%q\n", row.ID, period.FromHourTs, financeDomain(period.Domain))
-			}
-		}
+		writeFinanceChannelDomainBoundaries(hash, row.ID, attribution.at(row.ID, from), attribution.periods[row.ID], from, to)
 	}
 	if includeCUR {
 		hash.section = "upstream-activity-starts"

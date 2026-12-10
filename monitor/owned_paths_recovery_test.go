@@ -158,7 +158,8 @@ func TestGGFinalizedErrorReplayAndPublicationRetry(t *testing.T) {
 	read()
 	read()
 	check(2, groupGovernanceErrorVersion)
-	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("fail-gg-publish", func(tx *gorm.DB) {
+	writer := m.queuedWriteStore()
+	if err := writer.Callback().Create().Before("gorm:create").Register("fail-gg-publish", func(tx *gorm.DB) {
 		if tx.Statement.Table == "group_governance_error_minutes" {
 			_ = tx.AddError(errors.New("injected publication failure"))
 		}
@@ -172,7 +173,7 @@ func TestGGFinalizedErrorReplayAndPublicationRetry(t *testing.T) {
 	if err := m.storeDB.First(&fact).Error; err != nil || fact.Failed != 3 {
 		t.Fatal("optional error publish blocked shared facts", fact, err)
 	}
-	if err := m.storeDB.Callback().Create().Remove("fail-gg-publish"); err != nil {
+	if err := writer.Callback().Create().Remove("fail-gg-publish"); err != nil {
 		t.Fatal(err)
 	}
 	read()
@@ -186,6 +187,9 @@ func TestCustomerHealthOnlineSpendIndependentOfUsage(t *testing.T) {
 	m.cfg.UsageFactsEnabled = true
 	m.cfg.UsageFactsReadEnabled = true
 	day, target := customerHealthSourceRange(chTestNow())
+	if err := publishCustomerMoneyMinutes(m.storeDB, day, target); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.saveCustomerHealthSourceCursor(day, target); err != nil {
 		t.Fatal(err)
 	}

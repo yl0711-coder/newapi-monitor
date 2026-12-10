@@ -53,6 +53,25 @@ func TestMonthlyGenerationConfigDefaultOffAndExplicitRequirements(t *testing.T) 
 	}
 }
 
+func TestMonthlyGenerationOnDemandOnlyAllowsExplicitSimpleMode(t *testing.T) {
+	s := monitor.Settings{LogChainOnlySource: true, LogChainOnDemandOnly: true, PortalAddr: "127.0.0.1:8091", PortalMonthlyStatementEnabled: true}
+	env := map[string]string{"MONITOR_PORTAL_MONTHLY_GENERATION_MODE": "simple"}
+	get := func(k string) string { return env[k] }
+	if cfg, err := monthlyGenerationConfig(get, s); err != nil || cfg.mode != "" {
+		t.Fatal("simple generation must be explicitly enabled", cfg, err)
+	}
+	env["MONITOR_PORTAL_MONTHLY_GENERATION_ENABLED"] = "true"
+	if cfg, err := monthlyGenerationConfig(get, s); err != nil || cfg.mode != "simple" {
+		t.Fatal("on-demand simple generation could not be enabled", cfg, err)
+	}
+	for _, mode := range []string{"", "draft", "automatic", "automatic-series"} {
+		env["MONITOR_PORTAL_MONTHLY_GENERATION_MODE"] = mode
+		if _, err := monthlyGenerationConfig(get, s); err == nil {
+			t.Fatalf("on-demand mode accepted %q generation", mode)
+		}
+	}
+}
+
 func TestMonthlyGenerationExplicitAutomaticMode(t *testing.T) {
 	s := monitor.Settings{PortalAddr: "127.0.0.1:8091", PortalMonthlyStatementEnabled: true, StorePath: "/private/tmp/monitor.sqlite"}
 	env := map[string]string{"MONITOR_PORTAL_MONTHLY_GENERATION_ENABLED": "true", "MONITOR_PORTAL_MONTHLY_GENERATION_TARGETS": "1:2026-09"}

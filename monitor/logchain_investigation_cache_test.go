@@ -12,7 +12,7 @@ import (
 
 func seedInvestigationResultCache(m *Monitor, in logChainInvestigationInput, result logChainInvestigationResult) string {
 	owner := m.investigationDigest("cloudwatch-investigation-operator", "owner")
-	key := m.investigationDigest("cloudwatch-investigation-cache", owner, m.investigationScopeDigest(in))
+	key := m.investigationDigest("cloudwatch-investigation-cache", owner, m.investigationScopeDigest(in), logChainDiagnosticRuleHash(), m.cfg.CloudWatchEvidenceHMACKeyID)
 	m.investigationMu.Lock()
 	defer m.investigationMu.Unlock()
 	m.initInvestigationStateLocked()

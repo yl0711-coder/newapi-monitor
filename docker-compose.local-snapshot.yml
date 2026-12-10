@@ -7,17 +7,23 @@
 #     docker compose -f docker-compose.local-acceptance.yml \
 #       -f docker-compose.local-snapshot.yml up -d --build monitor
 #
-# 该模式没有 NewAPI 登录来源，因此不能用于登录、用户用量或真实数据验收。
+# 默认仅做离线 smoke test。带已签收用量事实的快照开发再叠加
+# docker-compose.local-snapshot-facts.yml。
 services:
   monitor:
     environment:
+      NEWAPI_LOG_DSN: ""
       MONITOR_LOCAL_SNAPSHOT_ONLY: "true"
       # 仅此纯本地快照覆盖文件允许免登录；应用会再校验无 DSN、
       # 无主站和无任何外部后台任务，不满足时直接拒绝启动。
       MONITOR_LOCAL_AUTH_BYPASS: "true"
       MONITOR_SOURCE_WORKER_ENABLED: "false"
       MONITOR_SOURCE_LEASE_REQUIRED: "false"
+      MONITOR_LOGCHAIN_ONLY_SOURCE: "false"
+      MONITOR_BACKFILL_HOURS: "0"
       MONITOR_NEWAPI_BASE_URL: ""
+      MONITOR_CLOUDWATCH_LOGS_ENABLED: "false"
+      MONITOR_NGINX_ENABLED: "false"
       MONITOR_USAGE_FACTS_ENABLED: "false"
       MONITOR_USAGE_FACTS_READ_ENABLED: "false"
       MONITOR_USAGE_FACTS_FULL_HISTORY_ENABLED: "false"
@@ -26,3 +32,7 @@ services:
       MONITOR_STABILITY_AUTO_REPAIR: "false"
       # 容量规划只读已复制的 Monitor SQLite，不启动新 worker。
       MONITOR_CAPACITY_ENABLED: "true"
+
+networks:
+  default:
+    internal: true

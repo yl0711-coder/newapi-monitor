@@ -1,5 +1,5 @@
-// 验「无数据时必须显示具体原因」：采集未启用 / 来源未配置 / 检测未启用 /
-// 规则未配置 / 当前窗口无结果，五种必须可区分，不得退化成"没有数据"。
+// 空列表使用本次窗口的报告。采集任务的全局状态在详情中单独核对。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -53,6 +53,32 @@ function settle(h, {reportValue = report(), facts = health, detection = detectio
   for (const [i, v] of values.entries()) h.requests[i].resolve(response(v));
 }
 
+test('历史修补分页时展示已封完整窗口和待扫终点', async () => {
+  const h = harness();
+  const p = h.load();
+  const from = 1796631300;
+  const task = {task: 'repair', status: 'success', coverage_from: from, window_from: from, window_to: from+300,
+    cursor_at: from+30, sweep_complete_through: from, sweep_to: from+3300};
+  settle(h, {facts: {...health, tasks: [task]}});
+  await p;
+  const view = h.element('taFactsHealth').innerHTML;
+  assert.match(view, /修补游标 [^<]*16:15:30/);
+  assert.match(view, /完整扫描至 [^，]*16:15:00，待扫至 [^<]*17:10:00/);
+});
+
+test('长停的历史修补缺口显示起止时间和专项回补，仍可区分延迟封口', async () => {
+  const h = harness();
+  const pending = h.load();
+  const g = {from: 1796631300, to: 1796631600};
+  const r = emptyReport({source_complete: true, gaps: ['historical_repair_gap'], repair_gaps: [g]});
+  r.latest_progress = {sample_count: 0, states: {}};
+  settle(h, {reportValue: r, facts: {...health, enabled: true, source_available: true, tasks: [{task: 'repair', status: 'success'}], last_repair_gap: g},
+    detection: {...detectionHealth, enabled: true, policy_configured: true}});
+  await pending;
+  assert.match(h.element('taWindowGaps').textContent, /历史修补未覆盖.*16:15:00.*16:20:00.*需专项回补/);
+  assert.match(h.element('taFactsHealth').innerHTML, /最近一段历史修补未覆盖.*16:15:00.*16:20:00.*需专项回补/);
+});
+
 // 空结果：analysis.breakdown 与 items 均为空，summary 计数归零。
 function emptyReport(summary = {}) {
   const r = report();
@@ -62,166 +88,68 @@ function emptyReport(summary = {}) {
   return r;
 }
 
-test('候选为空时仍分别展示最新请求的采集、关联和检测进度', async () => {
-	for(const [state,label]of [['not_hit','已检测未命中'],['association_pending','关联待处理'],['detection_pending','检测排队中'],['partially_evaluated','部分规则已判断']]){
-		const h=harness(),value=emptyReport({source_complete:false});
-		value.latest_progress={sample_count:1,sample_limit:100,states:{[state]:1}};
-		const pending=h.load();settle(h,{reportValue:value});await pending;
-		assert.ok(h.emptyReason().includes(label),state);
-		assert.ok(h.emptyReason().includes('全部结果'));
-	}
-	const h=harness(),value=emptyReport({source_complete:false});
-	value.latest_progress={sample_count:0,sample_limit:100,states:{}};
-	const pending=h.load();settle(h,{reportValue:value});await pending;
-	assert.match(h.emptyReason(),/尚未采集到请求/);
+test('窗口外的故障和健康读取失败不改变已封口历史窗口', async () => {
+  for(const unavailable of [false,true]){
+    const h=harness(),p=h.load(),r=emptyReport({source_complete:true,unprocessed_requests:0});
+    r.latest_progress={sample_count:4,states:{candidate:0,not_hit:4,insufficient:0,pending:0}};
+    r.analysis.status_counts={candidate:0};r.summary.matched_results=0;
+    const failure={task:'live',status:'failed',last_failure_at:at+300,last_success_at:at+60,last_failure_reason:'source_connection_timeout'};
+    if(unavailable){
+      h.requests[0].resolve(response(r));h.requests[1].reject(Error('offline'));
+      h.requests[2].reject(Error('offline'));h.requests[3].resolve(response(notifyHealth));h.requests[4].resolve(response(access));
+    }else settle(h,{reportValue:r,facts:{...health,enabled:true,source_available:false,tasks:[failure]}});
+    await p;
+    assert.equal(h.element('taVisibleStatus').textContent,'已采 4 笔，待首判 0 笔');
+    assert.equal(h.element('taMatches').textContent,'当前筛选匹配 0 笔');
+    assert.match(h.element('taCoverage').textContent,/采集及首判已完成/);
+    assert.equal(h.emptyReason(),'当前筛选没有匹配记录。');
+    assert.match(h.element('taFactsHealth').innerHTML,unavailable?/状态查询失败/:/最近成功.*最近失败.*获取来源连接超时/);
+  }
 });
 
-test('采集未启用时，空态必须指出采集未启用而不是只说没有数据', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {reportValue: emptyReport(), facts: {...health, enabled: false}});
-  await p;
-  const text = h.element('taBreakdown').innerHTML + h.element('taList').innerHTML;
-  assert.match(text, /采集未启用/);
-  assert.doesNotMatch(text, /当前窗口无结果/);
+test('待首判、封口进度和筛选匹配数分别取自所选时段', async () => {
+  const h=harness(),p=h.load(),r=emptyReport({source_complete:false});
+  r.latest_progress={sample_count:4785,states:{pending:4785,candidate:0}};
+  r.range.from=at-600;r.range.to=at+300;r.source_complete_through=at;
+  settle(h,{reportValue:r,facts:{...health,enabled:true,source_available:true}});await p;
+  assert.equal(h.element('taVisibleStatus').textContent,'已采 4,785 笔，全部待首判');
+  assert.match(h.element('taCoverage').textContent,/仍在补采，已封口至/);
+  assert.match(h.element('taCandidateCount').textContent,/异常候选 0 笔/);
 });
 
-test('采集已启用但来源不可用时，空态必须指出来源不可用', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {reportValue: emptyReport(), facts: {...health, enabled: true, source_available: false}});
-  await p;
-  const text = h.element('taBreakdown').innerHTML;
-  assert.match(text, /来源不可用或未接入/);
-  assert.doesNotMatch(text, /采集未启用/);
-});
-
-test('采集与来源正常但检测未启用时，空态必须指出检测未启用', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {
-    reportValue: emptyReport(),
-    facts: {...health, enabled: true, source_available: true},
-    detection: {...detectionHealth, enabled: false},
-  });
-  await p;
-  const text = h.element('taBreakdown').innerHTML;
-  assert.match(text, /检测未启用/);
-  assert.doesNotMatch(text, /采集未启用/);
-});
-
-test('检测已启用但规则未配置时，空态必须指出规则未配置', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {
-    reportValue: emptyReport(),
-    facts: {...health, enabled: true, source_available: true},
-    detection: {...detectionHealth, enabled: true, policy_configured: false},
-  });
-  await p;
-  assert.match(h.element('taBreakdown').innerHTML, /规则未配置/);
-});
-
-test('检测队列迁移中仍展示已提交进度，空结果不得表示无异常', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {
-    reportValue: emptyReport({source_complete: true, unprocessed_requests: 0, insufficient_requests: 0}),
-    facts: {...health, available: true, enabled: true, source_available: true},
-    detection: {...detectionHealth, available: true, enabled: true, policy_configured: true, queue_ready: false},
-  });
-  await p;
-  assert.match(h.element('taList').innerHTML, /检测队列索引正在恢复/);
-  assert.doesNotMatch(h.element('taList').innerHTML, /当前所选时间内没有 Token 异常情况/);
-});
-
-test('全部启用但来源未覆盖时，不能给出无异常结论', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {
-    reportValue: emptyReport({source_complete: false, gaps: ['source_range_incomplete']}),
-    facts: {...health, enabled: true, source_available: true},
-    detection: {...detectionHealth, enabled: true, policy_configured: true},
-  });
-  await p;
-  const text = h.element('taBreakdown').innerHTML;
-  assert.match(text, /正在采集/);
-  // 覆盖未完整时不得被读成"已确认没有异常"。
-  assert.match(text, /来源覆盖未完整/);
-  assert.doesNotMatch(text, /当前所选时间内没有 Token 异常情况/);
-  assert.match(h.element('taUpdated').textContent, /所选窗口采集未完整/);
-});
-
-test('只有完整采集、完整检测、零缺口的未收窄空列表才给出无异常文案', async () => {
-  for (const [summary, expected] of [
-    [{source_complete:true,unprocessed_requests:0,insufficient_requests:0}, /当前所选时间内没有 Token 异常情况/],
-    [{source_complete:true,unprocessed_requests:1,insufficient_requests:0}, /检测中/],
-    [{source_complete:true,unprocessed_requests:0,insufficient_requests:2}, /证据不足/],
-    [{source_complete:true,unprocessed_requests:0,insufficient_requests:undefined}, /检测覆盖未知/],
-    [{source_complete:true,unprocessed_requests:0,insufficient_requests:0,truncated:true}, /覆盖不完整/],
-  ]) {
+test('整窗计数缺失时保留未知，采集、检测停用及规则缺口仍可核查', async () => {
+  for(const s of [
+    {source_complete:false,coverage:/采集未启用/},
+    {source_complete:true,unprocessed_requests:1,coverage:/检测未启用/},
+    {source_complete:true,unprocessed_requests:0,gaps:['reference_changes_pending'],coverage:/判断覆盖待核/},
+    {source_complete:null,coverage:/覆盖待核/},
+  ]){
     const h=harness(),p=h.load();
-    const selected = emptyReport(summary);
-    // The selected window may be complete despite an earlier global gap.
-    selected.source_complete_through = h.state.query.from - 300;
-    settle(h,{reportValue:selected,facts:{...health,enabled:true,source_available:true},detection:{...detectionHealth,enabled:true,policy_configured:true}});
-    await p;
-    assert.match(h.element('taList').innerHTML,expected);
-    assert.match(h.element('taUpdated').textContent,/所选窗口采集完整 · 最新已采集请求/);
-    h.state.query.channel_id=99;
-    assert.doesNotMatch(h.emptyReason(),/当前所选时间内没有 Token 异常情况/);
+    settle(h,{reportValue:emptyReport(s),facts:{...health,enabled:false},detection:{...detectionHealth,enabled:false}});await p;
+    assert.match(h.element('taVisibleStatus').textContent,/已采笔数待核/);
+    assert.match(h.element('taCoverage').textContent,s.coverage);
+    assert.match(h.element('taDetectionHealth').innerHTML,/检测未启用/);
   }
 });
 
-test('健康状态读取失败时，空态必须说明原因未知，不得断言无异常', async () => {
-  const h = harness();
-  const p = h.load();
-  h.requests[0].resolve(response(emptyReport()));
-  h.requests[1].reject(new Error('facts down'));
-  h.requests[2].reject(new Error('detection down'));
-  h.requests[3].resolve(response(notifyHealth));
-  h.requests[4].resolve(response(access));
-  await p;
-  const text = h.element('taBreakdown').innerHTML;
-  assert.match(text, /状态读取失败/);
-  assert.match(text, /不能据此确认无异常/);
-});
-
-test('健康接口明确不可用时，空态不能把空结果显示成无 Token 异常', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h, {
-    reportValue: emptyReport(),
-    facts: {...health, enabled: true, source_available: true, available: false},
-    detection: {...detectionHealth, enabled: true, policy_configured: true, available: true},
-  });
-  await p;
-  const text = h.element('taBreakdown').innerHTML + h.element('taList').innerHTML;
-  assert.match(text, /健康状态不可用/);
-  assert.doesNotMatch(text, /当前所选时间内没有 Token 异常情况/);
-});
-
-// 回归：接口少返回开关字段时，不得把未知当成"已启用、确实没有异常"。
-// 这是真实踩到的缺陷——浏览器验收时 fixture 把 health 挂在错误的 HTTP 方法上，
-// 字段全为 undefined，页面却显示"采集与检测均已启用且来源可用"。
-test('开关字段缺失时必须报状态不完整，不得冒充一切正常', async () => {
-  for (const broken of [{}, {enabled: true}, {enabled: true, source_available: true}]) {
-    const h = harness();
-    const p = h.load();
-    settle(h, {reportValue: emptyReport(), facts: broken, detection: {}});
-    await p;
-    const text = h.element('taBreakdown').innerHTML;
-    assert.match(text, /状态不完整/, '缺字段 ' + JSON.stringify(broken) + ' 应报不完整：' + text);
-    assert.match(text, /不能据此确认无异常/);
-    assert.doesNotMatch(text, /均已启用且来源可用/);
+test('wholly or partly expired observation windows identify retained records, even with an incomplete source', async()=>{
+  for(const [to,expected] of [[at,/该时段已超出/],[at+60,/所选时段部分超出/]]){
+    const h=harness(),p=h.load(),r=emptyReport({source_complete:false,ordinary_retained_from:at,
+      gaps:['detection_pending_or_stale','normal_fact_retention_limit']});
+    r.range={...r.range,from:at-3600,to};r.latest_progress={sample_count:0,states:{pending:0,candidate:0}};
+    settle(h,{reportValue:r,facts:{...health,enabled:true}});await p;
+    const note=h.element('taCoverage').textContent;
+    assert.match(note,expected);assert.match(note,/7 天保留期，仅展示仍保留的记录/);assert.doesNotMatch(note,/仍在补采/);
+    assert.match(h.element('taVisibleStatus').textContent,/现存 0 笔/);assert.match(h.emptyReason(),/留存记录/);
   }
 });
 
-test('有数据时不得显示任何空态原因', async () => {
-  const h = harness();
-  const p = h.load();
-  settle(h);
-  await p;
-  assert.match(h.element('taBreakdown').innerHTML, /渠道|3/);
-  assert.doesNotMatch(h.element('taBreakdown').innerHTML, /采集未启用|当前窗口无结果/);
+test('金额汇总截断和已判断的证据不足不会把完整窗口误报成补采',async()=>{
+  const h=harness(),p=h.load(),r=emptyReport({source_complete:true,truncated:true,unprocessed_requests:0,insufficient_requests:5001});
+  r.latest_progress={sample_count:5001,states:{pending:0,insufficient:5001,candidate:0}};
+  settle(h,{reportValue:r});await p;
+  assert.match(h.element('taCoverage').textContent,/采集及首判已完成/);
+  assert.match(h.element('taSummary').innerHTML,/超出本次汇总预算/);
+  assert.match(h.element('taAmounts').innerHTML,/金额汇总尚未计算/);
+  assert.match(h.element('taBreakdown').innerHTML,/分组汇总尚未计算/);
 });

@@ -35,9 +35,9 @@ const userTrafficClassificationVersion = trafficclass.Current
 const stabilityTrafficClassificationVersion = trafficclass.DeliveryCurrent
 
 var (
-	currentMetricTrafficFilter = fmt.Sprintf(" AND +metric_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
-	currentTokenTrafficFilter  = fmt.Sprintf(" AND +token_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
-	currentHourTrafficFilter   = fmt.Sprintf(" AND +hour_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentMetricTrafficFilter = fmt.Sprintf(" AND metric_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentTokenTrafficFilter  = fmt.Sprintf(" AND token_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentHourTrafficFilter   = fmt.Sprintf(" AND hour_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
 )
 
 // warnReadErr:读路径统一 fail-open——出错按"无数据"返回,页面显示空而不中断监控;
@@ -138,6 +138,7 @@ type CapacityUserMinuteSample struct {
 	CustomerHealthAnomaly int64 `gorm:"column:customer_health_anomaly"`
 	CustomerHealthFailed  int64 `gorm:"column:customer_health_failed"`
 	CustomerHealthVersion int   `gorm:"column:customer_health_version"`
+	MoneyUnknownQuota     int64 `gorm:"column:money_unknown_quota"`
 	Tokens                int64 `gorm:"column:tokens"`
 	Quota                 int64 `gorm:"column:quota"`
 	RefundQuota           int64 `gorm:"column:refund_quota"`
@@ -392,10 +393,6 @@ type RejectionIngestBatch struct {
 // 来源两类:AWS Lightsail 指标接口(rtype=instance/database/lb,采样器拉)、各节点主机 agent
 // 推送(rtype=host,POST /internal/host)。复合主键使重复写入幂等(同键覆盖)。
 // 存储单位已归一(见 infra.go 注释):内存/swap=MB、存储=GB、网络=KB/s、CPU/突发=%、其余原值。
-// idx_infra_key_bucket serves storeInfraLatestContext: the per-key
-// MAX(bucket_ts) is read from this index alone instead of scanning and sorting
-// the whole 7-day table (~500k rows) under the 5s infra read budget, which
-// timed out and skipped infra alert evaluation (2026-11-16, 13 times in 12h).
 type InfraSample struct {
 	BucketTs int64  `gorm:"primaryKey;autoIncrement:false;index:idx_infra_bucket;index:idx_infra_key_bucket,priority:4"`
 	Resource string `gorm:"primaryKey;size:128;index:idx_infra_key_bucket,priority:1"` // 资源名,如 Database-NexusAPI
@@ -975,205 +972,206 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 		m.storeIntegrityCheckedAt.Store(time.Now().Unix())
 		m.storeIntegrityOK.Store(true)
 	}
-	// 栏目开关列是否已存在(迁移前探测):不存在=本次 AutoMigrate 会新建 → 老库存量配置行需补置 true,
-	// 保证从旧版本升级后报警行为不变。字段本身不带 gorm default(布尔 false 会被 default 顶掉,见 AlertConfig 注释)。
-	hadCategoryToggles := db.Migrator().HasColumn(&AlertConfig{}, "server_alerts_enabled")
-	// 交付异常告警列同理:老库升级时这些列刚建出来是零值(开关 false、阈值 0 = 规则不启用),
-	// 需按 defaultAlertConfig 补一次,否则升级后交付异常告警静默失效。
-	hadAnomalyAlerts := db.Migrator().HasColumn(&AlertConfig{}, "anomaly_alerts_enabled")
-	hadUpstreamBalanceAlerts := db.Migrator().HasColumn(&AlertConfig{}, "upstream_balance_alerts_enabled")
-	// GORM's SQLite AutoMigrate cannot replace the legacy composite primary
-	// key. Rebuild it explicitly after the mandatory snapshot and before the
-	// model set is migrated, otherwise the first EventKey upsert fails at run
-	// time with a missing conflict constraint.
-	if err := migrateChannelUpstreamErrorLogEventKey(db); err != nil {
-		return fmt.Errorf("上游错误日志事件键迁移失败: %w", err)
-	}
-	// 同上：前置拒绝两张表把 user_id 加进主键，AutoMigrate 不会重建旧表的
-	// 主键约束，不先重建则第一次前置拒绝入库就报 ON CONFLICT 无匹配约束。
-	if err := migrateRejectionUserIDPrimaryKey(db); err != nil {
-		return err
-	}
-	timer.mark("main_key_rebuilds")
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := db.AutoMigrate(
-		&PortalMonthlyBill{},
-		&PortalMonthlyBillWithdrawal{},
-		&ECSLogSource{}, &ECSLogDiscovery{}, &ECSLogLeaseWindow{}, &ECSLogArchiveReceipt{}, &ECSLogArchiveScan{},
-		&AICodeWithRecordCheckpoint{}, &AICodeWithRecordSeen{},
-		&MetricSample{}, &CapacityUserMinuteSample{}, &CustomerHealthSourceCursor{}, &CustomerHealthDayCoverage{}, &FRTSumRecomputeState{}, &TokenSample{}, &MetricFinalizeState{}, &HourSample{}, &ChannelSnap{}, &RejectionSample{}, &RejectionIngestBatch{}, &SelectablePair{},
-		&StabilityHourSample{}, &ChannelTestHourSample{}, &StabilityRejectHour{}, &StabilityProblemSample{},
-		&StabilityProblemIngestState{}, &StabilityProblemStage{}, &StabilityProblemClassificationMigration{}, &StabilityProblemLiveCursor{},
-		&StabilityHourIngestState{}, &StabilityBackfillJob{},
-		&ChannelFinanceSetting{}, &ChannelSaleGroupRate{}, &ChannelBusinessGroupPolicy{}, &WebsiteGroupCatalog{}, &ChannelDomainCost{}, &ChannelDomainGroupCost{}, &ChannelFinanceChannelCost{}, &ChannelFinanceVersion{},
-		&FinanceInternalAccount{}, &FinanceInternalAccountAudit{}, &FinanceChannelDomainPeriod{},
-		&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{}, &OrionUsageCheckpoint{}, &OrionUsagePage{},
-		&ChannelUpstreamPricingHourEvidence{}, &ChannelUpstreamPricingHourState{}, &ChannelUpstreamPricingObservedState{}, &ChannelUpstreamPricingChangeEvent{}, &ChannelUpstreamPricingSyncState{}, &ChannelUpstreamPricingPageCheckpoint{}, &AICodeWithPricingCheckpoint{},
-		&ChannelUpstreamCostHourEvidence{}, &ChannelUpstreamCostHourState{}, &ChannelCostPageCheckpoint{}, &ChannelCostSourceBinding{}, &ChannelCostDirtyHour{}, &ChannelCostKeyRegistry{},
-		&ChannelUpstreamTokenConfig{},
-		&ChannelUpstreamTokenScanCheckpoint{},
-		&ChannelUpstreamTokenWorkState{},
-		&ChannelPricingChangeProposal{}, &ChannelPricingProposalEvent{}, &ChannelFinanceActivation{}, &ChannelFinanceActivationSlot{}, &ChannelFinanceActivationEvent{},
-		&ChannelEconomicsHourPublication{}, &ChannelEconomicsHourCurrent{}, &ChannelEconomicsHourManifestPublication{}, &ChannelEconomicsHourManifestCurrent{}, &ChannelEconomicsGlobalHourFact{}, &ChannelEconomicsDirtyHour{},
-		&InfraSample{}, &HostContainerSnapshot{}, &InfraAsset{}, &InfraAssetAudit{}, &InfraAssetScope{}, &NginxMinuteSample{}, &NginxIngestBatch{}, &NginxSourceState{},
-		&NginxErrorMinuteSample{}, &NginxErrorIngestBatch{}, &NginxErrorSourceState{},
-		&AlertConfig{}, &AlertLog{}, &TrackedUser{}, &CustomerGroup{}, &CustomerHealthGroup{}, &CustomerHealthMember{}, &CustomerHealthMigrationState{}, &UsageMemberControl{}, &UsageMemberAudit{}, &UsageMemberControlMigration{}, &FollowUpLog{}, &UsageSettings{}, &UserDirectoryEntry{}, &UsageLogShortcut{},
-		&CloudWatchInvestigationAudit{}, &CloudWatchShadowReconciliationRun{}, &CloudWatchShadowReconciliationDiff{}, &CloudWatchPreRouteCursor{}, &CloudWatchNginxCursor{},
-		&GroupGovernanceState{}, &GroupGovernanceGroup{}, &GroupGovernanceUser{},
-		&GroupGovernanceErrorMinute{}, &GroupGovernanceRealtimeState{}, &GroupGovernanceRealtimePublication{},
-		&GroupGovernanceMinuteCoverage{},
-		// Incident 核心（MON-003~006）。建表不受 MONITOR_INCIDENT_CORE_ENABLED 控制：
-		// AutoMigrate 与功能开关无关，开关只管引擎是否跑、入口是否显示。
-		&Incident{}, &IncidentSegment{}, &IncidentContinuity{},
-		&IncidentObservation{}, &IncidentImpact{}, &IncidentState{}, &IncidentAudit{},
-		// Incident 采集接入（MON-003 B3）。同样不受 feature flag 控制。
-		&IncidentIngestCursor{}, &IncidentIngestWindowState{},
-		&IncidentIngestRevision{}, &IncidentIngestGapSummary{}, &IncidentImpactWindow{},
-		&IncidentPendingSummary{},
-		&TokenMeteringFact{}, &TokenMeteringRef{}, &TokenMeteringState{}, &TokenMeteringWindow{}, &TokenMeteringLaneState{},
-		&TokenDetectionState{}, &TokenDetectionRetry{}, &TokenDetectionBucket{}, &TokenDetectionCurrent{}, &TokenDetectionRevision{}, &TokenDetectionReference{},
-		&TokenEvidenceExport{}, &TokenDeliveryAudit{}, &TokenNotifyOutbox{}, &tokenNotifyTarget{}, &tokenDeliveryState{},
-	); err != nil {
-		return fmt.Errorf("表迁移失败: %w", err)
-	}
-	if strings.TrimSpace(m.cfg.TokenStorePath) == "" {
-		if err := initTokenMeteringLinkIndex(db); err != nil {
-			return fmt.Errorf("initialize token association index: %w", err)
+	migrationCtx, cancelMigration := context.WithTimeout(storeOperationContext(ctx, "startup"), storeBackupTimeout)
+	defer cancelMigration()
+	err = runStoreStage(migrationCtx, "schema_and_compatibility", path, func() error {
+		db = db.WithContext(migrationCtx)
+		// 栏目开关列是否已存在(迁移前探测):不存在=本次 AutoMigrate 会新建 → 老库存量配置行需补置 true,
+		// 保证从旧版本升级后报警行为不变。字段本身不带 gorm default(布尔 false 会被 default 顶掉,见 AlertConfig 注释)。
+		hadCategoryToggles := db.Migrator().HasColumn(&AlertConfig{}, "server_alerts_enabled")
+		// 交付异常告警列同理:老库升级时这些列刚建出来是零值(开关 false、阈值 0 = 规则不启用),
+		// 需按 defaultAlertConfig 补一次,否则升级后交付异常告警静默失效。
+		hadAnomalyAlerts := db.Migrator().HasColumn(&AlertConfig{}, "anomaly_alerts_enabled")
+		hadUpstreamBalanceAlerts := db.Migrator().HasColumn(&AlertConfig{}, "upstream_balance_alerts_enabled")
+		// GORM's SQLite AutoMigrate cannot replace the legacy composite primary
+		// key. Rebuild it explicitly after the mandatory snapshot and before the
+		// model set is migrated, otherwise the first EventKey upsert fails at run
+		// time with a missing conflict constraint.
+		if err := migrateChannelUpstreamErrorLogEventKey(db); err != nil {
+			return fmt.Errorf("上游错误日志事件键迁移失败: %w", err)
 		}
-		if err := initTokenDetectionReportIndex(db); err != nil {
-			return fmt.Errorf("initialize token report index: %w", err)
-		}
-	}
-	timer.mark("main_auto_migrate")
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := migrateLegacyCustomerHealthTables(db); err != nil {
-		return fmt.Errorf("客户维护名单迁移失败: %w", err)
-	}
-	if err := m.initECSLogOwnership(db); err != nil {
-		return fmt.Errorf("ECS 采集责任初始化失败: %w", err)
-	}
-	if err := migrateLegacyUpstreamEconomicUnitEvidence(db); err != nil {
-		return fmt.Errorf("上游换算证据迁移失败: %w", err)
-	}
-	if m.cfg.NginxSourceV2Enabled {
-		if err := migrateNginxSourceV2Schema(db); err != nil {
-			return fmt.Errorf("Nginx source v2 隔离表迁移失败: %w", err)
-		}
-		m.nginxSourceV2SchemaReady.Store(true)
-	} else {
-		// A prior cutover is one-way. Merely disabling the rollout flag may stop
-		// v2 endpoints, but must not let a legacy collector write the same bytes.
-		ready, err := detectNginxSourceV2Schema(db)
-		if err != nil {
-			return fmt.Errorf("Nginx source v2 隔离表状态异常: %w", err)
-		}
-		m.nginxSourceV2SchemaReady.Store(ready)
-	}
-	if m.nginxSourceV2SchemaReady.Load() {
-		active, err := detectActiveNginxSourceV2Protocol(db)
-		if err != nil {
-			return fmt.Errorf("读取 Nginx source v2 持久切流状态失败: %w", err)
-		}
-		m.nginxSourceV2Active.Store(active)
-		configOK, err := nginxSourceV2RuntimeConfigMatches(db, m.cfg)
-		if err != nil {
-			return fmt.Errorf("校验 Nginx source v2 持久 lane 配置失败: %w", err)
-		}
-		m.nginxSourceV2RuntimeConfigOK.Store(configOK)
-		if active && !configOK {
-			slog.Error("Nginx source v2 已有不可逆切流 lane，但当前配置关闭或遗漏其白名单；采集将 fail-closed")
-		}
-	} else {
-		m.nginxSourceV2Active.Store(false)
-		m.nginxSourceV2RuntimeConfigOK.Store(true)
-	}
-	if err := migrateUsageMemberControls(db); err != nil {
-		return fmt.Errorf("用量成员控制层迁移失败: %w", err)
-	}
-	if err := migrateUpstreamIdentityArchives(db); err != nil {
-		return fmt.Errorf("上游历史归档不可变约束迁移失败: %w", err)
-	}
-	if err := migrateLegacyChannelFinanceVersions(db); err != nil {
-		return fmt.Errorf("倍率版本迁移失败: %w", err)
-	}
-	if !hadCategoryToggles {
-		if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
-			"model_alerts_enabled":  true,
-			"server_alerts_enabled": true,
-		}).Error; err != nil {
-			return fmt.Errorf("初始化报警分类开关失败: %w", err)
-		}
-	}
-	if !hadAnomalyAlerts {
-		d := defaultAlertConfig()
-		if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
-			"anomaly_alerts_enabled": d.AnomalyAlertsEnabled,
-			"anomaly_rate_pct":       d.AnomalyRatePct,
-			"anomaly_cooldown_min":   d.AnomalyCooldownMin,
-			"anomaly_billed_usd":     d.AnomalyBilledUSD,
-			"anomaly_min_count":      d.AnomalyMinCount,
-		}).Error; err != nil {
-			return fmt.Errorf("初始化交付异常报警配置失败: %w", err)
-		}
-	}
-	if !hadUpstreamBalanceAlerts {
-		d := defaultAlertConfig()
-		if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
-			"upstream_balance_alerts_enabled": d.UpstreamBalanceAlertsEnabled,
-			"upstream_balance_runway_days":    d.UpstreamBalanceRunwayDays,
-			"upstream_balance_lookback_days":  d.UpstreamBalanceLookbackDays,
-			"upstream_balance_min_coverage":   d.UpstreamBalanceMinCoverage,
-			"upstream_balance_cooldown_min":   d.UpstreamBalanceCooldownMin,
-		}).Error; err != nil {
-			return fmt.Errorf("初始化上游余额报警配置失败: %w", err)
-		}
-	}
-	if m.cfg.FinanceGiftHandoffApprovalEnabled {
-		if err := db.AutoMigrate(&financeGiftHandoffAuthorization{}); err != nil {
-			return fmt.Errorf("交接授权记录初始化失败: %w", err)
-		}
-	}
-	m.storeDB = db
-	// Offline snapshots retain opaque credentials and diagnostic history as-is.
-	// Viewing saved facts must not require exporting production encryption keys
-	// or changing credential-dependent completion evidence. Online startup keeps
-	// its original fail-closed migration checks.
-	if !m.cfg.LocalSnapshotOnly {
-		if err := m.migrateLegacyUpstreamCredentialEncryption(); err != nil {
-			return fmt.Errorf("上游凭据加密密钥迁移失败: %w", err)
-		}
-		if err := m.migrateAICodeWithCredentialSlots(); err != nil {
-			return fmt.Errorf("AICodeWith Key 槽位迁移失败: %w", err)
-		}
-		if err := m.reconcileAICodeWithPublishedBackfillStates(); err != nil {
-			return fmt.Errorf("AICodeWith Key 历史完成状态修复失败: %w", err)
-		}
-	}
-	if err := m.migrateAICodeWithContractLedgerUnit(); err != nil {
-		return fmt.Errorf("AICodeWith 账面单位迁移失败: %w", err)
-	}
-	timer.mark("main_data_migrations")
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	factsErr := m.openUsageFactsStore(m.cfg.UsageFactsStorePath, factsPrechecked)
-	timer.mark("usage_facts_store")
-	if err := factsErr; err != nil {
-		factsPath := strings.TrimSpace(m.cfg.UsageFactsStorePath)
-		separateFactsStore := factsPath != "" && factsPath != m.cfg.StorePath
-		// 现有文件的损坏/备份失败已经由上面的双库迁移闸门拦截。通过闸门后，
-		// facts 独立打开/建新库仍可能遇到瞬时磁盘故障：write-only/shadow 可
-		// 隔离该功能；已显式切读时必须 fail closed，绝不能回扫生产 logs。
-		if separateFactsStore && !m.cfg.UsageFactsReadEnabled && !m.cfg.UsageFactsLocalReadOnly {
-			m.usageFactsDB = nil
-			slog.Error("用量事实库不可用，已隔离该功能并继续启动 Monitor 主库", "err", err)
-		} else {
+		// 同上：前置拒绝两张表把 user_id 加进主键，AutoMigrate 不会重建旧表的
+		// 主键约束，不先重建则第一次前置拒绝入库就报 ON CONFLICT 无匹配约束。
+		if err := migrateRejectionUserIDPrimaryKey(db); err != nil {
 			return err
 		}
+		timer.mark("main_key_rebuilds")
+		if err := db.AutoMigrate(
+			&PortalMonthlyBill{},
+			&PortalMonthlyBillWithdrawal{},
+			&ECSLogSource{}, &ECSLogDiscovery{}, &ECSLogLeaseWindow{}, &ECSLogArchiveReceipt{}, &ECSLogArchiveScan{},
+			&AICodeWithRecordCheckpoint{}, &AICodeWithRecordSeen{},
+			&MetricSample{}, &CapacityUserMinuteSample{}, &CustomerHealthSourceCursor{}, &CustomerHealthDayCoverage{}, &FRTSumRecomputeState{}, &TokenSample{}, &MetricFinalizeState{}, &HourSample{}, &ChannelSnap{}, &RejectionSample{}, &RejectionIngestBatch{}, &SelectablePair{},
+			&StabilityHourSample{}, &ChannelTestHourSample{}, &StabilityRejectHour{}, &StabilityProblemSample{},
+			&StabilityProblemIngestState{}, &StabilityProblemStage{}, &StabilityProblemClassificationMigration{}, &StabilityProblemLiveCursor{},
+			&StabilityHourIngestState{}, &StabilityBackfillJob{},
+			&ChannelFinanceSetting{}, &ChannelSaleGroupRate{}, &ChannelBusinessGroupPolicy{}, &WebsiteGroupCatalog{}, &ChannelDomainCost{}, &ChannelDomainGroupCost{}, &ChannelFinanceChannelCost{}, &ChannelFinanceVersion{},
+			&FinanceInternalAccount{}, &FinanceInternalAccountAudit{}, &FinanceChannelDomainPeriod{},
+			&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{}, &OrionUsageCheckpoint{}, &OrionUsagePage{},
+			&ChannelUpstreamPricingHourEvidence{}, &ChannelUpstreamPricingHourState{}, &ChannelUpstreamPricingObservedState{}, &ChannelUpstreamPricingChangeEvent{}, &ChannelUpstreamPricingSyncState{}, &ChannelUpstreamPricingPageCheckpoint{}, &AICodeWithPricingCheckpoint{},
+			&ChannelUpstreamCostHourEvidence{}, &ChannelUpstreamCostHourState{}, &ChannelCostPageCheckpoint{}, &ChannelCostSourceBinding{}, &ChannelCostDirtyHour{}, &ChannelCostKeyRegistry{},
+			&ChannelUpstreamTokenConfig{},
+			&ChannelUpstreamTokenScanCheckpoint{},
+			&ChannelUpstreamTokenWorkState{},
+			&ChannelPricingChangeProposal{}, &ChannelPricingProposalEvent{}, &ChannelFinanceActivation{}, &ChannelFinanceActivationSlot{}, &ChannelFinanceActivationEvent{},
+			&ChannelEconomicsHourPublication{}, &ChannelEconomicsHourCurrent{}, &ChannelEconomicsHourManifestPublication{}, &ChannelEconomicsHourManifestCurrent{}, &ChannelEconomicsGlobalHourFact{}, &ChannelEconomicsDirtyHour{},
+			&InfraSample{}, &HostContainerSnapshot{}, &InfraAsset{}, &InfraAssetAudit{}, &InfraAssetScope{}, &NginxMinuteSample{}, &NginxIngestBatch{}, &NginxSourceState{},
+			&NginxErrorMinuteSample{}, &NginxErrorIngestBatch{}, &NginxErrorSourceState{},
+			&AlertConfig{}, &AlertLog{}, &TrackedUser{}, &CustomerGroup{}, &CustomerHealthGroup{}, &CustomerHealthMember{}, &CustomerHealthMigrationState{}, &CustomerHealthBalance{}, &CustomerHealthMoneyBucket{}, &CustomerHealthMoneyDay{}, &CustomerHealthMoneyMinuteCoverage{}, &UsageMemberControl{}, &UsageMemberAudit{}, &UsageMemberControlMigration{}, &FollowUpLog{}, &UsageSettings{}, &UserDirectoryEntry{}, &UsageLogShortcut{},
+			&CloudWatchInvestigationAudit{}, &CloudWatchShadowReconciliationRun{}, &CloudWatchShadowReconciliationDiff{}, &CloudWatchPreRouteCursor{}, &CloudWatchNginxCursor{},
+			&logChainDiagnosticPublication{},
+			&GroupGovernanceState{}, &GroupGovernanceGroup{}, &GroupGovernanceUser{},
+			&GroupGovernanceErrorMinute{}, &GroupGovernanceRealtimeState{}, &GroupGovernanceRealtimePublication{},
+			&GroupGovernanceMinuteCoverage{},
+			// Incident 核心（MON-003~006）。建表不受 MONITOR_INCIDENT_CORE_ENABLED 控制：
+			// AutoMigrate 与功能开关无关，开关只管引擎是否跑、入口是否显示。
+			&Incident{}, &IncidentSegment{}, &IncidentContinuity{},
+			&IncidentObservation{}, &IncidentImpact{}, &IncidentState{}, &IncidentAudit{},
+			// Incident 采集接入（MON-003 B3）。同样不受 feature flag 控制。
+			&IncidentIngestCursor{}, &IncidentIngestWindowState{},
+			&IncidentIngestRevision{}, &IncidentIngestGapSummary{}, &IncidentImpactWindow{},
+			&IncidentPendingSummary{},
+		); err != nil {
+			return fmt.Errorf("表迁移失败: %w", err)
+		}
+		timer.mark("main_auto_migrate")
+		if err := migrateTokenMeterMain(db); err != nil {
+			return fmt.Errorf("Token 计量主库迁移失败: %w", err)
+		}
+		if err := migrateLegacyCustomerHealthTables(db); err != nil {
+			return fmt.Errorf("客户维护名单迁移失败: %w", err)
+		}
+		if err := m.initECSLogOwnership(db); err != nil {
+			return fmt.Errorf("ECS 采集责任初始化失败: %w", err)
+		}
+		if err := migrateLegacyUpstreamEconomicUnitEvidence(db); err != nil {
+			return fmt.Errorf("上游换算证据迁移失败: %w", err)
+		}
+		if m.cfg.NginxSourceV2Enabled {
+			if err := migrateNginxSourceV2Schema(db); err != nil {
+				return fmt.Errorf("Nginx source v2 隔离表迁移失败: %w", err)
+			}
+			m.nginxSourceV2SchemaReady.Store(true)
+		} else {
+			// A prior cutover is one-way. Merely disabling the rollout flag may stop
+			// v2 endpoints, but must not let a legacy collector write the same bytes.
+			ready, err := detectNginxSourceV2Schema(db)
+			if err != nil {
+				return fmt.Errorf("Nginx source v2 隔离表状态异常: %w", err)
+			}
+			m.nginxSourceV2SchemaReady.Store(ready)
+		}
+		if m.nginxSourceV2SchemaReady.Load() {
+			active, err := detectActiveNginxSourceV2Protocol(db)
+			if err != nil {
+				return fmt.Errorf("读取 Nginx source v2 持久切流状态失败: %w", err)
+			}
+			m.nginxSourceV2Active.Store(active)
+			configOK, err := nginxSourceV2RuntimeConfigMatches(db, m.cfg)
+			if err != nil {
+				return fmt.Errorf("校验 Nginx source v2 持久 lane 配置失败: %w", err)
+			}
+			m.nginxSourceV2RuntimeConfigOK.Store(configOK)
+			if active && !configOK {
+				slog.Error("Nginx source v2 已有不可逆切流 lane，但当前配置关闭或遗漏其白名单；采集将 fail-closed")
+			}
+		} else {
+			m.nginxSourceV2Active.Store(false)
+			m.nginxSourceV2RuntimeConfigOK.Store(true)
+		}
+		if err := migrateUsageMemberControls(db); err != nil {
+			return fmt.Errorf("用量成员控制层迁移失败: %w", err)
+		}
+		if err := migrateUpstreamIdentityArchives(db); err != nil {
+			return fmt.Errorf("上游历史归档不可变约束迁移失败: %w", err)
+		}
+		if err := migrateLegacyChannelFinanceVersions(db); err != nil {
+			return fmt.Errorf("倍率版本迁移失败: %w", err)
+		}
+		if !hadCategoryToggles {
+			if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
+				"model_alerts_enabled":  true,
+				"server_alerts_enabled": true,
+			}).Error; err != nil {
+				return fmt.Errorf("初始化报警分类开关失败: %w", err)
+			}
+		}
+		if !hadAnomalyAlerts {
+			d := defaultAlertConfig()
+			if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
+				"anomaly_alerts_enabled": d.AnomalyAlertsEnabled,
+				"anomaly_rate_pct":       d.AnomalyRatePct,
+				"anomaly_cooldown_min":   d.AnomalyCooldownMin,
+				"anomaly_billed_usd":     d.AnomalyBilledUSD,
+				"anomaly_min_count":      d.AnomalyMinCount,
+			}).Error; err != nil {
+				return fmt.Errorf("初始化交付异常报警配置失败: %w", err)
+			}
+		}
+		if !hadUpstreamBalanceAlerts {
+			d := defaultAlertConfig()
+			if err := db.Model(&AlertConfig{}).Where("id = 1").Updates(map[string]any{
+				"upstream_balance_alerts_enabled": d.UpstreamBalanceAlertsEnabled,
+				"upstream_balance_runway_days":    d.UpstreamBalanceRunwayDays,
+				"upstream_balance_lookback_days":  d.UpstreamBalanceLookbackDays,
+				"upstream_balance_min_coverage":   d.UpstreamBalanceMinCoverage,
+				"upstream_balance_cooldown_min":   d.UpstreamBalanceCooldownMin,
+			}).Error; err != nil {
+				return fmt.Errorf("初始化上游余额报警配置失败: %w", err)
+			}
+		}
+		if m.cfg.FinanceGiftHandoffApprovalEnabled {
+			if err := db.AutoMigrate(&financeGiftHandoffAuthorization{}); err != nil {
+				return fmt.Errorf("交接授权记录初始化失败: %w", err)
+			}
+		}
+		m.storeDB = db
+		// Offline snapshots retain opaque credentials and diagnostic history as-is.
+		// Viewing saved facts must not require exporting production encryption keys
+		// or changing credential-dependent completion evidence. Online startup keeps
+		// its original fail-closed migration checks.
+		if !m.cfg.LocalSnapshotOnly {
+			if err := m.migrateLegacyUpstreamCredentialEncryption(); err != nil {
+				return fmt.Errorf("上游凭据加密密钥迁移失败: %w", err)
+			}
+			if err := m.migrateAICodeWithCredentialSlots(); err != nil {
+				return fmt.Errorf("AICodeWith Key 槽位迁移失败: %w", err)
+			}
+			if err := m.reconcileAICodeWithPublishedBackfillStates(); err != nil {
+				return fmt.Errorf("AICodeWith Key 历史完成状态修复失败: %w", err)
+			}
+		}
+		if err := m.migrateAICodeWithContractLedgerUnit(); err != nil {
+			return fmt.Errorf("AICodeWith 账面单位迁移失败: %w", err)
+		}
+		timer.mark("main_data_migrations")
+		if err := runStoreStage(migrationCtx, "usage_facts_initialization", m.cfg.UsageFactsStorePath, func() error {
+			return m.openUsageFactsStore(m.cfg.UsageFactsStorePath, factsPrechecked)
+		}); err != nil {
+			factsPath := strings.TrimSpace(m.cfg.UsageFactsStorePath)
+			separateFactsStore := factsPath != "" && factsPath != m.cfg.StorePath
+			// 现有文件的损坏/备份失败已经由上面的双库迁移闸门拦截。通过闸门后，
+			// facts 独立打开/建新库仍可能遇到瞬时磁盘故障：write-only/shadow 可
+			// 隔离该功能；已显式切读时必须 fail closed，绝不能回扫生产 logs。
+			if separateFactsStore && !m.cfg.UsageFactsReadEnabled && !m.cfg.UsageFactsLocalReadOnly {
+				m.usageFactsDB = nil
+				slog.Error("用量事实库不可用，已隔离该功能并继续启动 Monitor 主库", "err", err)
+			} else {
+				return err
+			}
+		}
+		timer.mark("usage_facts_store")
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Startup deadlines bound migrations, never the lifetime of runtime handles.
+	migratingDB := db
+	db = db.WithContext(context.Background())
+	m.storeDB = db
+	if m.usageFactsDB == migratingDB {
+		m.usageFactsDB = db
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1192,6 +1190,37 @@ func (m *Monitor) usageFactsStore() *gorm.DB {
 	path := strings.TrimSpace(m.cfg.UsageFactsStorePath)
 	if path == "" || path == m.cfg.StorePath {
 		return m.storeDB
+	}
+	return nil
+}
+
+// usageFactsMigrationContext gives the separate Usage handle the same bounded
+// startup budget as the main migration, without retaining that deadline during
+// serving.
+func (m *Monitor) usageFactsMigrationContext() (context.Context, context.CancelFunc) {
+	parent := context.Background()
+	if m.storeDB != nil && m.storeDB.Statement != nil && m.storeDB.Statement.Context != nil {
+		parent = m.storeDB.Statement.Context
+	}
+	return context.WithTimeout(parent, storeBackupTimeout)
+}
+
+func createUsageFactIndexes(factsDB *gorm.DB) error {
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_group ON usage_daily_facts(date_ts, grp)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_model ON usage_daily_facts(date_ts, model_name)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_token ON usage_daily_facts(date_ts, user_id, token_id)",
+		// 组织矩阵会按日期扫全部成员，单用户/令牌下钻则相反：先锁定用户再取长日期窗。
+		// 两种方向都保留，避免 90/366 天单用户详情扫描同窗口内所有成员的本地事实。
+		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_user_date ON usage_daily_facts(user_id, date_ts)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_user_token_date ON usage_daily_facts(user_id, token_id, date_ts)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_hour_token ON usage_hour_facts(hour_ts, user_id, token_id)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_day_user ON usage_hour_facts(day_ts, user_id)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_user_day ON usage_hour_facts(user_id, day_ts)",
+	} {
+		if err := factsDB.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("创建用量事实索引失败: %w", err)
+		}
 	}
 	return nil
 }
@@ -1264,6 +1293,9 @@ func (m *Monitor) openUsageFactsStore(path string, prechecked bool) error {
 	if factsDB == nil {
 		return errors.New("用量事实库未初始化")
 	}
+	ctx, cancel := m.usageFactsMigrationContext()
+	defer cancel()
+	factsDB = factsDB.WithContext(ctx)
 	if m.usageFactsDB == m.storeDB {
 		m.usageFactsIntegrityCheckedAt.Store(m.storeIntegrityCheckedAt.Load())
 		m.usageFactsIntegrityOK.Store(m.storeIntegrityOK.Load())
@@ -1279,21 +1311,8 @@ func (m *Monitor) openUsageFactsStore(path string, prechecked bool) error {
 	); err != nil {
 		return fmt.Errorf("用量事实表迁移失败: %w", err)
 	}
-	for _, stmt := range []string{
-		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_group ON usage_daily_facts(date_ts, grp)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_model ON usage_daily_facts(date_ts, model_name)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_date_token ON usage_daily_facts(date_ts, user_id, token_id)",
-		// 组织矩阵会按日期扫全部成员，单用户/令牌下钻则相反：先锁定用户再取长日期窗。
-		// 两种方向都保留，避免 90/366 天单用户详情扫描同窗口内所有成员的本地事实。
-		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_user_date ON usage_daily_facts(user_id, date_ts)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_daily_fact_user_token_date ON usage_daily_facts(user_id, token_id, date_ts)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_hour_token ON usage_hour_facts(hour_ts, user_id, token_id)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_day_user ON usage_hour_facts(day_ts, user_id)",
-		"CREATE INDEX IF NOT EXISTS idx_usage_hour_fact_user_day ON usage_hour_facts(user_id, day_ts)",
-	} {
-		if err := factsDB.Exec(stmt).Error; err != nil {
-			return fmt.Errorf("创建用量事实索引失败: %w", err)
-		}
+	if err := createUsageFactIndexes(factsDB); err != nil {
+		return err
 	}
 	// 预建唯一的同步状态行并载入缓存世代。这样服务重启不会把 Redis/L1
 	// 看成同一批事实，避免命中旧数据；若初始化失败则宁可启动失败，不把
@@ -1373,6 +1392,73 @@ func upsertCapacityUserMinuteSamplesDB(db *gorm.DB, rows []CapacityUserMinuteSam
 	}).CreateInBatches(rows, 200).Error
 }
 
+const minuteKeyJoin = `s.bucket_ts=json_extract(k.value,'$[0]') AND s.channel_id=json_extract(k.value,'$[1]')
+ AND s.model_name=json_extract(k.value,'$[2]') AND s.grp=json_extract(k.value,'$[3]')`
+
+type sampleMinuteWindow struct {
+	from, to int64
+	allRows  bool // every source row belongs to a complete minute in this range
+}
+
+func removeMissingMetricMinuteKeys(tx *gorm.DB, complete sampleMinuteWindow, current []MetricSample) error {
+	const keep = `SELECT s.rowid FROM json_each(?) AS k CROSS JOIN metric_samples AS s WHERE ` + minuteKeyJoin
+	return removeMissingMinuteKeys(tx, complete, current, keep,
+		func(s *MetricSample) int64 { return s.BucketTs },
+		func(s *MetricSample) [4]any { return [4]any{s.BucketTs, s.ChannelID, s.ModelName, s.Grp} })
+}
+
+func removeMissingUserMinuteKeys(tx *gorm.DB, complete sampleMinuteWindow, current []CapacityUserMinuteSample) error {
+	const keep = `SELECT s.rowid FROM json_each(?) AS k CROSS JOIN capacity_user_minute_samples AS s WHERE ` +
+		minuteKeyJoin + ` AND s.user_id=json_extract(k.value,'$[4]')`
+	return removeMissingMinuteKeys(tx, complete, current, keep,
+		func(s *CapacityUserMinuteSample) int64 { return s.BucketTs },
+		func(s *CapacityUserMinuteSample) [5]any {
+			return [5]any{s.BucketTs, s.ChannelID, s.ModelName, s.Grp, s.UserID}
+		})
+}
+
+// After all unique current keys have been upserted in this transaction, an
+// equal count proves the sets match. Build the per-table key list only when
+// obsolete rows remain. Partial edge minutes are excluded from both sets.
+func removeMissingMinuteKeys[T, K any](tx *gorm.DB, complete sampleMinuteWindow, current []T, keep string, bucket func(*T) int64, key func(*T) K) error {
+	if complete.from >= complete.to {
+		return nil
+	}
+	inWindow := func(s *T) bool {
+		ts := bucket(s)
+		return complete.from <= ts && ts < complete.to
+	}
+	count := len(current)
+	if !complete.allRows {
+		count = 0
+		for i := range current {
+			if inWindow(&current[i]) {
+				count++
+			}
+		}
+	}
+	model := new(T)
+	window := tx.Model(model).Where("bucket_ts >= ? AND bucket_ts < ?", complete.from, complete.to)
+	if count == 0 {
+		return window.Delete(model).Error
+	}
+	var stored int64
+	if err := window.Count(&stored).Error; err != nil || stored == int64(count) {
+		return err
+	}
+	keys := make([]K, 0, count)
+	for i := range current {
+		if complete.allRows || inWindow(&current[i]) {
+			keys = append(keys, key(&current[i]))
+		}
+	}
+	data, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	return window.Where("rowid NOT IN ("+keep+")", string(data)).Delete(model).Error
+}
+
 func (m *Monitor) upsertTokenSamples(rows []TokenSample) error {
 	if len(rows) == 0 {
 		return nil
@@ -1422,10 +1508,9 @@ func (m *Monitor) replaceChannelSnapsAuthoritativeContext(ctx context.Context, r
 		rows[i].DeletedAt = 0
 		ids = append(ids, rows[i].ID)
 	}
-	// The transaction reads before it writes, so in WAL mode a commit by
-	// another connection in between fails it with SQLITE_BUSY at once (no
-	// busy_timeout wait). It is a full authoritative replace from `rows`, so a
-	// bounded re-run is exact (2026-11-16/17: three skipped snapshots).
+	// The transaction reads before it writes. In WAL mode another commit can
+	// therefore surface SQLITE_BUSY immediately. The input is a complete
+	// authoritative snapshot, so a bounded retry is exact.
 	return retryUpstreamLocalStore(ctx, func() error {
 		return m.replaceChannelSnapsAuthoritativeOnce(ctx, rows, ids, now)
 	})
@@ -1434,7 +1519,7 @@ func (m *Monitor) replaceChannelSnapsAuthoritativeContext(ctx context.Context, r
 func (m *Monitor) replaceChannelSnapsAuthoritativeOnce(ctx context.Context, rows []ChannelSnap, ids []int, now int64) error {
 	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if len(rows) > 0 {
-			if err := recordFinanceChannelDomains(tx, rows, now); err != nil {
+			if err := recordFinanceChannelDomains(tx, rows, now, m.cfg.TokenMeterEnabled); err != nil {
 				return err
 			}
 			// GORM otherwise replaces UpdatedAt with its own wall clock during
@@ -1507,6 +1592,9 @@ func (m *Monitor) pruneOlderThan(cutoffTs int64) (int64, error) {
 		}
 		// A retention delete also removes coverage evidence. Publish the narrower
 		// range in the same transaction so readers cannot certify deleted facts.
+		if err := tx.Where("bucket_ts < ?", cutoffTs).Delete(&CustomerHealthMoneyMinuteCoverage{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Model(&MetricFinalizeState{}).Where("id = ?", 1).Updates(map[string]any{
 			"coverage_from_ts":         gorm.Expr("CASE WHEN coverage_from_ts > 0 THEN MAX(coverage_from_ts, ?) ELSE 0 END", cutoffTs),
 			"next_ts":                  gorm.Expr("CASE WHEN coverage_from_ts > 0 THEN MAX(next_ts, ?) ELSE next_ts END", cutoffTs),
@@ -2075,7 +2163,7 @@ func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
 		query += ` AND bucket_ts < ?`
 		args = append(args, toTs)
 	}
-	query += ` AND +traffic_class_version = ?
+	query += ` AND traffic_class_version = ?
 		GROUP BY hour_ts
 		ON CONFLICT(hour_ts) DO UPDATE SET
 		  success=excluded.success, anomaly=excluded.anomaly, failed=excluded.failed,
@@ -2099,14 +2187,42 @@ func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
 }
 
 func (m *Monitor) pruneMetricRange(fromTs, toTs int64) error {
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+	if toTs <= fromTs {
+		return nil
+	}
+	m.customerHealthCursorMu.Lock()
+	defer m.customerHealthCursorMu.Unlock()
+	var changedCursor CustomerHealthSourceCursor
+	err := m.storeDB.Transaction(func(tx *gorm.DB) error {
 		for _, model := range []any{&MetricSample{}, &CapacityUserMinuteSample{}, &TokenSample{}} {
 			if err := tx.Where("bucket_ts >= ? AND bucket_ts < ?", fromTs, toTs).Delete(model).Error; err != nil {
 				return err
 			}
 		}
-		return nil
+		// Once any interior minutes disappear, only the prefix preceding the
+		// first removed bucket can still certify a true zero. The compact
+		// member-money projection has its own facts and independent proof.
+		if err := tx.Where("bucket_ts >= ? AND bucket_ts < ?", fromTs-fromTs%customerMoneyStep, toTs).Delete(&CustomerHealthMoneyMinuteCoverage{}).Error; err != nil {
+			return err
+		}
+		overlaps := "day_ts < ? AND day_ts+86400 > ? AND (through_ts > ? OR ttft_coverage_through_ts > ?)"
+		end := gorm.Expr("MIN(through_ts, MAX(day_ts,?))", fromTs)
+		frt := gorm.Expr("MIN(ttft_coverage_through_ts, MAX(day_ts,?))", fromTs)
+		if err := tx.Model(&CustomerHealthDayCoverage{}).Where(overlaps, toTs, fromTs, fromTs, fromTs).
+			Updates(map[string]any{"through_ts": end, "ttft_coverage_through_ts": frt, "replay_next_ts": 0}).Error; err != nil {
+			return err
+		}
+		updated := tx.Model(&CustomerHealthSourceCursor{}).Where(overlaps, toTs, fromTs, fromTs, fromTs).
+			Updates(map[string]any{"through_ts": end, "ttft_coverage_through_ts": frt, "read_next_ts": 0, "read_target_ts": 0})
+		if updated.Error != nil || updated.RowsAffected == 0 {
+			return updated.Error
+		}
+		return tx.Where("id=1").Take(&changedCursor).Error
 	})
+	if err == nil && changedCursor.ID != 0 {
+		m.resetCustomerHealthSourceWatermark(changedCursor.DayTs, changedCursor.ThroughTs)
+	}
+	return err
 }
 
 func (m *Monitor) pruneHoursOlderThan(cutoffTs int64) (int64, error) {
@@ -2196,7 +2312,7 @@ func (m *Monitor) storeCompareE(nowUnix int64) (CompareStat, error) {
 
 func (m *Monitor) storeFreshness() (lastBucket int64) {
 	var v struct{ M int64 }
-	warnReadErr("storeFreshness", m.storeDB.Raw(`SELECT COALESCE(MAX(bucket_ts),0) AS m FROM metric_samples WHERE +traffic_class_version = ?`, stabilityTrafficClassificationVersion).Scan(&v))
+	warnReadErr("storeFreshness", m.storeDB.Raw(`SELECT COALESCE(MAX(bucket_ts),0) AS m FROM metric_samples WHERE traffic_class_version = ?`, stabilityTrafficClassificationVersion).Scan(&v))
 	return v.M
 }
 

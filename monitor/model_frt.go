@@ -46,6 +46,8 @@ type ModelFRTMetrics struct {
 	P50Ms                 *float64 `json:"p50_ms"`
 	P95Ms                 *float64 `json:"p95_ms"`
 	P99Ms                 *float64 `json:"p99_ms"`
+	P50Open               bool     `json:"p50_open,omitempty"`
+	P95Open               bool     `json:"p95_open,omitempty"`
 	MaxMs                 *int64   `json:"max_ms"`
 	CoverageComplete      bool     `json:"coverage_complete"`
 	UnavailableReason     string   `json:"unavailable_reason"`
@@ -144,6 +146,9 @@ func (a modelFRTAggregate) view(complete bool) ModelFRTMetrics {
 		if n > 0 {
 			v.Over3s, v.Over3sPct = &over3s, &over3sPct
 			v.Observed, v.P50Ms, v.P95Ms, v.P99Ms, v.MaxMs = &n, &p50, &p95, &p99, &maximum
+			finiteSamples := float64(n - a.hist.ttftInf)
+			v.P50Open = finiteSamples < .50*float64(n)
+			v.P95Open = finiteSamples < .95*float64(n)
 			switch {
 			case a.meanUnsupported:
 				v.MeanUnavailableReason = "historical_sum_unavailable"

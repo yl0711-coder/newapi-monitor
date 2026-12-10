@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func modelFRTMeanInsert(t *testing.T, m *Monitor, end int64, channel int, group, model string, count, ms int64) {
@@ -120,12 +121,12 @@ func TestModelFRTMeanMissingRowsCannotCancelAndEmptyDoesNotPoison(t *testing.T) 
 func TestModelFRTMeanMergeOverflowAndUnknown(t *testing.T) {
 	for _, src := range []MetricSample{
 		{TtftObserved: 1},
-		{TtftObserved: 1, FRTSumMs: ptrTokenMetering(-1), FRTSumObserved: 1, FRTSumVersion: 1},
-		{TtftObserved: 1, FRTSumMs: ptrTokenMetering(math.MaxInt64), FRTSumObserved: 1, FRTSumVersion: 1},
+		{TtftObserved: 1, FRTSumMs: cwInt64Pointer(-1), FRTSumObserved: 1, FRTSumVersion: 1},
+		{TtftObserved: 1, FRTSumMs: cwInt64Pointer(math.MaxInt64), FRTSumObserved: 1, FRTSumVersion: 1},
 	} {
-		dst := MetricSample{TtftObserved: 1, FRTSumMs: ptrTokenMetering(400), FRTSumObserved: 1, FRTSumVersion: 1}
+		dst := MetricSample{TtftObserved: 1, FRTSumMs: cwInt64Pointer(400), FRTSumObserved: 1, FRTSumVersion: 1}
 		mergeMetricSample(&dst, src)
-		mergeMetricSample(&dst, MetricSample{TtftObserved: 1, FRTSumMs: ptrTokenMetering(400), FRTSumObserved: 1, FRTSumVersion: 1})
+		mergeMetricSample(&dst, MetricSample{TtftObserved: 1, FRTSumMs: cwInt64Pointer(400), FRTSumObserved: 1, FRTSumVersion: 1})
 		if dst.FRTSumMs != nil {
 			t.Fatal("unknown or overflow replaced by partial total", dst)
 		}
@@ -224,7 +225,8 @@ func TestModelFRTMeanSourceProjectionPersistenceAndIdempotence(t *testing.T) {
 func TestModelFRTMeanMigrationBackupAndHistory(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "monitor.db")
-	cfg := Settings{StorePath: path, StoreBackupDir: filepath.Join(root, "backups"), SessionSecret: "frt-migration-test"}
+	factsPath := filepath.Join(root, "usage-facts.db")
+	cfg := Settings{StorePath: path, UsageFactsStorePath: factsPath, StoreBackupDir: filepath.Join(root, "backups"), SessionSecret: "frt-migration-test"}
 	old := &Monitor{cfg: cfg}
 	if err := old.openStore(path); err != nil {
 		t.Fatal(err)
@@ -241,6 +243,14 @@ func TestModelFRTMeanMigrationBackupAndHistory(t *testing.T) {
 	}
 	old.Close()
 	m := &Monitor{cfg: cfg}
+	if _, err := m.createPreMigrationSnapshot(t.Context(), path, factsPath, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, storePath := range []string{path, factsPath} {
+		if err := VerifyStoreIntegrityForMaintenance(t.Context(), storePath); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := m.openStore(path); err != nil {
 		t.Fatal(err)
 	}

@@ -35,9 +35,9 @@ function rangeFor(url,mode){
 }
 function report(url,mode){
  const r=rangeFor(url,mode),to=new Date(r.to*1000).toISOString();
- const metric=mode==='missing'?{observed:null,p50_ms:null,p95_ms:null,p99_ms:null,max_ms:null,coverage_complete:false,unavailable_reason:'historical_unsupported'}:mode==='missing-mean'?{...frt,mean_ms:null,mean_coverage_complete:false,mean_unavailable_reason:'historical_sum_unavailable'}:frt;
- const complete=['complete','missing-mean','collection-failed'].includes(mode);
- return {timing,filter:{channel_id:url.searchParams.has('channel_id')?Number(url.searchParams.get('channel_id')):null,group:url.searchParams.get('group'),model:url.searchParams.get('model')},range:r.range,window:r.key,from:new Date(r.from*1000).toISOString(),to,target:new Date((end+180)*1000).toISOString(),lag_seconds:mode==='collection-failed'?0:180,generated_at:to,collection_failed:mode==='collection-failed',
+ const metric=mode==='missing'?{observed:null,p50_ms:null,p95_ms:null,p99_ms:null,max_ms:null,coverage_complete:false,unavailable_reason:'historical_unsupported'}:mode==='missing-mean'?{...frt,mean_ms:null,mean_coverage_complete:false,mean_unavailable_reason:'historical_sum_unavailable'}:mode==='open-bucket'?{...frt,mean_ms:12800,p50_ms:11000,p50_open:true,p95_ms:15000,p95_open:true,p99_ms:15500,max_ms:16000,over_3s:100,over_3s_pct:100}:frt;
+ const complete=['complete','missing-mean','collection-failed','open-bucket'].includes(mode);
+ return {timing,filter:{channel_id:url.searchParams.has('channel_id')?Number(url.searchParams.get('channel_id')):null,group:url.searchParams.get('group'),model:url.searchParams.get('model')},range:r.range,window:r.key,from:new Date(r.from*1000).toISOString(),to,to_ts:r.to,actual_through_ts:r.range.has_window?Math.min(r.available,r.to):0,target:new Date((end+180)*1000).toISOString(),lag_seconds:mode==='collection-failed'?0:180,generated_at:to,collection_failed:mode==='collection-failed',
  coverage:{status:complete?'complete':'incomplete',complete:r.range.has_window&&complete,note:mode==='stale-source'?r.range.note:complete?'本地覆盖已核验':'本地覆盖存在缺口，不能确认全窗耗时'},channels:mode==='empty'||!r.range.has_window?[]:[{channel_id:7,name:'fixture-'+r.key,frt:metric,groups:[{group:'actual-group',frt:metric,models:[{model:'fixture-model',frt:metric}]}]}]};
 }
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))}
@@ -125,8 +125,15 @@ try{
   await click('#msFRTTab');await waitFor("document.querySelector('.frt-channel')!==null");const count=frtCount();
   await click('.frt-channel>summary');await click('.frt-group>summary');
   assert.equal(frtCount(),count);assert.equal(await evaluate("document.querySelector('.frt-model details')"),null);
-  const content=await evaluate("document.getElementById('msFRTView').innerText");assert.match(content,/fixture-model/);assert.match(content,/3.9 秒/);assert.match(content,/16:20:00/);assert.match(content,/平均 FRT/);assert.match(content,/0.76 秒/);assert.match(content,/FRT 样本/);assert.match(content,/最大 FRT/);assert.doesNotMatch(content,/无可用渠道|已进入渠道|渠道命中比例|并发满|3 秒|排队/);
+  const content=await evaluate("document.getElementById('msFRTView').innerText");assert.match(content,/fixture-model/);assert.match(content,/3.9 秒/);assert.match(content,/数据截至 .*16:20:00/);assert.match(content,/典型首字（P50）\s+0\.5 秒\s+平均 FRT\s+0\.76 秒/);assert.match(content,/超过 3 秒\s+10%/);assert.match(content,/有效样本/);assert.match(content,/最大 FRT/);assert.doesNotMatch(content,/无可用渠道|已进入渠道|渠道命中比例|并发满|排队/);
   await screenshot('02-frt-expanded');return {count,content};
+ });
+ await check('open buckets keep the percentile bound and numeric mean during refresh',async()=>{
+  scenario='open-bucket';await click('#frtRefresh');await waitFor("document.getElementById('frtTree').innerText.includes('>10 秒')");
+  const content=await evaluate("document.querySelector('.frt-model').innerText");
+  assert.match(content,/典型首字（P50）\s+>10 秒\s+平均 FRT\s+12\.8 秒\s+P95\s+>10 秒/);
+  assert.match(content,/超过 3 秒\s+100%/);
+  scenario='complete';await click('#frtRefresh');await waitFor("!document.getElementById('frtTree').innerText.includes('>10 秒')");
  });
  await check('comparison uses exact original UTC cutoff; refresh retains pinned range',async()=>{
   await click('#frtCompare');await waitFor("document.getElementById('frtCoverage').innerText.includes('已固定为原统计窗口')");

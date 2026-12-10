@@ -8,22 +8,23 @@ const meta={quota_per_unit:500000,quota_display_type:'CNY',usd_exchange_rate:7,g
 const row={id:1,type:2,created_at:1794500000,user_id:31,username:'fixture',token_name:'token',model_name:'model',group:'default',quota:500000,prompt_tokens:100,completion_tokens:20,use_time:2,is_stream:true,other:'{}'};
 const ok=data=>new Response(JSON.stringify({success:true,data}),{headers:{'content-type':'application/json'}});
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve}};
-function fixture(handler=()=>ok({})){ 
+function fixture(handler=()=>ok({}),hash=''){
   const nodes=new Map(),calls=[],timers=new Map();let timerID=0;
+  const location={pathname:'/',search:'',hash};
   const el=id=>{
     if(!nodes.has(id)){const classes=new Set();nodes.set(id,{id,value:'',hidden:false,disabled:false,innerHTML:'',textContent:'',dataset:{},style:{},
       classList:{add:x=>classes.add(x),remove:x=>classes.delete(x),toggle(x,on){if(on)classes.add(x);else classes.delete(x)},contains:x=>classes.has(x)},
-      setAttribute(){},addEventListener(){},querySelector:()=>el(id+':child'),querySelectorAll:()=>[],remove(){},click(){}})}
+      setAttribute(){},addEventListener(){},querySelector:()=>el(id+':child'),querySelectorAll:()=>[],remove(){},click(){},focus(){}})}
     return nodes.get(id);
   };
   const context=vm.createContext({window:{matchMedia:()=>({matches:false})},document:{getElementById:el,createElement:()=>el('anchor'),body:{appendChild(){}},addEventListener(){}},
-    localStorage:{getItem:()=>null,setItem(){}},location:{pathname:'/',search:'',hash:''},history:{replaceState(){}},navigator:{},
+    localStorage:{getItem:()=>null,setItem(){}},location,history:{replaceState(_state,_title,url){location.hash=new URL(url,'http://localhost').hash}},navigator:{},
     URLSearchParams,AbortController,
     setTimeout:(fn,ms)=>{const id=++timerID;timers.set(id,{fn,ms});return id},clearTimeout:id=>timers.delete(id),atob:s=>Buffer.from(s,'base64').toString('binary'),
     fetch:(url,options={})=>{calls.push({url,options});return handler(url,options)}});
-  vm.runInContext(source.replace('window.usageLogsActivate=activate;',`globalThis.api={st,activate,deactivate,search,prepareSearch,loadMeta,loadList,loadCount,loadStat,cancelQueries,openUser,openDetail,openModal,closeModal,cellCost,queryParams,fmtQuota,detailSegments,loadShortcuts,renderShortcuts,onShortcutBarClick,onShortcutModalClick,saveShortcut,openShortcutManage,scApply,rejectionReason,cellRejection,requestProtocolInfo,cellProtocol,cellReasoning,renderColsPop,renderTable,readHash,onPagerClick};window.usageLogsActivate=activate;`),context);
+  vm.runInContext(source.replace('window.usageLogsActivate=activate;',`globalThis.api={st,activate,deactivate,search,reset,prepareSearch,loadMeta,loadList,loadCount,loadStat,cancelQueries,openUser,openDetail,openModal,closeModal,openLinkedLog,cellCost,queryParams,fmtQuota,detailSegments,loadShortcuts,renderShortcuts,onShortcutBarClick,onShortcutModalClick,saveShortcut,openShortcutManage,scApply,rejectionReason,cellRejection,requestProtocolInfo,cellProtocol,cellReasoning,renderColsPop,renderTable,readHash,onPagerClick};window.usageLogsActivate=activate;`),context);
   const api=context.api;api.st.meta={...meta};api.st.applied={startTime:1794400000000,endTime:1794500000000};api.st.pageSize=100;
-  return{...api,el,calls,timers,context};
+  return{...api,el,calls,timers,context,location};
 }
 
 test('protocol column names known endpoints but preserves the logged client path',()=>{
@@ -166,6 +167,51 @@ test('diagnostics survive hash and list parameters but cannot alter existing quo
   for(const call of v.calls){const q=new URL(call.url,'http://localhost').searchParams;assert.equal(q.has('diagnostic_scope'),false);assert.equal(q.has('message'),false)}
   v.st.applied.type='rejected';assert.equal(v.queryParams(false).get('diagnostic_scope'),'rejected');
   v.st.applied.type='5';assert.equal(v.queryParams(false).get('type'),'5');assert.equal(v.queryParams(false).has('diagnostic_scope'),false);
+});
+
+test('reset exits a linked lookup and drops its filters and page cursors',async()=>{
+  const v=fixture(url=>url.includes('/detail?')?ok({...row,id:'73',source_epoch:'fixture'}):
+    ok({items:[row],total:1,page_size:100}),'#tab=usage-logs&log_id=73&source_epoch=fixture&startTime=1&endTime=2&page=3&pageSize=10');
+  v.st.inited=true;
+  await v.activate();v.closeModal();
+  assert.equal(v.el('ulReset').disabled,false);
+  v.st.pageCursors.set(3,{created_at:1,id:'5'});
+  v.el('ulModel').value='draft-model';
+  v.el('ulType').value='5';
+  v.reset();await tick();
+  const list=v.calls.filter(c=>c.url.startsWith('/usage-logs/list?'));
+  assert.equal(list.length,1);
+  const q=new URL(list[0].url,'http://localhost').searchParams;
+  assert.equal(q.get('p'),'1');assert.equal(q.get('page_size'),'100');assert.equal(v.st.pageCursors.size,0);
+  for(const key of ['log_id','source_epoch','model_name','type','before_id','before_created_at'])assert.equal(q.has(key),false,key);
+  const hash=new URLSearchParams(v.location.hash.slice(1));
+  assert.equal(hash.get('tab'),'usage-logs');
+  for(const key of ['log_id','source_epoch','page','model','type'])assert.equal(hash.has(key),false,key);
+  assert.equal(v.el('ulReset').disabled,true);
+});
+
+test('closing or replacing a linked lookup discards its late response',async()=>{
+  const slow=deferred(),latest=deferred(),v=fixture(url=>url.endsWith('log_id=73')?slow.promise:latest.promise);
+  const old=v.openLinkedLog('fixture','73');
+  v.closeModal();
+  assert.equal(v.calls[0].options.signal.aborted,true);
+  const current=v.openLinkedLog('fixture','74');
+  latest.resolve(ok({...row,id:'74',source_epoch:'fixture'}));await current;
+  slow.resolve(ok({...row,id:'73',source_epoch:'fixture'}));await old;
+  assert.deepEqual(v.st.items.map(r=>r.id).join(','),'74');
+  assert.match(v.el('ulModalBody').innerHTML,/日志 ID<\/span><b class="ul-mono">74</);
+});
+
+test('a different returned consumption never opens in the usage-log detail',async()=>{
+  const v=fixture(()=>ok({...row,id:'9007199254740992',source_epoch:'fixture'}));
+  await v.openLinkedLog('fixture','9007199254740993');
+  assert.equal(v.st.items.length,0);assert.match(v.el('ulModalBody').textContent,/所选消费不一致/);
+});
+
+test('a late settings failure from the previous visit preserves the selected row',async()=>{
+  const slow=deferred(),v=fixture(()=>slow.promise),p=v.loadMeta();
+  v.st.activationSeq=2;v.st.items=[row];slow.resolve(new Response('{"success":false,"message":"offline"}'));
+  assert.equal(await p,false);assert.equal(v.st.items[0],row);assert.equal(v.st.meta.quota_display_type,'CNY');
 });
 
 test('currency settings failure cannot show money using fallback rates; retry recovers',async()=>{
@@ -603,7 +649,7 @@ test('server queries put MySQL time hints after SELECT; page remains isolated fr
   assert.match(go,/usageLogsSelect\s*= "SELECT \/\*\+ MAX_EXECUTION_TIME\(18000\) \*\/ "/);
   const quotaGo=readFileSync(new URL('../../monitor/usage_logs_quota.go',import.meta.url),'utf8');
   // The two exact time-index fallback SELECTs share the same server budget.
-  const queries=(go+'\n'+quotaGo).match(/(?:QueryContext|QueryRowContext)\(ctx, usageLogsSelect\+/g)||[];assert.equal(queries.length,10);
+  const queries=(go+'\n'+quotaGo).match(/(?:QueryContext|QueryRowContext)\(ctx, usageLogsSelect\+/g)||[];assert.equal(queries.length,11);
   const planGo=readFileSync(new URL('../../monitor/usage_logs_aggregate_probe.go',import.meta.url),'utf8');
   assert.match(planGo,/q := usageLogsSelect \+ "CASE WHEN/);
   assert.match(planGo,/usageLogsAggregateProbeSQL\(f, w, expression\)/);
@@ -611,6 +657,7 @@ test('server queries put MySQL time hints after SELECT; page remains isolated fr
   assert.equal((quotaGo.match(/usageLogsProbeAggregate\(ctx, db,/g)||[]).length,2,'COUNT and SUM share the exact-or-plan protocol');
   assert.equal((go.match(/m\.queryUsageLogsCount\(ctx, db,/g)||[]).length,2,'both COUNT callers share the guarded SQL helper');
   assert.match(quotaGo,/query := usageLogsSelect \+ `CASE/);
+  assert.match(go,/usageLogsSelect\+usageLogColumns\+" FROM logs WHERE id = \? AND type = 2 LIMIT 1"/);
   assert.match(go,/COUNT\(\*\) OVER\(\) AS page_matches FROM \(SELECT id AS page_id, created_at AS page_created_at/);
   assert.match(go,/COUNT\(\*\) OVER\(\) AS matched_total/);
   const html=readFileSync(new URL('../../monitor/page.html',import.meta.url),'utf8');assert.match(html,/else if\(window\.usageLogsDeactivate\)window\.usageLogsDeactivate\(\)/);

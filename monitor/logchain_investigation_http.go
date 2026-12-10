@@ -44,6 +44,10 @@ func (m *Monitor) serveCreateLogChainInvestigation(c *gin.Context) {
 	result, err := m.createLogChainInvestigation(owner, input)
 	if err != nil {
 		var active *logChainInvestigationActiveError
+		if errors.Is(err, errLogChainInvestigationTarget) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if errors.As(err, &active) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "investigation_id": active.ID, "status": active.Status})
 			return

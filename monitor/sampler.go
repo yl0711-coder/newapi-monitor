@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -814,7 +815,7 @@ func (m *Monitor) sampleWindow(ctx context.Context, lookbackSec int64) (int, err
 		// live window to the durable customer-health cursor as well; this keeps
 		// /customer-health/report moving after the historical policy backfill
 		// without claiming a gap was covered.
-		if cursorErr := m.advanceCustomerHealthSourceCursorFromRealtime(from, to); cursorErr != nil {
+		if cursorErr := m.advanceCustomerHealthSourceCursorFromRealtime(from, closedThrough); cursorErr != nil {
 			slog.Warn("标准来源实时采样推进客户维护水位失败(保留旧水位重试)", "err", cursorErr)
 		}
 	}
@@ -862,7 +863,7 @@ func (m *Monitor) sampleRangeWithPriority(ctx context.Context, fromTs, toTs int6
 	return m.sampleRangeWithPriorityOptions(ctx, fromTs, toTs, lowPriority, includeCapacity, true)
 }
 
-// sampleCustomerHealthRangeLow 复用用户聚合口径，仅选择客户维护需要的 24 列。
+// sampleCustomerHealthRangeLow 复用用户聚合口径，仅选择客户维护需要的列。
 // 普通采样保留完整投影；此路径只落客户维护
 // 需要的用户分钟事实。logchain-only 没有主采样/封口链，顺带写 MetricSample 既没人消费，
 // 又会制造“普通采样器曾运行”的假象和冗余磁盘写入。
@@ -898,20 +899,24 @@ func sourceAggregateSlices(fromTs, toTs int64) [][2]int64 {
 }
 
 func (m *Monitor) sampleRangeWithPriorityOptions(ctx context.Context, fromTs, toTs int64, lowPriority, includeCapacity, includeMetrics bool) (int, error) {
-	if len(sourceAggregateSlices(fromTs, toTs)) == 1 {
-		return m.sampleRangeSlice(ctx, fromTs, toTs, lowPriority, includeCapacity, includeMetrics, true)
+	windows := sourceAggregateSlices(fromTs, toTs)
+	if len(windows) == 1 {
+		n, _, err := m.sampleRangeSlice(ctx, fromTs, toTs, lowPriority, includeCapacity, includeMetrics, true)
+		return n, err
 	}
 	total := 0
-	for _, w := range sourceAggregateSlices(fromTs, toTs) {
-		n, err := m.sampleRangeSlice(ctx, w[0], w[1], lowPriority, includeCapacity, includeMetrics, false)
+	through := fromTs
+	for _, w := range windows {
+		n, closedThrough, err := m.sampleRangeSlice(ctx, w[0], w[1], lowPriority, includeCapacity, includeMetrics, false)
 		if err != nil {
 			return 0, err
 		}
 		total += n
+		through = extendSampleMinutePrefix(through, w[0], closedThrough)
 	}
 	if includeCapacity && includeMetrics {
 		if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
-			return publishModelMinuteCoverage(tx, fromTs, toTs, time.Now().Unix())
+			return publishModelMinuteCoverage(tx, fromTs, through, time.Now().Unix())
 		}); err != nil {
 			slog.Warn("模型统计完整分钟证明发布延期；保留共享事实及原水位", "err", err)
 		}
@@ -919,7 +924,54 @@ func (m *Monitor) sampleRangeWithPriorityOptions(ctx context.Context, fromTs, to
 	return total, nil
 }
 
-func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowPriority, includeCapacity, includeMetrics, publishCoverage bool) (int, error) {
+// A slice ending at an open minute leaves a gap. A later slice starts past
+// that gap even when its own read now sees a later minute boundary.
+func extendSampleMinutePrefix(through, from, closedThrough int64) int64 {
+	if through != from {
+		return through
+	}
+	return max(through, closedThrough)
+}
+
+type samplePublication struct {
+	ready            chan struct{}
+	userFrom, userTo int64 // complete user minutes in this read; empty for metrics-only reads
+}
+
+// Register while the sampler still owns the single background source slot.
+// Later reads can use that slot while SQLite is busy, but must publish after
+// earlier reads. Cancelling a queued reader removes only its own place.
+func (m *Monitor) reserveSamplePublication(userFrom, userTo int64) (<-chan struct{}, func()) {
+	p := samplePublication{make(chan struct{}), userFrom, userTo}
+	m.samplePublishMu.Lock()
+	if len(m.samplePublishQueue) == 0 {
+		close(p.ready)
+	}
+	m.samplePublishQueue = append(m.samplePublishQueue, p)
+	m.samplePublishMu.Unlock()
+	return p.ready, func() {
+		m.samplePublishMu.Lock()
+		defer m.samplePublishMu.Unlock()
+		i := slices.Index(m.samplePublishQueue, p)
+		m.samplePublishQueue = slices.Delete(m.samplePublishQueue, i, i+1)
+		if i == 0 && len(m.samplePublishQueue) > 0 {
+			close(m.samplePublishQueue[0].ready)
+		}
+	}
+}
+
+func (m *Monitor) pendingUserMinutes(from, to int64) bool {
+	m.samplePublishMu.Lock()
+	defer m.samplePublishMu.Unlock()
+	for _, p := range m.samplePublishQueue {
+		if p.userFrom < p.userTo && p.userFrom < to && p.userTo > from {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowPriority, includeCapacity, includeMetrics, publishCoverage bool) (int, int64, error) {
 	gateCtx := ctx
 	var cctx context.Context
 	var cancel context.CancelFunc
@@ -938,7 +990,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 		if cancel != nil {
 			cancel()
 		}
-		return 0, err
+		return 0, 0, err
 	}
 	defer release()
 	if lowPriority {
@@ -954,10 +1006,14 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	if healthOnly {
 		query = sampleCustomerHealthWindowSQL()
 	}
+	// A live range may include the current bucket up to its next boundary.
+	// Even if this read finishes later, it can only remove keys in minutes
+	// that had closed before the source query started.
+	queryMinute := time.Now().Unix() / 60 * 60
 	rows, err := m.prodDB.QueryContext(cctx, query, fromTs, toTs)
 	if err != nil {
 		m.reportSourceQueryError(err)
-		return 0, err
+		return 0, 0, err
 	}
 	defer rows.Close()
 
@@ -982,9 +1038,9 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 			scanArgs = append(scanArgs, &userID, &username)
 		}
 		scanArgs = append(scanArgs, &s.Success, &s.Anomaly, &s.Failed)
-		var customerHealthAnomaly, customerHealthFailed int64
+		var customerHealthAnomaly, customerHealthFailed, unknownQuota int64
 		if includeCapacity {
-			scanArgs = append(scanArgs, &customerHealthAnomaly, &customerHealthFailed)
+			scanArgs = append(scanArgs, &customerHealthAnomaly, &customerHealthFailed, &unknownQuota)
 		}
 		if healthOnly {
 			scanArgs = append(scanArgs, &s.Tokens, &s.Quota, &s.RefundQuota)
@@ -1000,7 +1056,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 			&s.Ttft500, &s.Ttft1k, &s.Ttft2k, &s.Ttft5k, &s.Ttft10k, &s.TtftInf, &s.TtftMaxMs,
 			&s.TtftObserved, &s.TtftOver3s, &s.FRTSumMs)
 		if err := rows.Scan(scanArgs...); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		s.Grp = grp.String
 		s.TrafficClassVersion = stabilityTrafficClassificationVersion
@@ -1020,7 +1076,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 			}
 			mergeMetricSample(aggregated, s)
 		}
-		if includeCapacity && (s.Success+s.Anomaly+s.Failed > 0 || s.Tokens > 0 || s.Quota != 0 || s.RefundQuota != 0) {
+		if includeCapacity {
 			userBatch = append(userBatch, CapacityUserMinuteSample{
 				BucketTs: s.BucketTs, UserID: userID, Username: username.String, ChannelID: s.ChannelID,
 				ModelName: s.ModelName, Grp: s.Grp, TrafficClassVersion: stabilityTrafficClassificationVersion,
@@ -1029,7 +1085,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 				// The shared SQL has only raw error totals. Version is assigned
 				// after the bounded diagnostic pass has accounted for every row.
 				CustomerHealthVersion: 0, Tokens: s.Tokens,
-				Quota: s.Quota, RefundQuota: s.RefundQuota,
+				Quota: s.Quota, RefundQuota: s.RefundQuota, MoneyUnknownQuota: unknownQuota,
 				Ttft500: s.Ttft500, Ttft1k: s.Ttft1k, Ttft2k: s.Ttft2k, Ttft5k: s.Ttft5k,
 				Ttft10k: s.Ttft10k, TtftInf: s.TtftInf, TtftMaxMs: s.TtftMaxMs,
 				TtftObserved: s.TtftObserved, TtftOver3s: s.TtftOver3s,
@@ -1040,11 +1096,11 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	}
 	if err := rows.Err(); err != nil {
 		m.reportSourceQueryError(err)
-		return 0, err
+		return 0, 0, err
 	}
 	if err := rows.Close(); err != nil {
 		m.reportSourceQueryError(err)
-		return 0, err
+		return 0, 0, err
 	}
 	healthReady := true
 	var governance *ggErrorProjection
@@ -1056,7 +1112,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	if includeCapacity {
 		if err := classifyCustomerHealthErrors(cctx, m.prodDB, fromTs, toTs, userBatch, observers...); err != nil {
 			if healthOnly {
-				return 0, err
+				return 0, 0, err
 			}
 			healthReady = false
 			// Model statistics, FRT, capacity and alerts keep their independent
@@ -1070,14 +1126,37 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	}
 	// Source rows are fully consumed. Local SQLite contention must not keep
 	// other collectors or the runtime health probe out of the source lane.
+	complete := sampleMinuteWindow{from: (fromTs + 59) / 60 * 60, to: min(toTs/60*60, queryMinute)}
+	complete.allRows = complete.from == fromTs && complete.to == toTs
+	var userFrom, userTo int64
+	if includeCapacity {
+		userFrom, userTo = complete.from, toTs/60*60
+	}
+	ready, finishPublication := m.reserveSamplePublication(userFrom, userTo)
+	defer finishPublication()
 	release()
 	batch := make([]MetricSample, 0, len(metricByKey))
 	for _, sample := range metricByKey {
 		batch = append(batch, *sample)
 	}
-	if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
+	// A partial edge cannot replace the keys or amounts of a whole user
+	// minute. Normal live queries already span exact minute boundaries.
+	if includeCapacity && (userFrom != fromTs || userTo != toTs) {
+		userBatch = slices.DeleteFunc(userBatch, func(s CapacityUserMinuteSample) bool {
+			return s.BucketTs < userFrom || s.BucketTs >= userTo
+		})
+	}
+	publish := func(tx *gorm.DB) error {
 		if includeMetrics {
 			if err := upsertSamplesDB(tx, batch); err != nil {
+				return err
+			}
+			if err := removeMissingMetricMinuteKeys(tx, complete, batch); err != nil {
+				return err
+			}
+		}
+		if includeCapacity {
+			if err := reconcileCustomerMoneyMinutes(tx, complete.from, complete.to, userBatch); err != nil {
 				return err
 			}
 		}
@@ -1088,52 +1167,80 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 		} else if err := upsertCapacityUserMinuteSamplesDB(tx, userBatch); err != nil {
 			return err
 		}
-		if publishCoverage && includeCapacity && includeMetrics {
-			if err := tx.SavePoint("model_live_proof").Error; err != nil {
+		if includeCapacity {
+			if err := removeMissingUserMinuteKeys(tx, complete, userBatch); err != nil {
 				return err
 			}
-			if err := publishModelMinuteCoverage(tx, fromTs, toTs, time.Now().Unix()); err != nil {
-				if rollback := tx.RollbackTo("model_live_proof").Error; rollback != nil {
-					return rollback
-				}
-				slog.Warn("模型统计完整分钟证明发布延期；保留共享事实及原水位", "err", err)
-			}
-		}
-		if governance != nil {
-			// Optional diagnostic enrichment must not roll back the independent
-			// request/FRT projection on disk pressure or an incompatible snapshot.
-			if err := tx.SavePoint("gg_errors").Error; err != nil {
+			if err := publishCustomerMoneyMinutes(tx, complete.from, complete.to); err != nil {
 				return err
 			}
-			var projectionErr error
-			if healthReady {
-				projectionErr = governance.publish(tx, time.Now().Unix())
-			} else {
-				projectionErr = tx.Model(&GroupGovernanceErrorMinute{}).Where("bucket_ts>=? AND bucket_ts<?", fromTs, toTs).Update("version", 0).Error
-			}
-
-			if projectionErr != nil {
-				if rollback := tx.RollbackTo("gg_errors").Error; rollback != nil {
-					return rollback
-				}
-				// The shared facts may have changed even when counts did not.
-				// Old reasons cannot remain certified after a failed replacement.
-				if tx.Migrator().HasTable(&GroupGovernanceErrorMinute{}) {
-					if err := tx.Model(&GroupGovernanceErrorMinute{}).Where("bucket_ts>=? AND bucket_ts<?", fromTs, toTs).Update("version", 0).Error; err != nil {
-						return err
-					}
-				}
-				slog.Warn("分组治理错误投影延期", "err", projectionErr)
-			}
 		}
-		return nil
-	}); err != nil {
-		return 0, err
+		return publishSampleMinuteProjections(tx, fromTs, toTs, complete.to, publishCoverage && includeCapacity && includeMetrics, governance, healthReady)
+	}
+	if err := m.commitSampleMinutes(ctx, ready, publish); err != nil {
+		return 0, 0, fmt.Errorf("SQLite 分钟发布 [%d,%d): %w", fromTs, toTs, err)
 	}
 	if includeMetrics {
-		return len(batch), nil
+		return len(batch), complete.to, nil
 	}
-	return len(userBatch), nil
+	return len(userBatch), complete.to, nil
+}
+
+// Reserve SQLite's writer before reconciliation reads the old minutes. The
+// source permit was released before this ordered, cancelable publication.
+func (m *Monitor) commitSampleMinutes(ctx context.Context, ready <-chan struct{}, publish func(*gorm.DB) error) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ready:
+	}
+	return retryUpstreamLocalStore(ctx, func() error {
+		return m.queuedWriteStore().WithContext(ctx).Transaction(publish)
+	})
+}
+
+// Both optional projections use savepoints so a failure cannot certify stale
+// diagnostics or roll back the independent minute facts in the parent transaction.
+func publishSampleMinuteProjections(tx *gorm.DB, fromTs, toTs, closedThrough int64, publishModels bool, governance *ggErrorProjection, healthReady bool) error {
+	if publishModels {
+		if err := tx.SavePoint("model_live_proof").Error; err != nil {
+			return err
+		}
+		if err := publishModelMinuteCoverage(tx, fromTs, closedThrough, time.Now().Unix()); err != nil {
+			if rollback := tx.RollbackTo("model_live_proof").Error; rollback != nil {
+				return rollback
+			}
+			slog.Warn("模型统计完整分钟证明发布延期；保留共享事实及原水位", "err", err)
+		}
+	}
+	if governance != nil {
+		// Optional diagnostic enrichment must not roll back the independent
+		// request/FRT projection on disk pressure or an incompatible snapshot.
+		if err := tx.SavePoint("gg_errors").Error; err != nil {
+			return err
+		}
+		var projectionErr error
+		if healthReady {
+			projectionErr = governance.publish(tx, time.Now().Unix())
+		} else {
+			projectionErr = tx.Model(&GroupGovernanceErrorMinute{}).Where("bucket_ts>=? AND bucket_ts<?", fromTs, toTs).Update("version", 0).Error
+		}
+
+		if projectionErr != nil {
+			if rollback := tx.RollbackTo("gg_errors").Error; rollback != nil {
+				return rollback
+			}
+			// The shared facts may have changed even when counts did not.
+			// Old reasons cannot remain certified after a failed replacement.
+			if tx.Migrator().HasTable(&GroupGovernanceErrorMinute{}) {
+				if err := tx.Model(&GroupGovernanceErrorMinute{}).Where("bucket_ts>=? AND bucket_ts<?", fromTs, toTs).Update("version", 0).Error; err != nil {
+					return err
+				}
+			}
+			slog.Warn("分组治理错误投影延期", "err", projectionErr)
+		}
+	}
+	return nil
 }
 
 func mergeMetricSample(dst *MetricSample, src MetricSample) {
@@ -1190,6 +1297,11 @@ func sampleWindowSQLWithUser(includeUser bool) string {
 	return sampleWindowSQLProjection(includeUser, false)
 }
 
+// The SQLite key has one text value for a missing group or model. Group by
+// these projected keys in both the sampler and the historical FRT sum read.
+const userMinuteModelExpr = "COALESCE(model_name,'')"
+const userMinuteModelGroupSQL = userMinuteModelExpr + " AS model_name, COALESCE(`group`,'') AS grp"
+
 func sampleCustomerHealthWindowSQL() string { return sampleWindowSQLProjection(true, true) }
 
 func sampleWindowSQLProjection(includeUser, healthOnly bool) string {
@@ -1217,7 +1329,8 @@ func sampleWindowAggregateSQL(includeUser, healthOnly bool) string {
 		userColumns = "  user_id, MAX(COALESCE(username,'')) AS username,\n"
 		userHealthColumns =
 			"  CAST(COALESCE(SUM(type=2 AND {{HEALTHANOM}}),0) AS SIGNED) AS customer_health_anomaly,\n" +
-				"  CAST(COALESCE(SUM(type=5),0) AS SIGNED) AS customer_health_failed,\n"
+				"  CAST(COALESCE(SUM(type=5),0) AS SIGNED) AS customer_health_failed,\n" +
+				"  COUNT(CASE WHEN type IN (2,6) AND quota IS NULL THEN 1 END) AS money_unknown_quota,\n"
 		userGroup = ", user_id"
 	}
 	metricTimingColumns := `
@@ -1249,7 +1362,7 @@ func sampleWindowAggregateSQL(includeUser, healthOnly bool) string {
 	q := `
 SELECT /*+ MAX_EXECUTION_TIME(8000) */
   (created_at DIV 60)*60 AS bucket,
-  channel_id, model_name, ` + "`group`" + ` AS grp,
+  channel_id, ` + userMinuteModelGroupSQL + `,
 ` + userColumns + `
   CAST(COALESCE(SUM(type=2 AND NOT {{ANOM}}),0) AS SIGNED) AS success,
   CAST(COALESCE(SUM(type=2 AND {{ANOM}}),0) AS SIGNED) AS anomaly,
@@ -1273,7 +1386,7 @@ SELECT /*+ MAX_EXECUTION_TIME(8000) */
 FROM logs
 WHERE created_at >= ? AND created_at < ? AND type IN (2,5,6)
   AND NOT (` + channelTestLogPredicateSQL() + `)
-GROUP BY bucket, channel_id, model_name, grp` + userGroup
+GROUP BY bucket, channel_id, ` + userMinuteModelExpr + `, grp` + userGroup
 	q = expandAnomalyPredicates(q)
 	return strings.ReplaceAll(q, "FRT", frt)
 }
@@ -1497,6 +1610,9 @@ func (m *Monitor) backfillHoursWith(ctx context.Context, hours int, metric, hist
 }
 
 func (m *Monitor) validateMetricBackfill(hours int) error {
+	if m.cfg.LogChainOnDemandOnly {
+		return errors.New("纯按需排障模式禁止历史回填")
+	}
 	if m.prodDB == nil {
 		return fmt.Errorf("未配置生产库(只读),无法回填")
 	}
@@ -1571,7 +1687,13 @@ func (m *Monitor) backfillHoursLocked(ctx context.Context, hours int, metric, hi
 			res.Failed++
 		}
 		if to < hourlyUntil {
-			time.Sleep(500 * time.Millisecond) // 让生产库喘口气
+			// Yield between source slices without keeping a cancelled background
+			// task alive.  A fixed sleep used to ignore the task context and could
+			// keep a long historical rebuild holding its maintenance lease after
+			// the caller had already timed out or shut down.
+			if !waitSourceLifecycle(ctx, 500*time.Millisecond) {
+				return res, ctx.Err()
+			}
 		}
 	}
 	// 整点至定稿水位的尾段只服务分钟看板，不能宣布为完整小时。
@@ -1721,8 +1843,7 @@ func (m *Monitor) logChainChannelSyncEvery() time.Duration {
 	return 10 * time.Minute
 }
 
-// startLogChainChannelSync 是最小权限客户排障模式唯一的后台来源任务。
-// 只复用 channels 查询刷新本地快照，不启动 logs 聚合、用户/令牌同步或 Usage Facts。
+// startLogChainChannelSync 为普通排障刷新 channels 快照，供域名筛选和渠道归属使用。
 func (m *Monitor) startLogChainChannelSync(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()

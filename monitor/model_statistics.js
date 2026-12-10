@@ -201,6 +201,7 @@ function renderContent(report){
   }
   if(!$('msModels'))return;
   $('msModels').innerHTML=models.length?renderModels(models):'<div class="ms-empty">'+(noProof?'所选范围覆盖未完整，不能据此确认没有请求。':'当前时间范围没有可用的模型请求记录。')+'</div>';
+  window.tokenMeterRiskLabels?.($('msModels'),Number(report.from_ts),Number(report.actual_through_ts??report.to_ts));
 }
 function summaryCard(title,value,note){
   return '<div class="ms-summary-card"><small>'+esc(title)+'</small><b>'+num(value)+'</b><span>'+esc(note)+'</span></div>';
@@ -217,7 +218,7 @@ function renderModels(models){
     // Only this model's unavailable-channel share controls row highlighting.
     // Exactly 35% is not highlighted.
     const highUnavailable=requests>0&&unavailable/requests>0.35;
-    rows+='<tr class="ms-model-row'+(open?' is-open':'')+(highUnavailable?' ms-model-row-high-unavailable':'')+'"'+(highUnavailable?' title="无可用渠道请求次数占该模型总请求次数超过35%"':'')+'><td class="ms-model-name"><button type="button" class="ms-expand" data-ms-expand="'+esc(name)+'" aria-expanded="'+String(open)+'" aria-label="'+(open?'收起':'展开')+esc(name)+'">'+(open?'▾':'▸')+'</button><strong>'+esc(name)+'</strong></td><td>'+num(model.requests)+'</td><td>'+num(model.routed_requests)+'</td><td>'+num(model.unavailable_channel_requests)+'</td><td>'+pct(Number(model.requests)||0,total)+'</td></tr>';
+    rows+='<tr class="ms-model-row'+(open?' is-open':'')+(highUnavailable?' ms-model-row-high-unavailable':'')+'"'+(highUnavailable?' title="无可用渠道请求次数占该模型总请求次数超过35%"':'')+'><td class="ms-model-name"><button type="button" class="ms-expand" data-ms-expand="'+esc(name)+'" aria-expanded="'+String(open)+'" aria-label="'+(open?'收起':'展开')+esc(name)+'">'+(open?'▾':'▸')+'</button><strong>'+esc(name)+'</strong><small data-tm-model="'+esc(name)+'"></small></td><td>'+num(model.requests)+'</td><td>'+num(model.routed_requests)+'</td><td>'+num(model.unavailable_channel_requests)+'</td><td>'+pct(Number(model.requests)||0,total)+'</td></tr>';
     if(open){
       const groupRows=groups.map(group=>renderGroup(name,group,Number(model.requests)||0)).join('');
       rows+='<tr class="ms-detail-row" data-ms-section-key="'+esc(JSON.stringify([name]))+'"><td colspan="5"><div class="ms-detail"><div class="ms-detail-title">'+esc(name)+' 的分组明细（点击分组查看渠道和客户）</div><table><thead><tr><th>分组</th><th>请求次数</th><th>已进入渠道</th><th>无可用渠道</th><th>占该模型</th></tr></thead><tbody>'+groupRows+'</tbody></table></div></td></tr>';

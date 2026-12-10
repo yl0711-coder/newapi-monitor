@@ -29,8 +29,8 @@
 ```
 secrets ──── image-security（5 个镜像，扫描）──────┐
 reuse ──┬─ test ───────────────────────────────────┤
-        ├─ race-monitor（12 个任务）───────────────┼─ build-push（发布镜像）
-        └─ race-monthly（6 个任务）────────────────┴─ build-nginx-ops-tools
+        ├─ race-monitor（14 个任务）───────────────┼─ build-push（发布镜像）
+        └─ race-monthly（5 个任务）────────────────┴─ build-nginx-ops-tools
 ```
 
 - `test`：vet、lint、前端测试、各类离线检查，以及 monitor 和 monthlydraft 以外所有包的 race 测试。
@@ -43,13 +43,13 @@ reuse ──┬─ test ──────────────────�
 
 本仓库是公开仓库，GitHub 免费额度下同时最多运行约 20 个任务，超出的任务要排队。所以：
 
-- 测试阶段同时运行的任务总数为 20：`test` + race 19 个（monitor 7 并行 + 5 串行，monthly 6 并行 + 1 串行）。`reuse` 和 `secrets` 在开始后 1 分钟内结束，期间最多有 1 个任务排队几十秒；镜像漏洞扫描在有空位后依次运行，只影响推送时的发布，不影响 PR。
+- 测试阶段同时运行的任务总数为 20：`test` + race 19 个（monitor 9 并行 + 5 串行，monthly 4 并行 + 1 串行）。`reuse` 和 `secrets` 在开始后 1 分钟内结束，期间最多有 1 个任务排队几十秒；镜像漏洞扫描在有空位后依次运行，只影响推送时的发布，不影响 PR。
 - 镜像扫描是 5 个 1–2 分钟的短任务，利用剩余的空位依次完成，不影响总时长。
 - **调整任务数时，必须重新核算这个总数。**
 
 ## 3. race 测试是怎么分配的
 
-monitor 包约 3900 个测试，monthlydraft 包约 580 个，全部串行跑要 7 个多小时（race 模式）。分配方式：
+monitor 包约 4200 个测试，monthlydraft 包约 580 个，全部串行跑要 7 个多小时（race 模式）。分配方式：
 
 1. **按实测耗时均分**：`dev/monitor-race-timings.json`、`dev/monthly-race-timings.json` 记录每个测试在 CI 上的实测耗时（秒）。`dev/race-plan.mjs` 按"最长的先放"把测试分给 `任务数 × 3` 个进程，使每个进程的预估总时长接近。（`任务数 × 每任务进程数`，见下表。）
 2. **每台机器同时跑 3 个进程**：测试本身是串行的，一个进程只用得上 4 核里的 1 核。`dev/run-race-job.sh` 在每台机器上把 race 测试程序编译一次，再同时启动 3 个进程。2026-11 试过 4 个（PR #59 首轮）：CPU 争用使 monitor 测试整体慢 16%、monthly 慢 45%，个别测试耗时翻倍并出现需重跑的测试，总时长反而变成 22 分钟，所以保持 3 个。
@@ -62,8 +62,8 @@ monitor 包约 3900 个测试，monthlydraft 包约 580 个，全部串行跑要
 
 | 包 | 并行任务 | 每任务进程数 | 串行任务（每任务 1 个进程） | 单进程预估上限 |
 |---|---|---|---|---|
-| monitor | 7 个（编号 0–6），共 21 个进程 | 3 | 5 个（编号 7–11）：全部 `TestToken*` 测试（每个任务先跑原生、再跑 race，所以比并行任务多分一个） | 15 分钟（目标） |
-| monthly | 6 个（编号 0–5），共 18 个进程 | 3 | 1 个（编号 6）：`TestRetentionBoundedReceiverPayloadRace` | 15 分钟（目标） |
+| monitor | 9 个（编号 0–8），共 27 个进程 | 3 | 5 个（编号 9–13）：全部 `TestToken*` 测试（每个任务先跑原生、再跑 race，所以比并行任务多分一个） | 15 分钟（目标） |
+| monthly | 4 个（编号 0–3），共 12 个进程 | 3 | 1 个（编号 4）：`TestRetentionBoundedReceiverPayloadRace` | 15 分钟（目标） |
 
 ### 串行任务（对 CPU 争用敏感的测试）
 
@@ -75,7 +75,7 @@ monitor 包约 3900 个测试，monthlydraft 包约 580 个，全部串行跑要
 {"format_version": 2, "jobs": 4, "prefixes": ["TestToken"], "tests": ["TestSomeBudgetCase"]}
 ```
 
-- `prefixes` 按测试名前缀整批归入（目前 monitor 的全部 `TestToken*`，约 420 个），`tests` 逐个列出；`jobs` 是串行任务的数量，这些测试按耗时均分给它们。
+- `prefixes` 按测试名前缀整批归入（monitor 的全部 `TestToken*`，数量以本次编译的测试清单为准），`tests` 逐个列出；`jobs` 是串行任务的数量，这些测试按耗时均分给它们。
 - **依据**：v1.18.48 在真实 CI 上试过每台机器 3 个进程，两轮里有 19 个不同的 `TestToken*` 测试和 1 个 monthly 性能测试失败，其余约 3900 个测试全部通过。所以只把这些测试单独运行，其余测试保持 3 个进程并行。
 - **只有证据充分才加入**：在并行负载下重复失败、单独运行稳定通过，才列入清单；不要把普通的慢测试放进来。
 - 清单里的测试被改名、删除，或者某个前缀已经匹配不到任何测试时，CI 会报错，需要同步更新清单。

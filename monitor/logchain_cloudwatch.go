@@ -44,11 +44,12 @@ type logChainCloudWatchSourceStatus struct {
 	Status string `json:"status"`
 	// Linkage 是关联等级。exact 只给能用 Request ID 精确匹配的来源；
 	// CloudFront 与 NewAPI 的 Request ID 尚未统一透传，只能是候选。
-	Linkage     string `json:"linkage"`
-	Events      int    `json:"events"`
-	Parsed      uint64 `json:"parsed"`
-	ParseFailed uint64 `json:"parse_failed"`
-	Truncated   bool   `json:"truncated"`
+	Linkage       string                           `json:"linkage"`
+	Events        int                              `json:"events"`
+	Parsed        uint64                           `json:"parsed"`
+	ParseFailed   uint64                           `json:"parse_failed"`
+	ParseFailures []cloudWatchEvidenceParseFailure `json:"parse_failures,omitempty"`
+	Truncated     bool                             `json:"truncated"`
 	// Partial 表示同一来源需要执行多次固定查询时，已有查询成功但至少一次
 	// 失败或因总预算未执行。它避免“只要命中过一条就把其余缺口藏掉”。
 	Partial bool `json:"partial,omitempty"`

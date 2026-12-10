@@ -3,15 +3,10 @@ package monitor
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestRunGuardedRecoversPanicAndRecordsIt(t *testing.T) {
@@ -95,72 +90,6 @@ func TestGoSupervisedDoesNotRestartAfterCancel(t *testing.T) {
 	}
 	if runs.Load() != 1 {
 		t.Fatal("cancelled loop was restarted", runs.Load())
-	}
-}
-
-// The context watcher in database/sql ends a Conn-bound transaction and closes
-// the Conn on its own goroutine. tokenTxDiscarded must report that case so the
-// busy_timeout restore never touches the closed Conn, and must not report it
-// for transactions the caller finished or rolled back itself.
-func TestTokenTxDiscardedOnlyWhenContextWatcherEndedTransaction(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "tx.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := db.DB()
-	defer raw.Close()
-	if err := db.Exec("CREATE TABLE t (v INTEGER)").Error; err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name string
-		run  func(bound *gorm.DB, conn *sql.Conn) bool
-		want bool
-	}{
-		{"watcher_ended", func(bound *gorm.DB, conn *sql.Conn) bool {
-			ctx, cancel := context.WithCancel(context.Background())
-			tx := bound.WithContext(ctx).Begin()
-			if tx.Error != nil {
-				t.Fatal(tx.Error)
-			}
-			cancel()
-			deadline := time.Now().Add(5 * time.Second)
-			for !errors.Is(conn.PingContext(context.Background()), sql.ErrConnDone) {
-				if time.Now().After(deadline) {
-					t.Fatal("database/sql did not close the bound Conn after cancel")
-				}
-				time.Sleep(time.Millisecond)
-			}
-			return tokenTxDiscarded(tx, false)
-		}, true},
-		{"committed", func(bound *gorm.DB, _ *sql.Conn) bool {
-			tx := bound.Begin()
-			if err := tx.Exec("INSERT INTO t VALUES (1)").Error; err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Commit().Error; err != nil {
-				t.Fatal(err)
-			}
-			return tokenTxDiscarded(tx, true)
-		}, false},
-		{"rolled_back_by_caller", func(bound *gorm.DB, _ *sql.Conn) bool {
-			tx := bound.Begin()
-			return tokenTxDiscarded(tx, false)
-		}, false},
-	}
-	for _, tc := range cases {
-		var got bool
-		_ = db.Connection(func(bound *gorm.DB) error {
-			conn, ok := bound.Statement.ConnPool.(*sql.Conn)
-			if !ok {
-				t.Fatal("connection is not bound")
-			}
-			got = tc.run(bound, conn)
-			return nil
-		})
-		if got != tc.want {
-			t.Fatalf("%s: discarded=%v want %v", tc.name, got, tc.want)
-		}
 	}
 }
 

@@ -2,7 +2,6 @@ package monitor
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -18,11 +17,11 @@ var (
 	//
 	// 因此改为在前若干段里找**形如 Request ID 的那一段**：纯字母数字且长度 >= 16。
 	// 不放宽到任意非空段：那会把 relay、503、IP 也当成候选 ID。
-	cwNewAPIPipeContext      = regexp.MustCompile(`^\[[A-Za-z]+\]\s+\d{4}/\d{2}/\d{2}\s+-\s+\d{2}:\d{2}:\d{2}\s+\|(.*)$`)
+	cwNewAPIPipeContext      = regexp.MustCompile(`(?s)^\[[A-Za-z]+\]\s+\d{4}/\d{2}/\d{2}\s+-\s+\d{2}:\d{2}:\d{2}\s+\|(.*)$`)
 	cwNewAPITimestamp        = regexp.MustCompile(`^\[[A-Za-z]+\]\s+(\d{4}/\d{2}/\d{2}\s+-\s+\d{2}:\d{2}:\d{2})\b`)
 	cwNewAPIRequestIDSeg     = regexp.MustCompile(`^[A-Za-z0-9]{16,128}$`)
-	cwNewAPIUserSeg          = regexp.MustCompile(`(?i)^(?:user|用户)\s*[:=：]?\s*([0-9]{1,18})$`)
-	cwNewAPIUserKV           = regexp.MustCompile(`(?i)(?:^|[\s|,，;；])(?:user(?:[_ ]?id)?|uid)\s*[:=：]?\s*([0-9]{1,18})(?:$|[\s|,，;；])`)
+	cwNewAPIUserSeg          = regexp.MustCompile(`(?i)^(?:user(?:[_ ]?id)?|uid|用户)\s*[:=：]?\s*([0-9]{1,18})$`)
+	cwNewAPIRecordUser       = regexp.MustCompile(`^record (?:error|consume) log:\s*userId=([0-9]{1,18})(?:,|$)`)
 	cwNoChannelContext       = regexp.MustCompile(`(?i)No\s+(?:available\s+channel(?:s)?|channel\s+available)\s+for\s+(?:the\s+)?model\s+([^\s|,，;；()（）]+)\s+(?:under|in)\s+(?:the\s+)?(?:current\s+)?group\s+([^\t\r\n|,，;；()（）]+)`)
 	cwNoChannelContextAlt    = regexp.MustCompile(`(?i)No\s+(?:available\s+channel(?:s)?|channel\s+available)\s+(?:under|in)\s+(?:the\s+)?(?:current\s+)?group\s+([^\t\r\n|,，;；()（）]+?)\s+for\s+(?:the\s+)?model\s+([^\s|,，;；()（）]+)`)
 	cwNoChannelContextZH     = regexp.MustCompile(`分组\s*(.+?)\s*下(?:的)?模型\s*(.+?)\s*(?:无|没有)可用(?:的)?渠道`)
@@ -92,10 +91,21 @@ var cwNewAPIClassRules = []cwNewAPIClassRule{
 	{category: "quota_precheck", fault: "", summary: "NewAPI 完成额度预检", any: []string{"额度充足", "funding=", "预扣费"}},
 }
 
+// A Worker writes this informational record when billing requires no adjustment.
+// Match the observed record prefix only after validating its NewAPI header.
+var cwNewAPIQuotaUnchanged = regexp.MustCompile(`(?i)^pre[- ]consumed quota matches the actual quota[,，:;.!\s]+no adjustment\b`)
+
+func cwCustomerNewAPIQuotaUnchanged(message string) bool {
+	body, root, _ := cwNewAPIRecordHeader(message)
+	return root != "" && cwNewAPIQuotaUnchanged.MatchString(body)
+}
+
 func (p *cloudWatchEvidenceParser) parseNewAPI(in cloudWatchEvidenceInput) (cloudWatchStructuredEvidence, error) {
 	message := strings.TrimSpace(in.Message)
 	if in.Fields != nil {
-		message = cwField(in.Fields, "@message", "message")
+		if v := cwField(in.Fields, "@message", "message"); v != "" || !p.customerDiagnostics {
+			message = v
+		}
 	}
 	if message == "" {
 		return cloudWatchStructuredEvidence{}, newCloudWatchEvidenceParseError(cwParseMalformed, in.Source)
@@ -121,9 +131,13 @@ func (p *cloudWatchEvidenceParser) parseNewAPI(in cloudWatchEvidenceInput) (clou
 		// Keep previously unsupported structured errors, while leaving the
 		// shared pre-route category and traffic statistics unchanged.
 		candidate := LogChainRow{Type: 5, Content: message}
-		if p.customerDiagnostics && (logChainDiagnose(candidate) != nil || strings.HasPrefix(trimmedLower, "[err]") || strings.Contains(lower, `"error"`)) {
+		if p.customerDiagnostics && strings.Contains(lower, "charging the difference after pre-consume:") {
+			rule = cwNewAPIClassRule{category: "billing_recorded", summary: "NewAPI 记录到实际扣费与预扣费的结算差额"}
+		} else if p.customerDiagnostics && in.Source == cwSourceWorkerNewAPI && cwCustomerNewAPIQuotaUnchanged(message) {
+			rule = cwNewAPIClassRule{category: "billing_recorded", summary: "NewAPI 记录到预扣额度与实际额度一致"}
+		} else if p.customerDiagnostics && (logChainDiagnose(candidate) != nil || strings.HasPrefix(trimmedLower, "[err]") || strings.Contains(lower, `"error"`)) {
 			rule = cwNewAPIClassRule{category: "diagnostic_error", fault: "unknown", summary: "NewAPI 记录到请求错误，详见结构化诊断"}
-		} else if p.customerDiagnostics && len(logChainParseDiagnosticFacts(message, "", "cloudwatch:newapi", in.TimestampMS/1000).Fields) > 1 {
+		} else if p.customerDiagnostics && hasNewAPIDiagnosticContext(message, in.Fields, in.TimestampMS/1000) {
 			rule = cwNewAPIClassRule{category: "diagnostic_context", summary: "NewAPI 记录到本请求的路由或处理上下文"}
 		} else {
 			return cloudWatchStructuredEvidence{}, newCloudWatchEvidenceParseError(cwParseUnsupported, in.Source)
@@ -164,6 +178,43 @@ func (p *cloudWatchEvidenceParser) parseNewAPI(in cloudWatchEvidenceInput) (clou
 		return cloudWatchStructuredEvidence{}, err
 	}
 	return out, nil
+}
+
+func hasNewAPIDiagnosticContext(message string, fields map[string]string, at int64) bool {
+	f := logChainParseDiagnosticAcquisitionFacts(message, "", "cloudwatch:newapi", at)
+	addNewAPIDiagnosticFields(f, fields, at)
+	return len(f.Fields) > 1 || logChainProtocolFactsFromDiagnostic(f) != nil
+}
+
+func addNewAPIDiagnosticFields(f *LogChainDiagnosticFacts, fields map[string]string, at int64) {
+	for key, value := range fields {
+		path, leaf := "other", key
+		if parent, name, ok := strings.Cut(key, "."); ok {
+			switch parent {
+			case "stream_status", "stream_delivery", "admin_info":
+				path, leaf = "other."+parent, name
+			default:
+				continue
+			}
+		}
+		if name := logChainDiagnosticFieldAlias(leaf, true); name != "" {
+			if name == "layer_statuses" {
+				if _, ok := logChainHTTPStatus(value); !ok || !logChainDiagnosticHTTPStatusKey(leaf, path) {
+					continue
+				}
+				if leaf == "provider_status" || leaf == "upstream_status" {
+					f.captureProtocolField("upstream_http_status", leaf, value, path, "cloudwatch:newapi", at)
+				}
+			}
+			if f.captureProtocolField(name, leaf, value, path, "cloudwatch:newapi", at) {
+				continue
+			}
+			// The legacy flat telemetry contract carries only scalar fields.
+			if path == "other" {
+				f.put(name, value, "cloudwatch:field:"+key, at, "request")
+			}
+		}
+	}
 }
 
 func cwMatchNewAPIRule(lower string) (cwNewAPIClassRule, bool) {
@@ -231,92 +282,164 @@ func cwGuardPreRouteRuleAgainstUpstream(rule cwNewAPIClassRule, lower, message s
 	return cwNewAPIClassRule{category: "upstream_error", fault: "unknown", summary: "NewAPI 记录到上游错误"}
 }
 
-func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvidence, message string, fields map[string]string) error {
-	if p.customerDiagnostics {
-		diagnosticText := message
-		if parts := strings.SplitN(message, " | ", 4); len(parts) == 4 && cwNewAPIPipeContext.MatchString(message) {
-			// Identity/user headers are parsed separately below; retain only
-			// the error payload in the bounded diagnostic body.
-			diagnosticText = parts[3]
-		}
-		out.Diagnostic = logChainParseDiagnosticAcquisitionFacts(diagnosticText, "", "cloudwatch:newapi", out.EventMS/1000)
-		for key, value := range fields {
-			if name := logChainDiagnosticAliases[key]; name != "" {
-				out.Diagnostic.put(name, value, "cloudwatch:field:"+key, out.EventMS/1000, "request")
+// Stop at the first body segment. A quoted user in an error message or
+// provider response is not the identity in the Worker's header.
+func cwNewAPIRecordHeader(message string) (record, requestID, userID string) {
+	match := cwNewAPIPipeContext.FindStringSubmatch(message)
+	if len(match) == 0 {
+		return message, "", ""
+	}
+	parts := strings.SplitN(match[1], "|", 5)
+	for len(parts) > 1 {
+		head := strings.TrimSpace(parts[0])
+		switch {
+		case head == "relay":
+		case cwNewAPIRequestIDSeg.MatchString(head):
+			if requestID == "" {
+				requestID = head
 			}
+		default:
+			user := cwNewAPIUserSeg.FindStringSubmatch(head)
+			if len(user) == 0 {
+				return strings.TrimSpace(strings.Join(parts, "|")), requestID, userID
+			}
+			userID = user[1]
 		}
-		if out.Category == "request_completed" || out.Category == "billing_recorded" || out.Category == "quota_precheck" || out.Category == "diagnostic_context" {
-			out.Diagnostic.Errors = nil
+		parts = parts[1:]
+	}
+	return strings.TrimSpace(parts[0]), requestID, userID
+}
+
+const workerRootConflictReason = "Worker 事件中的本站根请求号存在身份冲突，已排除该事件"
+
+// Compare only the Worker's header and literal record/Insights fields.
+// Provider identities and IDs quoted inside an error have their own provenance.
+func (p *cloudWatchEvidenceParser) bindWorkerRoot(out *cloudWatchStructuredEvidence, header, record string, fields map[string]string) error {
+	var body map[string]string
+	caption := ""
+	if before, after, ok := strings.Cut(record, "{"); ok && header != "" {
+		switch label := strings.TrimSuffix(strings.TrimSpace(before), ":"); label {
+		case "relay start", "relay response", "relay error", "relay end":
+			caption, record = strings.TrimPrefix(label, "relay "), "{"+after
 		}
 	}
-	requestID := cwField(fields, "request_id", "oneapi_request_id")
-	if requestID == "" && out.Diagnostic != nil {
-		requestID = out.Diagnostic.value("request_id")
+	if strings.HasPrefix(record, "{") {
+		body, _ = cwJSONFields(record)
 	}
-	if match := cwNewAPIPipeContext.FindStringSubmatch(message); len(match) == 2 {
-		// 只扫描前 4 段：Request ID 与 user 段都在日志头部，再往后是耗时、IP、
-		// 路径和自由文本，继续扫会把它们误当成标识。
-		segments := strings.Split(match[1], "|")
-		if len(segments) > 4 {
-			segments = segments[:4]
-		}
-		for _, segment := range segments {
-			segment = strings.TrimSpace(segment)
-			if requestID == "" && cwNewAPIRequestIDSeg.MatchString(segment) {
-				requestID = segment
-				continue
-			}
-			if out.UserID == nil {
-				if userMatch := cwNewAPIUserSeg.FindStringSubmatch(segment); len(userMatch) == 2 {
-					userID, err := strconv.ParseInt(userMatch[1], 10, 64)
-					if err != nil || userID < 0 {
-						return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
-					}
-					// 前置鉴权失败发生在用户身份建立之前，生产日志会明确写
-					// "user 0"。0 表示未知用户，不是损坏数据；保留 nil 可避免
-					// 把拒绝错误归因给一个并不存在的客户。
-					if userID > 0 {
-						out.UserID = cwInt64Pointer(userID)
-					}
+	if out.Diagnostic != nil {
+		for _, label := range []string{body["event_type"], fields["event_type"]} {
+			phase := strings.TrimPrefix(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(label)), ".", "_"), "relay_")
+			switch phase {
+			case "start", "response", "error", "end":
+				if caption != "" && phase != caption {
+					out.Diagnostic.SignalConflict = true
 				}
+				caption = phase
 			}
 		}
+		out.Diagnostic.put("worker_event_phase", caption, "cloudwatch:newapi:record", out.EventMS/1000, "request")
+	}
+	var unique string
+	conflict := false
+	observe := func(value, source string) {
+		value = strings.TrimSpace(value)
+		if value == "" || value == "-" {
+			return
+		}
+		if f := out.Diagnostic; f != nil {
+			f.addRequestID(value, "platform", source, out.EventMS/1000, f.value("attempt_id"), true)
+		}
+		if unique == "" {
+			unique = value
+		} else if unique != value {
+			conflict = true
+		}
+	}
+	observe(header, "cloudwatch:newapi:header.request_id")
+	for _, key := range []string{"request_id", "oneapi_request_id", "newapi_request_id", "platform_request_id", "requestId"} {
+		observe(body[key], "cloudwatch:newapi:content."+key)
+		observe(fields[key], "cloudwatch:field:"+key)
+	}
+	if out.Diagnostic != nil {
+		out.Diagnostic.resolveRequestIDs("")
+	}
+	if conflict {
+		out.WorkerRootConflict = true
+		out.Summary = workerRootConflictReason
+		return nil
 	}
 	var ok bool
-	out.OneAPIIDHMAC, ok = p.optionalOpaqueHMAC("oneapi-request-id", requestID)
-	out.OneAPIRequestID = requestID
+	out.OneAPIIDHMAC, ok = p.optionalOpaqueHMAC("oneapi-request-id", unique)
 	if !ok {
 		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
 	}
-	if out.UserID == nil {
-		if userMatch := cwNewAPIUserKV.FindStringSubmatch(message); len(userMatch) == 2 {
-			userID, err := strconv.ParseInt(userMatch[1], 10, 64)
-			if err != nil || userID < 0 {
-				return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+	out.OneAPIRequestID = unique
+	return nil
+}
+
+func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvidence, message string, fields map[string]string) error {
+	record, headerID, headerUser := cwNewAPIRecordHeader(message)
+	if p.customerDiagnostics {
+		out.Diagnostic = logChainParseDiagnosticAcquisitionFacts(record, "", "cloudwatch:newapi", out.EventMS/1000)
+		addNewAPIDiagnosticFields(out.Diagnostic, fields, out.EventMS/1000)
+		if out.Category == "request_completed" || out.Category == "billing_recorded" || out.Category == "quota_precheck" || out.Category == "diagnostic_context" {
+			// A billing/access wrapper is not an error. Retain nested errors
+			// and stream-end failures that actually occurred in this request.
+			keep := out.Diagnostic.Errors[:0]
+			for _, e := range out.Diagnostic.Errors {
+				if e.Code != "" || e.Type != "" || e.Status >= 400 || strings.Contains(e.Path, ".end_error") || strings.Contains(e.Path, ".error") {
+					keep = append(keep, e)
+				}
 			}
-			if userID > 0 {
-				out.UserID = cwInt64Pointer(userID)
-			}
+			out.Diagnostic.Errors = keep
 		}
 	}
-	if out.UserID == nil {
-		rawUserID := cwField(fields, "user_id", "userId", "uid")
-		if rawUserID != "" {
-			userID, present, err := cwParseInt64(rawUserID, 0, 1<<62)
-			if err != nil {
-				return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
-			}
-			// Insights can materialize an absent structured field as "-".
-			// That is a missing identity, not a malformed event; only a
-			// present positive value can be associated with a customer.
-			if present && userID > 0 {
-				out.UserID = cwInt64Pointer(userID)
-			}
+	if out.Source == cwSourceWorkerNewAPI {
+		if err := p.bindWorkerRoot(out, headerID, record, fields); err != nil {
+			return err
+		}
+	} else {
+		requestID := logChainFirstNonEmpty(cwField(fields, "request_id", "oneapi_request_id"), out.Diagnostic.value("request_id"), headerID)
+		var ok bool
+		out.OneAPIIDHMAC, ok = p.optionalOpaqueHMAC("oneapi-request-id", requestID)
+		if !ok {
+			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+		}
+		out.OneAPIRequestID = requestID
+	}
+	rawUserID := cwField(fields, "user_id", "userId", "uid")
+	if rawUserID == "" || rawUserID == "-" {
+		rawUserID = headerUser
+	}
+	if rawUserID == "" {
+		if match := cwNewAPIRecordUser.FindStringSubmatch(record); len(match) == 2 {
+			rawUserID = match[1]
+		}
+	}
+	if (rawUserID == "" || rawUserID == "0") && out.Diagnostic != nil {
+		rawUserID = out.Diagnostic.value("attempt_user_id")
+	}
+	if rawUserID != "" {
+		userID, present, err := cwParseInt64(rawUserID, 0, 1<<62)
+		if err != nil {
+			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+		}
+		if present && userID > 0 {
+			out.UserID = cwInt64Pointer(userID)
 		}
 	}
 	model, group := cwField(fields, "model", "model_name"), cwField(fields, "group", "grp")
 	if parsedModel, parsedGroup, matched := cwNewAPINoChannelContext(message); matched {
-		model, group = cwUnquoteLogModel(parsedModel), parsedGroup
+		if out.Source == cwSourceWorkerNewAPI && out.Category == "route_no_channel" && parsedModel == "[REDACTED]" {
+			// The Worker masked the model in this rejection. An independent
+			// structured model, if present, still goes through label validation.
+			if _, ok := cwBusinessGroupLabel(group, 64); !ok {
+				return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+			}
+		} else {
+			model = cwUnquoteLogModel(parsedModel)
+		}
+		group = parsedGroup
 	} else if parsedModel := cwNewAPIModelContext(message); parsedModel != "" {
 		// Error text is the authoritative request context when fields are
 		// absent (the usual CloudWatch Insights shape for these rows).  Keep a
@@ -324,16 +447,19 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	// Model and group come from the client request (or are masked by NewAPI as
-	// [REDACTED]). A value that is not a safe label (brackets, braces, quotes,
-	// over-long, or secret-like) is recorded as unknown instead of storing it.
-	// It must not mark the whole row malformed: one such row used to fail the
-	// complete hour and stall the lane (2026-12-02, 15 hours). Timestamp,
-	// request ID and user ID are still validated strictly above.
+	// Worker evidence keeps its strict label contract. Other sources can
+	// still record a rejection when an optional label is unsafe.
+	var ok bool
 	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
+		if out.Source == cwSourceWorkerNewAPI {
+			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+		}
 		out.Model = ""
 	}
 	if out.Group, ok = cwBusinessGroupLabel(group, 64); !ok {
+		if out.Source == cwSourceWorkerNewAPI {
+			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+		}
 		out.Group = ""
 	}
 	return nil

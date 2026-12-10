@@ -1,7 +1,8 @@
 package monitor
 
-// store_reliability.go 只保护 Monitor 自己的 SQLite：启动前完整性闸门、
-// 在线一致性备份、备份校验和保留策略。它不连接、更不会写 NewAPI 数据库。
+// store_reliability.go 只保护 Monitor 自己的 SQLite：启动前已验证状态闸门、
+// 离线完整性维护、在线一致性备份、备份校验和保留策略。它不连接、更不会写
+// NewAPI 数据库。
 
 import (
 	"context"
@@ -27,22 +28,53 @@ import (
 
 const (
 	storeIntegrityTimeout = 60 * time.Second
-	// Startup runs before serving traffic or acquiring a source lease. Cold
-	// local SQLite scans on small hosts need a separate bounded budget; retain
-	// the shorter budget for ordinary probes and never skip the full check.
-	storeStartupIntegrityTimeout = 3 * time.Minute
-	storeBackupTimeout           = 10 * time.Minute
-	storeBackupPrefix            = "monitor-"
-	usageFactsBackupPrefix       = "usage-facts-"
-	storeBackupSetPrefix         = "backup-set-"
-	storeBackupSuffix            = ".db"
-	storeBackupSetSuffix         = ".json"
-	storeBackupSetVersion        = 1
-	storeBackupRestoreVersion    = 1
-	storeBackupRestoreActiveName = "STORE_BACKUP_RESTORE_ACTIVATED"
-	storeBackupRestoreBusyName   = "STORE_BACKUP_RESTORE_IN_PROGRESS"
-	storeBackupRestoreReadyName  = "STORE_BACKUP_RESTORE_READY"
+	// Startup only reads the small, durable proof and migration control plane.
+	// Full quick_check belongs to the explicit offline maintenance command.
+	storeStartupIntegrityTimeout  = 30 * time.Second
+	storeShutdownIntegrityTimeout = 5 * time.Second
+	// Offline maintenance is an explicit operator action. It has a separate
+	// budget from startup so a multi-GiB SQLite check cannot make ordinary
+	// restarts wait indefinitely or be mistaken for readiness.
+	storeOfflineIntegrityTimeout  = 30 * time.Minute
+	storeBackupTimeout            = 10 * time.Minute
+	storeBackupPrefix             = "monitor-"
+	usageFactsBackupPrefix        = "usage-facts-"
+	storeBackupSetPrefix          = "backup-set-"
+	storeBackupSuffix             = ".db"
+	storeBackupSetSuffix          = ".json"
+	storeBackupSetVersion         = 1
+	storeBackupRestoreVersion     = 1
+	storeBackupRestoreActiveName  = "STORE_BACKUP_RESTORE_ACTIVATED"
+	storeBackupRestoreBusyName    = "STORE_BACKUP_RESTORE_IN_PROGRESS"
+	storeBackupRestoreReadyName   = "STORE_BACKUP_RESTORE_READY"
+	startupIntegrityMarkerSuffix  = ".monitor-clean-shutdown.json"
+	startupIntegrityMarkerVersion = 1
+	startupIntegrityMarkerFull    = "full_quick_check"
+	startupIntegrityMarkerClean   = "clean_shutdown"
 )
+
+// startupIntegrityMarker is a proof produced only after all Monitor writers
+// have stopped and their SQLite handles have been closed. Offline maintenance
+// markers include full-file hashes; ordinary clean-shutdown markers retain the
+// current file identity after a verified run. A normal restart only compares
+// inexpensive metadata and never hashes a multi-GiB store before opening it.
+// The marker is consumed before the next writable handle is opened, so an
+// interrupted startup cannot accidentally reuse a proof from a previous run.
+type startupIntegrityMarker struct {
+	Version    int                        `json:"version"`
+	Path       string                     `json:"path"`
+	CreatedAt  string                     `json:"created_at"`
+	Validation string                     `json:"validation"`
+	Main       startupIntegrityMarkerFile `json:"main"`
+	WAL        startupIntegrityMarkerFile `json:"wal"`
+}
+
+type startupIntegrityMarkerFile struct {
+	Present   bool   `json:"present"`
+	SizeBytes int64  `json:"size_bytes"`
+	ModTimeNS int64  `json:"mod_time_ns"`
+	SHA256    string `json:"sha256,omitempty"`
+}
 
 type storeBackupFileManifest struct {
 	File   string `json:"file"`
@@ -185,6 +217,14 @@ func sqliteReadOnlyDSN(path string) string {
 	return u.String()
 }
 
+// Backup members are closed snapshot files. Let SQLite read their pages
+// through the OS file cache, including on shared backup mounts where one
+// read syscall per 4 KiB page dominates a full quick_check. This is a
+// virtual mapping limit; SQLite can fall back to ordinary reads.
+func sqliteBackupReadOnlyDSN(path string) string {
+	return sqliteReadOnlyDSN(path) + "&_pragma=mmap_size(2147418112)"
+}
+
 // sqliteQuickCheck 必须读完 PRAGMA 返回的所有行；只有唯一的 ok 才算通过。
 func sqliteQuickCheck(ctx context.Context, db *sql.DB) error {
 	return sqliteQuickCheckQuery(ctx, db)
@@ -199,12 +239,321 @@ func preflightStoreIntegrity(path string) (bool, error) {
 }
 
 func preflightStartupStoreIntegrity(parent context.Context, path string) (bool, error) {
+	checked, _, err := preflightStartupStoreIntegrityMode(parent, path)
+	return checked, err
+}
+
+// preflightStartupStoreIntegrityMode is the startup gate plus the reason for
+// the result.  The marker-used bit is intentionally kept internal: callers
+// that decide whether an immutable migration snapshot may use its control
+// plane must know that the marker was actually validated, rather than merely
+// observing that a stale marker file existed before the gate ran.
+func preflightStartupStoreIntegrityMode(parent context.Context, path string) (checked bool, markerUsed bool, err error) {
 	ctx, cancel := context.WithTimeout(parent, storeStartupIntegrityTimeout)
 	defer cancel()
-	return preflightStoreIntegrityContext(ctx, path)
+	if reused, err := consumeStartupIntegrityMarker(ctx, path); err != nil {
+		return false, false, err
+	} else if reused {
+		return true, true, nil
+	}
+	if !storeUsesFile(path) {
+		return false, false, nil
+	}
+	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+		return false, false, nil
+	} else if statErr != nil {
+		return false, false, statErr
+	}
+	return false, false, fmt.Errorf("SQLite 启动完整性证明缺失；请先停止所有写入并执行离线 verify-store-integrity/候选库发布: %s", filepath.Base(path))
+}
+
+// Consume before any SQLite connection, including a read-only schema probe:
+// SQLite can create an empty WAL while reading a clean WAL-mode database.
+func consumeStartupIntegrityMarker(ctx context.Context, path string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	reused, err := reuseStartupIntegrityMarker(path)
+	if err != nil {
+		// A marker is the only startup proof. If it is malformed or its bytes no
+		// longer match, remove it and fail closed; never turn a stale marker into
+		// a multi-GiB startup scan or readiness.
+		if removeErr := removeStartupIntegrityMarker(path); removeErr != nil {
+			return false, fmt.Errorf("startup integrity marker invalid (%w), cleanup failed: %w", err, removeErr)
+		}
+		slog.Warn("SQLite 启动完整性证明失配，拒绝在启动阶段执行完整扫描", "store", filepath.Base(path), "err", err)
+	}
+	return reused, nil
+}
+
+func startupIntegrityMarkerPath(path string) string {
+	return filepath.Clean(path) + startupIntegrityMarkerSuffix
+}
+
+func markerFileForStartupIntegrity(ctx context.Context, path string) (startupIntegrityMarkerFile, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return startupIntegrityMarkerFile{}, nil
+	}
+	if err != nil {
+		return startupIntegrityMarkerFile{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return startupIntegrityMarkerFile{}, fmt.Errorf("startup integrity marker target is not a regular file: %s", path)
+	}
+	digest, size, err := fileSHA256Context(ctx, path)
+	if err != nil {
+		return startupIntegrityMarkerFile{}, err
+	}
+	if size != info.Size() {
+		return startupIntegrityMarkerFile{}, errors.New("startup integrity marker target changed while hashing")
+	}
+	return startupIntegrityMarkerFile{
+		Present:   true,
+		SizeBytes: size,
+		ModTimeNS: info.ModTime().UnixNano(),
+		SHA256:    digest,
+	}, nil
+}
+
+// reuseStartupIntegrityMarker verifies the file identity captured after a
+// clean shutdown. The full SHA-256 values remain part of the durable proof and
+// are logged for recovery/audit, but are deliberately not recomputed here:
+// recomputing them would re-read every byte of a multi-GiB database during an
+// ordinary restart and recreate the failure this proof is intended to avoid.
+// A changed size or mtime invalidates the proof and fails the startup gate.
+// It returns (false, nil) when no marker is present; the caller then requires
+// an explicit offline validation instead of scanning the store on startup.
+func reuseStartupIntegrityMarker(path string) (bool, error) {
+	if !storeUsesFile(path) {
+		return false, nil
+	}
+	markerPath := startupIntegrityMarkerPath(path)
+	data, err := readSnapshotControlFile(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var marker startupIntegrityMarker
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return false, fmt.Errorf("parse startup integrity marker: %w", err)
+	}
+	if marker.Version != startupIntegrityMarkerVersion || marker.Path != normalizedStorePath(path) || strings.TrimSpace(marker.CreatedAt) == "" || !marker.Main.Present {
+		return false, errors.New("startup integrity marker version/path is invalid")
+	}
+	if marker.Validation != startupIntegrityMarkerFull && marker.Validation != startupIntegrityMarkerClean {
+		return false, errors.New("startup integrity marker validation mode is invalid")
+	}
+	if journal, err := os.Lstat(path + "-journal"); err == nil {
+		if !journal.Mode().IsRegular() || journal.Size() != 0 {
+			return false, errors.New("active SQLite journal invalidates startup integrity marker")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	allowMissingHash := marker.Validation == startupIntegrityMarkerClean
+	if err := validateStartupIntegrityMarkerMetadata(path, marker.Main, allowMissingHash); err != nil {
+		return false, fmt.Errorf("main %w", err)
+	}
+	if err := validateStartupIntegrityMarkerMetadata(path+"-wal", marker.WAL, allowMissingHash); err != nil {
+		return false, fmt.Errorf("wal %w", err)
+	}
+	if err := removeStartupIntegrityMarker(path); err != nil {
+		return false, fmt.Errorf("consume startup integrity marker: %w", err)
+	}
+	slog.Info("SQLite 复用已验证启动完整性证明", "store", filepath.Base(path), "validation", marker.Validation, "main_sha256", marker.Main.SHA256, "wal_present", marker.WAL.Present)
+	return true, nil
+}
+
+// validateStartupIntegrityMarkerMetadata is the fast half of marker
+// validation used only by ordinary startup. The hash is intentionally not
+// recomputed here. Full markers retain the hash produced by offline
+// quick_check; clean-shutdown markers rely on SQLite's closed-handle atomicity
+// and retain only the file identity metadata. Any replacement or active
+// journal still invalidates the proof and fails startup closed.
+func validateStartupIntegrityMarkerMetadata(path string, want startupIntegrityMarkerFile, allowMissingHash bool) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if want.Present {
+			return fmt.Errorf("startup integrity marker target disappeared: %s", filepath.Base(path))
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("startup integrity marker target is not a regular file: %s", path)
+	}
+	if !want.Present {
+		return fmt.Errorf("startup integrity marker target appeared: %s", filepath.Base(path))
+	}
+	if want.SizeBytes < 0 || (!allowMissingHash && len(want.SHA256) != sha256.Size*2) || (allowMissingHash && want.SHA256 != "" && len(want.SHA256) != sha256.Size*2) || want.ModTimeNS == 0 {
+		return fmt.Errorf("startup integrity marker entry invalid: %s", filepath.Base(path))
+	}
+	if info.Size() != want.SizeBytes || info.ModTime().UnixNano() != want.ModTimeNS {
+		return fmt.Errorf("startup integrity marker file identity changed: %s", filepath.Base(path))
+	}
+	return nil
+}
+
+func removeStartupIntegrityMarker(path string) error {
+	markerPath := startupIntegrityMarkerPath(path)
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirectory(filepath.Dir(markerPath))
+}
+
+func markerMetadataForStartupIntegrity(path string) (startupIntegrityMarkerFile, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return startupIntegrityMarkerFile{}, nil
+	}
+	if err != nil {
+		return startupIntegrityMarkerFile{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return startupIntegrityMarkerFile{}, fmt.Errorf("startup integrity marker target is not a regular file: %s", path)
+	}
+	return startupIntegrityMarkerFile{Present: true, SizeBytes: info.Size(), ModTimeNS: info.ModTime().UnixNano()}, nil
+}
+
+func persistStartupIntegrityMarker(marker startupIntegrityMarker) error {
+	data, err := json.MarshalIndent(marker, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	markerPath := startupIntegrityMarkerPath(marker.Path)
+	tmpPath := markerPath + fmt.Sprintf(".tmp-%d", time.Now().UnixNano())
+	file, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, markerPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncDirectory(filepath.Dir(markerPath))
+}
+
+func writeStartupIntegrityMarker(ctx context.Context, path string) error {
+	if !storeUsesFile(path) {
+		return nil
+	}
+	path = filepath.Clean(path)
+	for _, suffix := range []string{"-journal"} {
+		info, err := os.Lstat(path + suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return fmt.Errorf("active SQLite %s prevents clean-shutdown marker", suffix)
+		}
+	}
+	markerCtx := storeOperationContext(ctx, "shutdown")
+	mainFile, err := markerFileForStartupIntegrity(markerCtx, path)
+	if err != nil {
+		return err
+	}
+	if !mainFile.Present {
+		return nil
+	}
+	walFile, err := markerFileForStartupIntegrity(markerCtx, path+"-wal")
+	if err != nil {
+		return err
+	}
+	marker := startupIntegrityMarker{
+		Version:    startupIntegrityMarkerVersion,
+		Path:       normalizedStorePath(path),
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		Validation: startupIntegrityMarkerFull,
+		Main:       mainFile,
+		WAL:        walFile,
+	}
+	if err := persistStartupIntegrityMarker(marker); err != nil {
+		return err
+	}
+	slog.Info("SQLite 写入优雅关停完整性证明", "store", filepath.Base(path), "main_sha256", mainFile.SHA256, "wal_present", walFile.Present)
+	return nil
+}
+
+// writeStartupIntegrityCleanMarker records only the current file identity after
+// all writers have closed. It never reads the database bytes and is therefore
+// safe for the normal stop path. The database must have entered this stop from
+// a verified startup or offline maintenance state; full quick_check remains an
+// explicit offline command.
+func writeStartupIntegrityCleanMarker(ctx context.Context, path string) error {
+	if !storeUsesFile(path) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path = filepath.Clean(path)
+	if journal, err := os.Lstat(path + "-journal"); err == nil {
+		if !journal.Mode().IsRegular() || journal.Size() != 0 {
+			return fmt.Errorf("active SQLite journal prevents clean-shutdown marker")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	mainFile, err := markerMetadataForStartupIntegrity(path)
+	if err != nil {
+		return err
+	}
+	if !mainFile.Present {
+		return nil
+	}
+	walFile, err := markerMetadataForStartupIntegrity(path + "-wal")
+	if err != nil {
+		return err
+	}
+	marker := startupIntegrityMarker{
+		Version:    startupIntegrityMarkerVersion,
+		Path:       normalizedStorePath(path),
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		Validation: startupIntegrityMarkerClean,
+		Main:       mainFile,
+		WAL:        walFile,
+	}
+	if err := persistStartupIntegrityMarker(marker); err != nil {
+		return err
+	}
+	slog.Info("SQLite 写入无扫描优雅关停证明", "store", filepath.Base(path), "wal_present", walFile.Present)
+	return nil
 }
 
 func preflightStoreIntegrityContext(ctx context.Context, path string) (bool, error) {
+	return preflightStoreIntegrityWithCheck(ctx, path, func(ctx context.Context, db *sql.DB, _ string, _ os.FileInfo) error {
+		return sqliteQuickCheck(ctx, db)
+	})
+}
+
+func preflightStoreIntegrityWithCheck(ctx context.Context, path string, check func(context.Context, *sql.DB, string, os.FileInfo) error) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -226,7 +575,7 @@ func preflightStoreIntegrityContext(ctx context.Context, path string) (bool, err
 		return false, err
 	}
 	defer db.Close()
-	return true, sqliteQuickCheck(ctx, db)
+	return true, runStoreStage(ctx, "current_quick_check", path, func() error { return check(ctx, db, path, info) })
 }
 
 func checkGORMStoreIntegrity(db *gorm.DB) error {
@@ -237,6 +586,27 @@ func checkGORMStoreIntegrity(db *gorm.DB) error {
 	ctx, cancel := context.WithTimeout(context.Background(), storeIntegrityTimeout)
 	defer cancel()
 	return sqliteQuickCheck(ctx, sqlDB)
+}
+
+// VerifyStoreIntegrityForMaintenance performs the full current-store
+// quick_check with the offline-maintenance budget and, only after the read-only
+// check completes, writes the clean-shutdown proof consumed by the next normal
+// startup. The caller must stop all writers before invoking it. This is kept
+// separate from startup so a cold restart never silently turns into an
+// unbounded maintenance job.
+func VerifyStoreIntegrityForMaintenance(parent context.Context, path string) error {
+	ctx, cancel := context.WithTimeout(storeOperationContext(parent, "offline_maintenance"), storeOfflineIntegrityTimeout)
+	defer cancel()
+	checked, err := preflightStoreIntegrityWithCheck(ctx, path, startupSQLiteQuickCheck)
+	if err != nil {
+		return err
+	}
+	if !checked {
+		return fmt.Errorf("SQLite 文件不存在，未生成完整性证明: %s", path)
+	}
+	markerCtx, markerCancel := context.WithTimeout(ctx, storeOfflineIntegrityTimeout)
+	defer markerCancel()
+	return writeStartupIntegrityMarker(markerCtx, path)
 }
 
 func (m *Monitor) storeBackupInterval() time.Duration {
@@ -382,21 +752,12 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 	})
 }
 
-func storeBackupFile(path string) (*storeBackupFileManifest, error) {
-	file, err := os.Open(path)
+func storeBackupFile(ctx context.Context, path string) (*storeBackupFileManifest, error) {
+	digest, bytes, err := fileSHA256Context(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	bytes, copyErr := io.Copy(h, file)
-	closeErr := file.Close()
-	if copyErr != nil {
-		return nil, copyErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return &storeBackupFileManifest{File: filepath.Base(path), Bytes: bytes, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+	return &storeBackupFileManifest{File: filepath.Base(path), Bytes: bytes, SHA256: digest}, nil
 }
 
 func storeBackupSourceBytes(paths ...string) (int64, error) {
@@ -603,18 +964,18 @@ func verifyStoreBackupSetFile(ctx context.Context, dir string, expected *storeBa
 	if !info.Mode().IsRegular() || info.Size() != expected.Bytes || expected.Bytes <= 0 {
 		return "", fmt.Errorf("备份集文件类型/大小不一致: %s", expected.File)
 	}
-	actual, err := storeBackupFile(path)
+	actual, err := storeBackupFile(ctx, path)
 	if err != nil {
 		return "", err
 	}
 	if actual.SHA256 != expected.SHA256 {
 		return "", fmt.Errorf("备份集文件 hash 不一致: %s", expected.File)
 	}
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
+	db, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(path))
 	if err != nil {
 		return "", err
 	}
-	checkErr := sqliteQuickCheck(ctx, db)
+	checkErr := runStoreStage(ctx, "backup_member_quick_check", path, func() error { return sqliteQuickCheck(ctx, db) })
 	closeErr := db.Close()
 	if checkErr != nil {
 		return "", checkErr
@@ -1152,7 +1513,7 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		m.storeBackupSetVerified.Store(false)
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
+	ctx, cancel := context.WithTimeout(storeOperationContext(parent, "backup_set"), storeBackupTimeout)
 	defer cancel()
 	setID := now.UTC().Format("20060102-150405.000000000")
 	manifest := storeBackupSetManifest{
@@ -1168,13 +1529,10 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	var mainSuccess, mainFailure, mainBytes atomic.Int64
 	var factsSuccess, factsFailure, factsBytes atomic.Int64
 	var created []string
-	cleanup := func() {
+	fail := func(err error) (string, error) {
 		for _, path := range created {
 			_ = os.Remove(path)
 		}
-	}
-	fail := func(err error) (string, error) {
-		cleanup()
 		failedAt := time.Now().Unix()
 		m.storeBackupSetLastFailure.Store(failedAt)
 		m.storeBackupSetVerified.Store(false)
@@ -1207,7 +1565,7 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 			return fail(err)
 		}
 		created = append(created, mainPath)
-		manifest.Main, err = storeBackupFile(mainPath)
+		manifest.Main, err = storeBackupFile(ctx, mainPath)
 		if err != nil {
 			return fail(err)
 		}
@@ -1219,11 +1577,14 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 			return fail(err)
 		}
 		created = append(created, factsPath)
-		manifest.Facts, err = storeBackupFile(factsPath)
+		manifest.Facts, err = storeBackupFile(ctx, factsPath)
 		if err != nil {
 			return fail(err)
 		}
 	}
+	// Both immutable snapshots exist. Hash/signature verification and
+	// publication only read the copies and do not need the live barriers.
+	unlockSources()
 	if mainEnabled && factsEnabled {
 		var active map[int64]int64
 		manifest.ActiveMemberManifestSHA, active, err = hashStoreMemberManifest(ctx, mainPath)
@@ -1239,10 +1600,12 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		return fail(err)
 	}
 	created = append(created, manifestPath)
-	if _, err := verifyStoreBackupSetManifest(ctx, manifestPath); err != nil {
+	if err := runStoreStage(ctx, "backup_verify_published_set", manifestPath, func() error {
+		_, err := verifyStoreBackupSetManifest(ctx, manifestPath)
+		return err
+	}); err != nil {
 		return fail(fmt.Errorf("备份集发布后校验失败: %w", err))
 	}
-	created = nil // manifest now owns the pair
 	successAt := time.Now().Unix()
 	if mainEnabled {
 		m.storeBackupLastSuccess.Store(successAt)
@@ -1254,9 +1617,6 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	}
 	m.storeBackupSetLastSuccess.Store(successAt)
 	m.storeBackupSetVerified.Store(true)
-	// Retention verifies immutable backup files, not live data. Do not hold
-	// publication/member barriers while hashing old recovery points.
-	unlockSources()
 	if err := pruneStoreBackupSetsWithPolicy(ctx, dir, m.storeBackupRetention(), m.storeBackupRetentionDays(), now, paths); err != nil {
 		return manifestPath, &storeBackupRetentionPendingError{cause: err}
 	}
@@ -1317,16 +1677,19 @@ func (m *Monitor) createSQLiteBackup(
 		return "", err
 	}
 	escaped := strings.ReplaceAll(tmpPath, "'", "''")
-	if _, err := sqlDB.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
+	if err := runStoreStage(ctx, "backup_vacuum_into", tmpPath, func() error {
+		_, err := sqlDB.ExecContext(ctx, "VACUUM INTO '"+escaped+"'")
+		return err
+	}); err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", fmt.Errorf("创建 SQLite 一致性快照失败: %w", err)
 	}
-	backupDB, err := sql.Open("sqlite", sqliteReadOnlyDSN(tmpPath))
+	backupDB, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(tmpPath))
 	if err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", err
 	}
-	verifyErr := sqliteQuickCheck(ctx, backupDB)
+	verifyErr := runStoreStage(ctx, "backup_snapshot_quick_check", tmpPath, func() error { return sqliteQuickCheck(ctx, backupDB) })
 	closeErr := backupDB.Close()
 	if verifyErr != nil {
 		lastFailure.Store(time.Now().Unix())

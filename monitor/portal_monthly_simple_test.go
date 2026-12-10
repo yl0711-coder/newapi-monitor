@@ -155,6 +155,74 @@ func simpleTestService(t *testing.T) (*Monitor, *SimpleMonthlyGeneration, *gin.E
 	return m, svc, r, cookie, g, src
 }
 
+func TestSimpleMonthlyOnDemandDoesNotRunDurableJobsOrReadRegistrationsUntilSubmit(t *testing.T) {
+	m, regular, _, cookie, group, source := simpleTestService(t)
+	m.cfg.LogChainOnDemandOnly = true
+	g := newSimpleMonthlyGeneration(m, source, regular.facts)
+	g.now = regular.now
+	states := []string{simpleJobQueued, simpleJobRetry, simpleJobRunning, simpleJobReview}
+	months := []string{"2026-07", "2026-08", "2026-09", "2026-10"}
+	for i, state := range states {
+		if err := m.storeDB.Create(&PortalMonthlySimpleJob{GroupID: group.ID, Month: months[i], AuthVersion: group.PortalAuthVer, State: state}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		g.WaitOnDemand()
+	}()
+	if err := g.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if g.MonthlyCalendarEnabled() {
+		t.Fatal("the on-demand service enabled the registration calendar")
+	}
+	r := gin.New()
+	if err := m.RegisterPortalRoutesWithGeneration(r, g); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range r.Routes() {
+		if route.Path == "/api/monthly-statement/calendar" {
+			t.Fatal("the on-demand calendar route was registered")
+		}
+	}
+	const month = "2026-10"
+	const body = `{"month":"2026-10"}`
+	view, err := g.ReadMonthly(ctx, group.ID, group.PortalAuthVer, month)
+	if err != nil || view.State != "not_requested" || source.regCalls.Load() != 0 {
+		t.Fatal("reading progress consulted the replica or old queue", view, err, source.regCalls.Load())
+	}
+	if got := generationHTTPDo(r, http.MethodPost, "", body, nil, nil); got.Code != http.StatusUnauthorized {
+		t.Fatal("unauthenticated on-demand submission", got.Code, got.Body)
+	}
+	for attempt := int64(1); attempt <= 2; attempt++ {
+		if got := generationHTTPDo(r, http.MethodPost, "", body, cookie, nil); got.Code != http.StatusAccepted {
+			t.Fatal("on-demand submission", got.Code, got.Body)
+		}
+		g.WaitOnDemand()
+		view, err = g.ReadMonthly(ctx, group.ID, group.PortalAuthVer, month)
+		if err != nil || view.State != "needs_preparation" || source.regCalls.Load() != attempt || source.calls != 0 {
+			t.Fatal("on-demand attempt did not stop when the snapshot was missing", view, err)
+		}
+	}
+	for i, state := range states {
+		var job PortalMonthlySimpleJob
+		if err := m.storeDB.First(&job, "group_id = ? AND month = ?", group.ID, months[i]).Error; err != nil || job.State != state {
+			t.Fatal("old task changed", job, err)
+		}
+	}
+	for _, uid := range []int64{203, 204} {
+		if err := m.storeDB.Create(&TrackedUser{UserID: uid, GroupID: group.ID}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := generationHTTPDo(r, http.MethodPost, "", body, cookie, nil)
+	if got.Code != http.StatusBadRequest || !strings.Contains(got.Body.String(), "member_limit") || source.regCalls.Load() != 2 {
+		t.Fatal("large group reached the source", got.Code, got.Body)
+	}
+}
+
 type simpleBillJSON struct {
 	Month               string  `json:"month"`
 	MonthOpeningBalance *string `json:"month_opening_balance"`

@@ -390,7 +390,11 @@ func TestSourceV2RealMonitorRotationLostAckRestartIsExactlyOnceForBothLanes(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { m.Close() }()
+	defer func() {
+		if m != nil {
+			m.Close()
+		}
+	}()
 	router := gin.New()
 	m.RegisterRoutes(router)
 	proxy := &realMonitorFaultProxy{next: router}
@@ -433,6 +437,7 @@ func TestSourceV2RealMonitorRotationLostAckRestartIsExactlyOnceForBothLanes(t *t
 		t.Fatal("access process-death fixture did not lose both commit and recovery responses")
 	}
 	m.Close()
+	prepareCollectorRestartStores(t, settings)
 	m, err = monitorpkg.New(settings)
 	if err != nil {
 		t.Fatalf("restart Monitor after durable access commit: %v", err)

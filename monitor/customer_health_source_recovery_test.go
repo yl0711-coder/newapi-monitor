@@ -11,6 +11,113 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestCustomerHealthRecentSourceSamplesTailWithoutBridgingGap(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	m.cfg.CustomerHealthSourceEnabled = true
+	m.cfg.CustomerHealthSourceShortWindow = true
+	now := chTestNow()
+	day, target := customerHealthSourceRange(now)
+	wantFrom := target - sourceAggregateSliceSec
+	if wantFrom <= day {
+		t.Fatal("fixture must have a prior unverified interval")
+	}
+	var calls int
+	sample := func(_ context.Context, from, to int64) (int, error) {
+		calls++
+		if from != wantFrom || to != target {
+			t.Fatalf("recent sampling window = [%d,%d), want [%d,%d)", from, to, wantFrom, target)
+		}
+		return 1, nil
+	}
+	if err := m.sampleRecentCustomerHealthSource(context.Background(), now, sample); err != nil {
+		t.Fatal(err)
+	}
+	status := m.customerHealthCollectionStatus(day, target)
+	if status.MetricsAvailable || status.SampleFromTs != wantFrom || status.SampleThroughTs != target || status.Mode != "short_window_trial" {
+		t.Fatalf("recent observations certified a missing prefix or misreported the window: %+v", status)
+	}
+	if err := m.saveCustomerHealthSourceCursor(day, target-60); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.sampleRecentCustomerHealthSource(context.Background(), now, sample); err != nil {
+		t.Fatal(err)
+	}
+	_, covered, err := m.loadCustomerHealthSourceCursor(day, target)
+	if err != nil || covered != target-60 || calls != 2 {
+		t.Fatalf("trial modified the regular coverage proof: through=%d calls=%d err=%v", covered, calls, err)
+	}
+	err = m.sampleRecentCustomerHealthSource(context.Background(), now.Add(time.Minute), func(context.Context, int64, int64) (int, error) {
+		return 0, errSourceNotReady
+	})
+	status = m.customerHealthCollectionStatus(day, target+60)
+	if !errors.Is(err, errSourceNotReady) || status.SampleThroughTs != target || status.ThroughTs != target-60 {
+		t.Fatalf("failed trial published coverage or lost last successful window: %+v err=%v", status, err)
+	}
+}
+
+func TestCustomerHealthNormalReplayRecoversLateRequestsFRTAndNetSpend(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	m.cfg.CustomerHealthSourceEnabled = true
+	m.cfg.BackfillHours = 0
+	chSeedCompany(t, m, "迟到回放", 101)
+	now := chTestNow()
+	day, target := customerHealthSourceRange(now)
+	previousThrough := target - 60
+	if err := publishCustomerMoneyMinutes(m.storeDB, day, previousThrough); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.saveCustomerHealthSourceCursor(day, previousThrough); err != nil {
+		t.Fatal(err)
+	}
+	for d := day - customerHealthHistoryDays*86400; d < day; d += 86400 {
+		proof := CustomerHealthSourceCursor{DayTs: d, ThroughTs: d + 86400, SemanticsVersion: customerHealthStabilityPolicyVersion,
+			TTFTSemanticsVersion: ttftCoverageSemanticsVersion, TTFTCoverageFromTs: d, TTFTCoverageThroughTs: d + 86400}
+		if err := m.persistCustomerHealthDayCoverageTx(m.storeDB, proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	m.runCustomerHealthSource(context.Background(), func() time.Time { return now }, func(_ context.Context, from, to int64) (int, error) {
+		calls++
+		if from != previousThrough-customerHealthSourceReplaySeconds || to != target {
+			t.Fatalf("replay skipped the late-arrival interval: [%d,%d)", from, to)
+		}
+		if calls == 1 {
+			return 0, errSourceNotReady
+		}
+		late := []CapacityUserMinuteSample{
+			{BucketTs: target - 20*60, UserID: 101, ChannelID: 7, ModelName: "late", Grp: "g", Success: 1, TtftObserved: 1,
+				FRTSumMs: ptrInt64(450), FRTSumObserved: 1, FRTSumVersion: frtSumSemanticsVersion, Quota: 2 * quotaPerUSD},
+			{BucketTs: target - 11*60, UserID: 101, ChannelID: 7, ModelName: "late", Grp: "g", Success: 1, TtftObserved: 1,
+				FRTSumMs: ptrInt64(800), FRTSumObserved: 1, FRTSumVersion: frtSumSemanticsVersion, RefundQuota: quotaPerUSD},
+		}
+		if err := publishCustomerMoneyMinutes(m.storeDB, from, to); err != nil {
+			return 0, err
+		}
+		return len(late), m.storeDB.Create(&late).Error
+	}, func(context.Context, time.Duration) bool {
+		if calls == 1 {
+			if proof := m.customerHealthCollectionStatus(day, target); proof.ThroughTs != previousThrough {
+				t.Fatalf("failed replay advanced coverage: %+v", proof)
+			}
+			return true
+		}
+		return false
+	})
+	report, err := m.buildCustomerHealthReport(context.Background(), now)
+	if err != nil || calls != 2 || report.ToTs != target || len(report.Rows) != 1 || report.Rows[0].Total != 2 ||
+		report.Rows[0].TodaySpendUSD == nil || *report.Rows[0].TodaySpendUSD != 1 {
+		t.Fatalf("late replay did not recover requests or net spend: %+v calls=%d err=%v", report, calls, err)
+	}
+	var frt struct{ Sum, Observed int64 }
+	if err := m.storeDB.Model(&CapacityUserMinuteSample{}).Select("SUM(frt_sum_ms) AS sum, SUM(frt_sum_observed) AS observed").
+		Where("bucket_ts >= ? AND bucket_ts < ? AND user_id = ?", day, target, 101).Scan(&frt).Error; err != nil || frt.Sum != 1250 || frt.Observed != 2 {
+		t.Fatalf("late FRT facts: %+v err=%v", frt, err)
+	}
+}
+
 func TestCustomerHealthSourceRetriesStartupAndTodayWithoutSkippingGap(t *testing.T) {
 	m := newTestMonitor(t)
 	defer m.Close()

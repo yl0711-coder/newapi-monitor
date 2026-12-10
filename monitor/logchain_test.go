@@ -1543,6 +1543,16 @@ func TestLogChainAnomalyTagsMatchSQL(t *testing.T) {
 	}
 }
 
+func TestLogChainAnomalyTagsUnknownQuotaDoesNotInventZero(t *testing.T) {
+	row := LogChainRow{Type: 2, ModelName: "gpt-4o", RequestPath: "/v1/chat/completions", EndReason: "eof", CompletionTokens: 0}
+	if got := logChainAnomalyTagsKnown(row, 0, false); len(got) != 0 {
+		t.Fatalf("SQL NULL quota must not be treated as observed zero: %v", got)
+	}
+	if got := logChainAnomalyTagsKnown(row, 0, true); !hasProtocolTag(got, anomalyUndeliveredUnbilled) {
+		t.Fatalf("observed zero quota should retain the undelivered-unbilled tag: %v", got)
+	}
+}
+
 // TestLogChainNoOutputModelListMatchesSQL 无输出模型名单两侧必须同步。
 //
 // 名单本身已收成单一事实源（logChainNoOutputModelKeywords），SQL 与 Go 侧都从它生成，
@@ -1761,5 +1771,112 @@ func TestServeLogChainRequestsGuardsLocalSnapshotOnly(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "生产库未连接") {
 		t.Errorf("错误信息应说明生产库未连接: %s", w.Body.String())
+	}
+}
+
+func TestServeLogChainSuccessfulPageTiming(t *testing.T) {
+	at := time.Date(2026, 9, 8, 12, 0, 0, 0, cstLocation).Unix()
+	m := newLogChainExecMonitor(t, []logChainSeedRow{
+		{ID: 1, CreatedAt: at, Type: 5, UserID: 7, RequestID: "older-error"},
+		{ID: 2, CreatedAt: at, Type: 2, UserID: 7, ChannelID: 7, IsStream: 1, RequestID: "timeout",
+			Other: `{"attempt_id":"a","error_source":"upstream","failure_stage":"await_response_headers","transport_error":"response_header_timeout","stream_status":{"end_reason":"timeout"}}`},
+		{ID: 3, CreatedAt: at, Type: 2, UserID: 7, ChannelID: 7, IsStream: 1, RequestID: "cancel",
+			Quota: 2, CompletionTokens: 3, Other: `{"attempt_id":"b","cancel_source":"client","stream_status":{"end_reason":"eof"}}`},
+	})
+	const base = "/logchain/requests?from=2026-09-08&to=2026-09-08&limit=1"
+	for _, tc := range []struct {
+		name, query, variant  string
+		id                    int64
+		responsibility        IncidentResponsibility
+		more                  bool
+		attributed, refreshed int
+	}{
+		{"default with lookahead", "&anomaly=err_anom", "response_header_timeout", 2, RespUpstream, true, 0, 1},
+		{"untagged explicit cancel", "&request_id=cancel", "client_cancel", 3, RespClient, false, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, base+tc.query, nil)
+			m.serveLogChainRequests(c)
+			var page struct {
+				Rows    []LogChainRow
+				HasMore bool  `json:"has_more"`
+				NextID  int64 `json:"next_before_id"`
+				NextAt  int64 `json:"next_before_ts"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != http.StatusOK || len(page.Rows) != 1 || page.HasMore != tc.more {
+				t.Fatalf("status=%d rows=%d has_more=%t err=%v", w.Code, len(page.Rows), page.HasMore, err)
+			}
+			row := page.Rows[0]
+			if row.ID != tc.id || page.HasMore && (page.NextID != row.ID || page.NextAt != row.CreatedAt) ||
+				!page.HasMore && (page.NextID != 0 || page.NextAt != 0) {
+				t.Fatalf("row=%d cursor=(%d,%d)", row.ID, page.NextAt, page.NextID)
+			}
+			if row.Diagnosis == nil || !row.Diagnosis.CauseKnown || row.FaultEvidence == nil || row.FaultEvidence.Variant != tc.variant ||
+				row.FaultEvidence.Responsibility != tc.responsibility || row.Diagnosis.ResponsibilityCode != string(tc.responsibility) ||
+				row.FaultReason == "" || row.FaultReason != row.Diagnosis.Reason || row.FaultReason != row.FaultEvidence.Reason {
+				t.Fatal("returned row lost its source diagnosis or responsibility")
+			}
+			if (len(row.AnomalyTags) > 0) != (tc.refreshed > 0) || row.FaultEvidence.GovernanceEligible != (tc.responsibility == RespUpstream) {
+				t.Fatal("row eligibility or governance projection changed")
+			}
+			checkLogChainPageTiming(t, w.Header().Get("Server-Timing"), tc.attributed, tc.refreshed)
+		})
+	}
+
+	// Non-HTTP source consumers receive an attributed row directly.
+	rows, more, err := m.queryLogChain(t.Context(), logChainScope{FromTs: at, ToTs: at + 1, Limit: 1, Anomaly: anomalyErrAnom}, nil)
+	if err != nil || !more || len(rows) != 1 || rows[0].ID != 2 || rows[0].Diagnosis == nil || !rows[0].Diagnosis.CauseKnown ||
+		rows[0].FaultEvidence == nil || rows[0].FaultEvidence.Responsibility != RespUpstream || !rows[0].FaultEvidence.GovernanceEligible {
+		t.Fatalf("direct query lost its source verdict or page boundary, more=%t rows=%d err=%v", more, len(rows), err)
+	}
+
+	// Exercise the deferred reader with an untagged row in its input. The
+	// normal err_anom SQL filter excludes this cancellation from its page.
+	timing := new(logChainListTiming)
+	ctx := context.WithValue(t.Context(), logChainListTimingKey{}, timing)
+	rows, more, err = m.queryLogChain(ctx, logChainScope{FromTs: at, ToTs: at + 1, Limit: 1, deferListFaultRefresh: true}, nil)
+	if err != nil || !more || len(rows) != 1 || rows[0].ID != 3 || timing.attributedRows != 1 || logChainRefreshFaults(rows) != 0 ||
+		rows[0].Diagnosis == nil || rows[0].Diagnosis.Variant != "client_cancel" || rows[0].Diagnosis.ResponsibilityCode != string(RespClient) {
+		t.Fatalf("deferred reader lost the untagged cancellation or attributed the lookahead, more=%t source rows=%d err=%v", more, timing.attributedRows, err)
+	}
+}
+
+func checkLogChainPageTiming(t *testing.T, header string, attributed, refreshed int) {
+	t.Helper()
+	names := []string{"gate", "connection", "execute", "receive", "decode", "attribution", "row_attribution", "enrichment", "fault_refresh", "saved_diagnosis"}
+	parts := strings.Split(header, ",")
+	if len(parts) != len(names) {
+		t.Fatalf("got %d timing metrics, want %d", len(parts), len(names))
+	}
+	durations := map[string]time.Duration{}
+	for i, part := range parts {
+		name, params, ok := strings.Cut(strings.TrimSpace(part), ";dur=")
+		value, desc, hasDesc := strings.Cut(params, ";desc=")
+		d, err := time.ParseDuration(value + "ms")
+		if !ok || name != names[i] || err != nil || d < 0 {
+			t.Fatalf("invalid timing metric %q", part)
+		}
+		durations[name] = d
+		switch name {
+		case "row_attribution", "fault_refresh":
+			count := attributed
+			if name == "fault_refresh" {
+				count = refreshed
+			}
+			if !hasDesc || desc != strconv.Quote(strconv.Itoa(count)+" rows") {
+				t.Fatalf("%s actual row count = %q, want %d", name, desc, count)
+			}
+		default:
+			if hasDesc {
+				t.Fatalf("unexpected timing description for %s", name)
+			}
+		}
+	}
+	sum := durations["row_attribution"] + durations["enrichment"] + durations["fault_refresh"] + durations["saved_diagnosis"]
+	// Four components and the total are each rounded to a microsecond in the header.
+	if (durations["attribution"] - sum).Abs() > 2*time.Microsecond {
+		t.Fatalf("attribution=%s but disjoint stages sum to %s", durations["attribution"], sum)
 	}
 }

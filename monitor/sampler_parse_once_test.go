@@ -41,7 +41,7 @@ func TestSampleWindowParsesOtherOnce(t *testing.T) {
 			"INT EXISTS PATH '$.request_path'",
 			"WHERE created_at >= ? AND created_at < ? AND type IN (2,5,6)",
 			"AND NOT (" + channelTestLogPredicateSQL() + ")",
-			"\n) logs\nGROUP BY bucket, channel_id, model_name, grp",
+			"\n) logs\nGROUP BY bucket, channel_id, COALESCE(model_name,''), grp",
 		} {
 			if !strings.Contains(q, want) {
 				t.Fatalf("%s: missing %q", v.name, want)

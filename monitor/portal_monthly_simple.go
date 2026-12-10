@@ -98,6 +98,7 @@ type SimpleMonthlyGeneration struct {
 	residualLimit int64
 	maxAttempts   int
 	settle        time.Duration // gap between the two snapshot reads
+	onDemand      *simpleOnDemand
 
 	// Registration time of an account never changes, so it is read from the
 	// replica once and kept: customer clicks and calendar reads then answer
@@ -198,17 +199,24 @@ func (m *Monitor) NewSimpleMonthlyGeneration() (*SimpleMonthlyGeneration, error)
 }
 
 func newSimpleMonthlyGeneration(m *Monitor, src simpleBillSource, facts simpleFactsSource) *SimpleMonthlyGeneration {
-	return &SimpleMonthlyGeneration{m: m, source: src, facts: facts, now: time.Now, wake: make(chan struct{}, 1),
+	g := &SimpleMonthlyGeneration{m: m, source: src, facts: facts, now: time.Now, wake: make(chan struct{}, 1),
 		residualLimit: 5 * 500000, maxAttempts: 40, settle: 20 * time.Second, regCache: map[int64]int64{},
 		plans: map[int64]simplePlan{}, subOverrides: map[int64]simplePlan{}}
+	if m.cfg.LogChainOnDemandOnly {
+		g.onDemand = &simpleOnDemand{jobs: map[int64]simpleOnDemandJob{}}
+	}
+	return g
 }
 
 // ---- customer-facing service (MonthlyGenerationService + calendar) ----
 
-func (g *SimpleMonthlyGeneration) MonthlyCalendarEnabled() bool { return true }
+func (g *SimpleMonthlyGeneration) MonthlyCalendarEnabled() bool { return g.onDemand == nil }
 
 func (g *SimpleMonthlyGeneration) ReadMonthlyCalendar(ctx context.Context, gid, version int64) (MonthlyGenerationCalendar, error) {
 	var out MonthlyGenerationCalendar
+	if !g.MonthlyCalendarEnabled() {
+		return out, MonthlyGenerationFailure("invalid_request")
+	}
 	scope, err := LoadMonthlyGenerationScope(ctx, g.m.storeDB, gid, version)
 	if err != nil {
 		return out, err
@@ -322,6 +330,9 @@ func (g *SimpleMonthlyGeneration) ReadMonthly(ctx context.Context, gid, version 
 	if err != nil {
 		return MonthlyGenerationView{}, err
 	}
+	if g.onDemand != nil {
+		return g.readOnDemand(scope, month)
+	}
 	if err := g.eligible(ctx, scope, month); err != nil {
 		return MonthlyGenerationView{}, err
 	}
@@ -379,6 +390,9 @@ func (g *SimpleMonthlyGeneration) SubmitMonthly(ctx context.Context, gid, versio
 	if err != nil {
 		return MonthlyGenerationView{}, err
 	}
+	if g.onDemand != nil {
+		return g.submitOnDemand(ctx, scope, month)
+	}
 	if err := g.eligible(ctx, scope, month); err != nil {
 		return MonthlyGenerationView{}, err
 	}
@@ -430,6 +444,9 @@ RETURNING state`,
 
 // Start runs the single background worker until ctx ends.
 func (g *SimpleMonthlyGeneration) Start(ctx context.Context) error {
+	if g.onDemand != nil {
+		return g.onDemand.start(ctx)
+	}
 	g.requeueHeld(ctx)
 	g.m.goGuarded("monthly_bill_warm_registrations", func() { g.warmRegistrations(ctx) })
 	g.m.goSupervised(ctx, "monthly_bill_generation", g.loop)
@@ -480,13 +497,15 @@ func (g *SimpleMonthlyGeneration) loop(ctx context.Context) {
 	}
 }
 
+const simpleJobTimeout = 12 * time.Minute
+
 // runOne claims and processes at most one due job; it reports whether a job ran.
 func (g *SimpleMonthlyGeneration) runOne(ctx context.Context) bool {
 	job, ok := g.claim(ctx)
 	if !ok {
 		return false
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, simpleJobTimeout)
 	started := time.Now()
 	err := g.generate(runCtx, job)
 	cancel()
@@ -672,6 +691,10 @@ func (g *SimpleMonthlyGeneration) generate(ctx context.Context, job PortalMonthl
 	if err != nil {
 		return err
 	}
+	return g.publish(ctx, scope, job, out, ref)
+}
+
+func (g *SimpleMonthlyGeneration) publish(ctx context.Context, scope MonthlyGenerationScope, job PortalMonthlySimpleJob, out simpleOrgOutput, ref string) error {
 	var subRow *PortalMonthlySimpleSubscription
 	if out.Sub != nil {
 		data, err := json.Marshal(out.Sub)

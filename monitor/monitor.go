@@ -40,61 +40,31 @@ const minSample = 20
 // Monitor 是一个监控实例:持有配置、生产库只读连接、本地采样库与采样心跳。
 // 用 New 创建,Start 启动后台采样,RegisterRoutes 挂载页面与接口。零包级全局,可多实例、易测。
 type Monitor struct {
-	tokenDetectionCapacityReady   atomic.Bool
-	ecsLogPolicies                []ECSLogPolicy
-	ecsLogOwnershipActive         atomic.Bool
-	ecsLogVerify                  func(context.Context, ecsLogRegistration, ECSLogPolicy) (ECSLogSource, error)
-	ecsLogVerifications           atomic.Int32
-	ecsLogRequests                atomic.Int32
-	cfg                           Settings
-	prodDB                        *sql.DB              // new-api 生产库【只读】连接(采样器周期查询 + 用户用量按需查询);nil = 未连接
-	portalLogColumns              portalLogColumnCache // Usage 可选来源列元数据缓存；不迁移业务表
-	storeDB                       *gorm.DB             // 本地采样库
-	modelReportReads              modelReportReadGate  // Model statistics and FRT share one heavy local read.
-	queuedWriteMu                 sync.Mutex           // guards queuedWriteDB
-	queuedWriteDB                 *gorm.DB             // 后台排队写连接(BEGIN IMMEDIATE，单连接)
-	queuedWriteClosed             bool                 // set by Close; no reopen afterwards
-	queuedWriteRetryAt            time.Time            // after a failed open, fall back until then
-	tokenDB                       *gorm.DB             // Optional isolated Token facts/results store.
-	tokenReadDB                   *gorm.DB             // Bounded WAL readers, independent of the Token writer.
-	tokenBackgroundReadOnce       sync.Once
-	tokenBackgroundReadGate       chan struct{} // Long background read phases share one of the existing readers.
-	tokenMeteringRounds           atomic.Uint64 // Rotate the first lane when a round can finish only one page.
-	tokenMeteringMigrationTurns   atomic.Uint64 // Fair turns; each migration keeps its own durable checkpoint.
-	tokenProjectionMigrationTurns atomic.Uint64
-	tokenMeteringPartialPage      atomic.Bool              // A durable local prefix still has already-read source rows to resume.
-	tokenMeteringCommitRows       atomic.Int64             // Reuse measured local write size across partially committed source pages.
-	tokenCleanupCommitRows        atomic.Int64             // Retain the measured cleanup size across bounded sweeps.
-	tokenDetectionCleanupRows     atomic.Int64             // Expired results share fixed commit cost within the same cleanup budget.
-	tokenLinkCommitRows           atomic.Int64             // Retain association batch size without repeating writer warmup.
-	tokenMeteringMu               sync.Mutex               // A remembered completed lease never authorizes overlapping rounds.
-	tokenMeteringFinishedLease    string                   // Guarded by tokenMeteringMu; only the most recently finished owner.
-	tokenMeteringReadCache        *tokenMeteringCachedRead // Guarded by tokenMeteringMu; at most one bounded already-read page.
-	// Contract migration walks the immutable (source_epoch, log_id) key in
-	// order. Keeping the cursor in memory avoids rescanning the retained facts
-	// table for every bounded batch; a restart safely resumes at zero.
-	tokenDetectionMu            sync.Mutex
-	tokenDetectionFinishedLease string        // Guarded by tokenDetectionMu; never authorizes a different worker.
-	tokenDetectionCommitRows    int           // Guarded by tokenDetectionMu; measured SQL work, excluding fixed commit cost.
-	tokenDetectionWorkBudget    time.Duration // Guarded by tokenDetectionMu; cheap rows may share fixed commit cost.
-	// Collection and association publish durable queue work through this
-	// coalescing signal. It only shortens an idle detection wait; the detector
-	// still takes its normal lease and round budget before doing any writes.
-	tokenDetectionWakeOnce   sync.Once
-	tokenDetectionWake       chan struct{}
-	tokenAssociationWakeOnce sync.Once
-	tokenAssociationWake     chan struct{}
-	// SQLite has one writer even though the isolated Token store has separate
-	// reader and writer handles.  Serialise the background Token write lanes so
-	// contract migration, evidence linking, collection and detection do not
-	// repeatedly collide on the one-second busy timeout and turn durable work
-	// into an apparent backlog.
-	tokenLocalWriteMu       tokenLocalWriter
-	tokenReportSummaryCache tokenSummaryCache
+	tokenMeterLifecycle   tokenMeterLifecycle
+	ecsLogPolicies        []ECSLogPolicy
+	ecsLogOwnershipActive atomic.Bool
+	ecsLogVerify          func(context.Context, ecsLogRegistration, ECSLogPolicy) (ECSLogSource, error)
+	ecsLogVerifications   atomic.Int32
+	ecsLogRequests        atomic.Int32
+	cfg                   Settings
+	prodDB                *sql.DB              // new-api 生产库【只读】连接(采样器周期查询 + 用户用量按需查询);nil = 未连接
+	portalLogColumns      portalLogColumnCache // Usage 可选来源列元数据缓存；不迁移业务表
+	storeDB               *gorm.DB             // 本地采样库
+	modelReportReads      modelReportReadGate  // Model statistics and FRT share one heavy local read.
+	queuedWriteMu         sync.Mutex           // guards queuedWriteDB
+	queuedWriteDB         *gorm.DB             // 后台排队写连接(BEGIN IMMEDIATE，单连接)
+	queuedWriteClosed     bool                 // set by Close; no reopen afterwards
+	queuedWriteRetryAt    time.Time            // after a failed open, fall back until then
+	samplePublishMu       sync.Mutex
+	samplePublishQueue    []samplePublication // completed sampler reads waiting to publish, in source order
 	// 使用日志页独立的从库查询闸门（容量 usageLogsGateCapacity），不占 usageDetailGate。
 	usageLogsGateOnce       sync.Once
 	usageLogsGate           chan struct{}
 	usageLogsBackgroundGate chan struct{}
+	// 客户排障页使用自己的从库查询泳道。它与使用日志页分开排队，
+	// 但仍领取 usageSourceBudget，避免两类查询绕过总来源预算。
+	logChainGateOnce sync.Once
+	logChainGate     chan struct{}
 	// Test seams for the replica thread id and KILL QUERY; nil uses MySQL.
 	usageLogsThreadIDFn func(context.Context, *sql.Conn) int64
 	usageLogsKillFn     func(context.Context, int64) error
@@ -192,6 +162,7 @@ type Monitor struct {
 	customerHealthSourceFrom        atomic.Int64 // 当天连续覆盖左水位（CST 日起点）
 	customerHealthSourceThrough     atomic.Int64 // 当天连续覆盖右水位（不含）
 	customerHealthSourceTarget      atomic.Int64 // 客户维护当前采集目标右水位
+	customerHealthTrialSample       atomic.Pointer[customerHealthSampleWindow]
 	customerHealthSourceLastSuccess atomic.Int64
 	customerHealthSourceLastFailure atomic.Int64
 	// Last whole-day history cutoff pruned during an idle history turn. This
@@ -217,6 +188,11 @@ type Monitor struct {
 	shutdown                  chan struct{}
 	processStartedAt          atomic.Int64
 	shuttingDown              atomic.Bool
+	// A clean-shutdown marker is an optimisation only after the complete
+	// Monitor initialization path has succeeded.  New calls Close while
+	// unwinding partial initialization too; those paths must never publish a
+	// proof that could hide a failed store initialization on the next run.
+	startupIntegrityReady atomic.Bool
 	// 来源库生命周期与 Web/SQLite 服务解耦。这些状态只由
 	// supervisor 写、健康接口原子读，绝不在 /ready 请求中探测 MySQL。
 	sourceLifecycleInitialized atomic.Bool
@@ -225,6 +201,7 @@ type Monitor struct {
 	// Completed workload reads can prove liveness without a second connection.
 	// Health probes never refresh this timestamp; it expires within one check.
 	sourceReadLastSuccess     atomic.Pointer[time.Time]
+	sourceLogColumns          atomic.Pointer[sourceLogCapabilities]
 	sourceLastFailureAt       atomic.Int64
 	sourceNextRetryAt         atomic.Int64
 	sourceFailureStreak       atomic.Int64
@@ -268,6 +245,8 @@ type Monitor struct {
 	groupGovernanceWakeOnce        sync.Once
 	groupGovernanceWake            chan struct{}
 	groupGovernanceWaitingChannels atomic.Bool
+	groupGovernanceRepairMu        sync.Mutex
+	groupGovernanceRepairBefore    int64
 
 	snapMu    sync.Mutex
 	snapCache map[snapshotCacheKey]cachedSnap // 按窗口和视图隔离缓存
@@ -303,40 +282,36 @@ type Monitor struct {
 	financeGiftEvidenceCache     *boundedByteCache
 	financeGiftEvidenceGuard     financeGiftCacheGuard
 
-	usageGateOnce         sync.Once // 聚合/后台来源查询泳道，容量 1
-	usageGate             chan struct{}
-	usageDetailGateOnce   sync.Once // 浏览器日志分页/计数泳道，容量 1
-	usageDetailGate       chan struct{}
-	usageExportGateOnce   sync.Once // CSV 流式导出泳道，容量 1
-	usageExportGate       chan struct{}
-	usageSourceBudgetOnce sync.Once // 三条泳道共享的来源库预算，容量 2；连接池另留采样/身份查询余量
-	usageSourceBudget     chan struct{}
-	usageSourceInUse      atomic.Int64
+	usageGate           chan struct{}
+	usageDetailGateOnce sync.Once // 浏览器日志分页/计数泳道，容量 1
+	usageDetailGate     chan struct{}
+	usageExportGateOnce sync.Once // CSV 流式导出泳道，容量 1
+	usageExportGate     chan struct{}
+
+	usageSourceBudget chan struct{}
+
+	sourceAdmissionWaiters []*sourceAdmissionWaiter
+	usageSourceInUse       atomic.Int64
 	// 所有来源库后台重查询共用单槽：分钟采样、facts、稳定性补数不会
 	// 同时占连接/IO。交互查询仍使用独立预算并优先获得服务。
 	// 后台来源查询除了单并发，还共享全局最小启动间隔。Stability range
 	// 结束后按 SQL 占用时长另外推进 low-only duty 水位；Tail/sampler 可在
 	// 下一个全局间隔获得槽位，不被批量补数的 2–32s cooldown 饿死。
-	backgroundSourceScheduleMu      sync.Mutex
-	stabilitySourceNotBefore        time.Time // Stability low lane duty waterline; high-priority Tail/sampler bypass it.
-	backgroundSourceActive          bool
-	backgroundSourceNotify          chan struct{}
-	backgroundSourceCriticalWaiters int
-	backgroundSourceHighWaiters     int
-	backgroundSourceLowWaiters      int
-	backgroundSourceLowQueue        []uint64
-	// backgroundSourceLowSince[i] is when backgroundSourceLowQueue[i] queued.
-	backgroundSourceLowSince   []time.Time
-	backgroundSourceNextTicket uint64
+	backgroundSourceScheduleMu sync.Mutex
+	stabilitySourceNotBefore   time.Time // Stability low lane duty waterline; high-priority Tail/sampler bypass it.
+	backgroundSourceActive     bool
+	backgroundSourceNotify     chan struct{}
 	backgroundSourceLastStart  atomic.Int64
 	backgroundSourceStarts     atomic.Uint64
 	// 用户名缓存只是展示增强；异步走低优先来源槽且禁止重叠，不能延迟主采样。
 	userDirectorySyncing atomic.Bool
-	// 正在等待任一来源库泳道/预算的交互请求数；后台事实采集见到后主动让路。
+	// 正在等待类别泳道或共享来源预算的交互请求数，供运行指标展示。
 	usageInteractiveWaiters atomic.Int64
 	usageAggregateMetrics   usageQueryLaneMetrics
 	usageDetailMetrics      usageQueryLaneMetrics
 	usageExportMetrics      usageQueryLaneMetrics
+	usageLogsMetrics        usageQueryLaneMetrics
+	logChainMetrics         usageQueryLaneMetrics
 	usageDayExpr            string // 日桶 SQL 表达式覆盖(仅测试用;生产走 MySQL 默认,见 usage.go dayExpr)
 	// 用量事实同步与读取开关相互独立：先后台慢速补齐/校验，再显式切读本地事实。
 	// syncMu 让近期修订、历史补数、资料快照严格串行；每次实际生产库读取还会
@@ -530,8 +505,12 @@ func NewWithContext(ctx context.Context, s Settings) (*Monitor, error) {
 	// 本机验收必须能在完全没有 NEWAPI_LOG_DSN 的情况下启动。这个模式不是
 	// “连接失败时退回本地”：它是显式隔离，确保页面验收不会意外读线上库。
 	if s.LocalSnapshotOnly {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		m.setSourceState(sourceStateDisabled)
 		slog.Info("本地快照只读模式已启用，已隔离生产日志库和后台采集")
+		m.startupIntegrityReady.Store(true)
 		initialized = true
 		return m, nil
 	}
@@ -541,6 +520,7 @@ func NewWithContext(ctx context.Context, s Settings) (*Monitor, error) {
 	if s.ECSLogEnabled && s.ECSLogScope == ecsLogScopeIsolated {
 		m.cfg.sourceLifecycleConfigured = true
 		m.setSourceState(sourceStateDisabled)
+		m.startupIntegrityReady.Store(true)
 		initialized = true
 		return m, nil
 	}
@@ -550,14 +530,14 @@ func NewWithContext(ctx context.Context, s Settings) (*Monitor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	m.startupIntegrityReady.Store(true)
 	initialized = true
 	return m, nil
 }
 
 func validateMonitorStartupSettings(s Settings) (Settings, []ECSLogPolicy, error) {
 	for _, validate := range []func(Settings) error{
-		validateTokenDeliverySettings, validateTokenDetectionSettings,
-		validateTokenMeteringSettings, validateECSArchiveSettings,
+		validateECSArchiveSettings,
 	} {
 		if err := validate(s); err != nil {
 			return s, nil, err
@@ -576,7 +556,7 @@ func validateMonitorStartupSettings(s Settings) (Settings, []ECSLogPolicy, error
 		validateUsageFactsSettings, validateUpstreamPricingLedgerSettings,
 		validateUpstreamFundsSettings, validateChannelCostClosureSettings,
 		validateFinanceSettings, validateLocalAuthBypassSettings,
-		validateStabilityProblemSourceSettings, validateCustomerHealthSourceSettings,
+		validateLogChainOnDemandSettings, validateStabilityProblemSourceSettings, validateCustomerHealthSourceSettings,
 		validateCloudWatchLogsSettings, validateCloudWatchPreRouteSettings,
 		validateCloudWatchNginxSettings, validateNginxSettings,
 	} {
@@ -596,12 +576,6 @@ func (m *Monitor) openStartupStores(ctx context.Context) error {
 	}
 	if err := m.validateChannelCostKeyRegistry(); err != nil {
 		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := m.openTokenStore(); err != nil {
-		slog.Error("Token 本地库不可用，已隔离 Token 采集与检测", "err", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -638,6 +612,9 @@ func validateStabilityProblemSourceSettings(s Settings) error {
 }
 
 func validateCustomerHealthSourceSettings(s Settings) error {
+	if s.CustomerHealthSourceShortWindow && !s.CustomerHealthSourceEnabled {
+		return errors.New("MONITOR_CUSTOMER_HEALTH_SOURCE_SHORT_WINDOW 需要开启客户维护独立采集")
+	}
 	if !s.CustomerHealthSourceEnabled {
 		return nil
 	}
@@ -646,6 +623,20 @@ func validateCustomerHealthSourceSettings(s Settings) error {
 	}
 	if !s.LogChainOnlySource {
 		return errors.New("MONITOR_CUSTOMER_HEALTH_SOURCE_ENABLED 只允许与 MONITOR_LOGCHAIN_ONLY_SOURCE=true 一起使用")
+	}
+	return nil
+}
+
+func validateLogChainOnDemandSettings(s Settings) error {
+	if !s.LogChainOnDemandOnly {
+		return nil
+	}
+	if !s.LogChainOnlySource || s.LocalSnapshotOnly {
+		return errors.New("MONITOR_LOGCHAIN_ON_DEMAND_ONLY 需要 logchain-only 只读来源")
+	}
+	if s.CustomerHealthSourceEnabled || s.StabilityProblemSourceEnabled || s.StabilityBackfillEnabled ||
+		s.GroupGovernanceEnabled || s.UsageFactsEnabled || s.UsageFactsReadEnabled || s.UsageFactsRawPageImportEnabled {
+		return errors.New("纯按需排障需关闭客户维护、问题采样、稳定性回填、分组治理及 Usage facts 采集、读取和原始页导入")
 	}
 	return nil
 }
@@ -867,17 +858,18 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.backgroundCtx = ctx
 	m.ctxMu.Unlock()
 	// 告警发送协程须先于任何可能触发告警的后台循环启动。
-	m.startAlertOutbox(ctx)
+	if !m.cfg.LogChainOnDemandOnly {
+		m.startAlertOutbox(ctx)
+	}
 	// 只读取已发布的迁移前快照文件，不触碰线上库；延迟启动，避开发布验收期。
 	m.startDeferredSnapshotVerification(ctx)
 	// 备份只读取 Monitor 自己的 SQLite，与是否连接 NewAPI 来源库无关。
 	// 本机验收可用 MONITOR_STORE_BACKUP_ENABLED=false 显式关闭。
 	m.startStoreMaintenance(ctx)
 	m.startLocalStoreProbe(ctx)
+	m.startTokenMeterLocal(ctx)
 	m.startNginxEvidenceMaintenance(ctx)
-	m.startTokenMeteringMaintenance(ctx)
-	m.startTokenDeliveryMaintenance(ctx)
-	if m.cfg.GroupGovernanceEnabled {
+	if m.cfg.GroupGovernanceEnabled && !m.cfg.LocalSnapshotOnly && !m.cfg.LogChainOnDemandOnly {
 		m.goSupervised(ctx, "group_governance_realtime", m.runGroupGovernanceRealtime)
 	}
 	go func() { // background-guard: only waits on shutdown and sets a flag
@@ -891,6 +883,10 @@ func (m *Monitor) Start(ctx context.Context) {
 		// 只核验已经挂载到本地的事实快照是否可读；不启动任何会访问主站、上游、
 		// AWS 或公网的后台任务。这样本地容器可以作为真正的离线验收环境。
 		m.startUsageFactsSync(ctx)
+		return
+	}
+	if m.cfg.LogChainOnDemandOnly {
+		m.startSourceSupervisor(ctx)
 		return
 	}
 	// 已发布 facts 的可读性只依赖本地 SQLite；即使此刻
@@ -962,141 +958,10 @@ func (m *Monitor) acquireBackgroundSourceCritical(ctx context.Context) (func(), 
 }
 
 func (m *Monitor) acquireBackgroundSourcePriority(ctx context.Context, priority backgroundSourcePriority) (func(), error) {
-	if err := ctx.Err(); err != nil {
+	if err := m.acquireSourceSlots(ctx, sourceBackgroundSlot, priority); err != nil {
 		return nil, err
 	}
-	if !m.sourceAccessAllowed() {
-		return nil, errSourceNotReady
-	}
-	m.backgroundSourceScheduleMu.Lock()
-	m.ensureBackgroundSourceNotifyLocked()
-	var ticket uint64
-	enqueued := time.Now()
-	switch priority {
-	case backgroundSourceCritical:
-		m.backgroundSourceCriticalWaiters++
-	case backgroundSourceHigh:
-		m.backgroundSourceHighWaiters++
-	default:
-		m.backgroundSourceLowWaiters++
-		m.backgroundSourceNextTicket++
-		ticket = m.backgroundSourceNextTicket
-		m.backgroundSourceLowQueue = append(m.backgroundSourceLowQueue, ticket)
-		m.backgroundSourceLowSince = append(m.backgroundSourceLowSince, enqueued)
-	}
-	m.signalBackgroundSourceLocked()
-	m.backgroundSourceScheduleMu.Unlock()
-	registered := true
-	unregisterLocked := func() {
-		switch priority {
-		case backgroundSourceCritical:
-			m.backgroundSourceCriticalWaiters--
-		case backgroundSourceHigh:
-			m.backgroundSourceHighWaiters--
-		default:
-			m.backgroundSourceLowWaiters--
-			for i, queued := range m.backgroundSourceLowQueue {
-				if queued == ticket {
-					m.backgroundSourceLowQueue = append(m.backgroundSourceLowQueue[:i], m.backgroundSourceLowQueue[i+1:]...)
-					m.backgroundSourceLowSince = append(m.backgroundSourceLowSince[:i], m.backgroundSourceLowSince[i+1:]...)
-					break
-				}
-			}
-		}
-		registered = false
-	}
-	unregister := func() {
-		if !registered {
-			return
-		}
-		m.backgroundSourceScheduleMu.Lock()
-		unregisterLocked()
-		m.signalBackgroundSourceLocked()
-		m.backgroundSourceScheduleMu.Unlock()
-	}
-
-	for {
-		m.backgroundSourceScheduleMu.Lock()
-		m.ensureBackgroundSourceNotifyLocked()
-		if err := ctx.Err(); err != nil {
-			unregisterLocked()
-			m.signalBackgroundSourceLocked()
-			m.backgroundSourceScheduleMu.Unlock()
-			return nil, err
-		}
-		if !m.sourceAccessAllowed() {
-			unregisterLocked()
-			m.signalBackgroundSourceLocked()
-			m.backgroundSourceScheduleMu.Unlock()
-			return nil, errSourceNotReady
-		}
-		now := time.Now()
-		startAt := m.backgroundSourceStartAtLocked(priority)
-		canClaim := !m.backgroundSourceActive && !now.Before(startAt)
-		var starvedAt time.Time
-		switch priority {
-		case backgroundSourceHigh:
-			// High yields to critical waiters and to a starved low head;
-			// otherwise a releasing high holder re-claims before the low
-			// head wakes, and the low lane never gets a turn.
-			if m.backgroundSourceCriticalWaiters > 0 || m.backgroundSourceLowHeadStarvedLocked(now) {
-				canClaim = false
-			}
-		case backgroundSourceLow:
-			head := len(m.backgroundSourceLowQueue) > 0 && m.backgroundSourceLowQueue[0] == ticket
-			starvedAt = enqueued.Add(backgroundSourceLowStarvation)
-			starved := head && !now.Before(starvedAt)
-			if !head || m.backgroundSourceCriticalWaiters > 0 || (m.backgroundSourceHighWaiters > 0 && !starved) {
-				canClaim = false
-			}
-		}
-		if canClaim {
-			m.backgroundSourceActive = true
-			unregisterLocked()
-			m.backgroundSourceLastStart.Store(now.UnixNano())
-			m.backgroundSourceStarts.Add(1)
-			m.signalBackgroundSourceLocked()
-			m.backgroundSourceScheduleMu.Unlock()
-
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					m.backgroundSourceScheduleMu.Lock()
-					m.backgroundSourceActive = false
-					m.signalBackgroundSourceLocked()
-					m.backgroundSourceScheduleMu.Unlock()
-				})
-			}, nil
-		}
-		notify := m.backgroundSourceNotify
-		wait := time.Until(startAt)
-		// A high waiter re-checks when the low head turns starved.
-		if priority == backgroundSourceHigh && len(m.backgroundSourceLowSince) > 0 {
-			if until := m.backgroundSourceLowSince[0].Add(backgroundSourceLowStarvation).Sub(now); until > 0 && (wait <= 0 || until < wait) {
-				wait = until
-			}
-		}
-		// A low head blocked only by high waiters re-checks when it turns
-		// starved, even if no release happens to wake it.
-		if priority == backgroundSourceLow && !starvedAt.IsZero() && now.Before(starvedAt) {
-			if untilStarved := starvedAt.Sub(now); wait <= 0 || untilStarved < wait {
-				wait = untilStarved
-			}
-		}
-		m.backgroundSourceScheduleMu.Unlock()
-
-		if err := waitForBackgroundSourceChange(ctx, notify, wait); err != nil {
-			unregister()
-			return nil, err
-		}
-	}
-}
-
-// backgroundSourceLowHeadStarvedLocked reports whether the head of the low
-// queue has waited past backgroundSourceLowStarvation. Caller holds
-// backgroundSourceScheduleMu.
-func (m *Monitor) backgroundSourceLowHeadStarvedLocked(now time.Time) bool {
-	return len(m.backgroundSourceLowSince) > 0 && !now.Before(m.backgroundSourceLowSince[0].Add(backgroundSourceLowStarvation))
+	return sync.OnceFunc(func() { m.releaseSourceSlots(sourceBackgroundSlot) }), nil
 }
 
 func (m *Monitor) backgroundSourceMinStartInterval() time.Duration {
@@ -1177,8 +1042,17 @@ func (m *Monitor) deferBackgroundSourceStart(delay time.Duration) {
 
 func (m *Monitor) backgroundSourceWaiterCounts() (high, low int) {
 	m.backgroundSourceScheduleMu.Lock()
-	high, low = m.backgroundSourceHighWaiters, m.backgroundSourceLowWaiters
-	m.backgroundSourceScheduleMu.Unlock()
+	defer m.backgroundSourceScheduleMu.Unlock()
+	for _, w := range m.sourceAdmissionWaiters {
+		if w.slots&sourceBackgroundSlot != 0 {
+			switch w.priority {
+			case backgroundSourceHigh:
+				high++
+			case backgroundSourceLow:
+				low++
+			}
+		}
+	}
 	return
 }
 
@@ -1219,6 +1093,11 @@ func (m *Monitor) Close() {
 		// orderly close. A stage that misses the deadline keeps the existing
 		// "leave DB/lease open until the process exits" behavior.
 		deadline := time.Now().Add(monitorCloseBudget)
+		m.cancelTokenMeterLocal()
+		if !waitGroupUntil(&m.tokenMeterLifecycle.wg, deadline) {
+			slog.Error("Token 计量任务未按时退出，保留数据库连接等待进程退出")
+			return
+		}
 		billStopCtx, billStopCancel := closeStageContext(deadline, 5*time.Second)
 		billStopped := m.stopPortalBillTasks(billStopCtx)
 		billStopCancel()
@@ -1295,24 +1174,41 @@ func (m *Monitor) Close() {
 		}
 		m.closeQueuedWriteStore()
 		if m.storeDB != nil {
-			if m.tokenReadDB != nil {
-				if db, err := m.tokenReadDB.DB(); err == nil {
-					_ = db.Close()
-				}
-			}
-			if m.tokenDB != nil && m.tokenDB != m.storeDB {
-				if statements, ok := m.tokenDB.ConnPool.(*gorm.PreparedStmtDB); ok {
-					statements.Close()
-				}
-				if db, err := m.tokenDB.DB(); err == nil {
-					_ = db.Close()
-				}
-			}
 			if db, err := m.storeDB.DB(); err == nil {
 				_ = db.Close()
 			}
 		}
+		if !m.startupIntegrityReady.Load() {
+			return
+		}
+		m.writeCleanShutdownMarkers()
 	})
+}
+
+// writeCleanShutdownMarkers runs only after every Monitor writer and SQLite
+// handle is closed. It persists the small clean-shutdown identity proof; full
+// quick_check is an explicit offline maintenance command and never runs on the
+// normal stop/start path.
+func (m *Monitor) writeCleanShutdownMarkers() {
+	markerCtx, markerCancel := context.WithTimeout(context.Background(), storeShutdownIntegrityTimeout)
+	defer markerCancel()
+	paths := []string{m.cfg.StorePath}
+	if factsPath := strings.TrimSpace(m.cfg.UsageFactsStorePath); factsPath != "" && !sameStorePath(factsPath, m.cfg.StorePath) {
+		paths = append(paths, factsPath)
+	}
+	for _, path := range paths {
+		verified := m.storeIntegrityOK.Load()
+		if !sameStorePath(path, m.cfg.StorePath) {
+			verified = m.usageFactsIntegrityOK.Load()
+		}
+		if !verified {
+			slog.Warn("SQLite 未有已验证启动状态，跳过优雅关停证明", "store", filepath.Base(path))
+			continue
+		}
+		if err := writeStartupIntegrityCleanMarker(markerCtx, path); err != nil {
+			slog.Warn("SQLite 无扫描优雅关停证明写入失败，下次启动将拒绝并要求离线完整性维护", "store", filepath.Base(path), "err", err)
+		}
+	}
 }
 
 func (m *Monitor) shutdownSignal() chan struct{} {

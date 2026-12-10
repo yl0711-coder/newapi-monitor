@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -367,6 +368,8 @@ func monthlyGenerationHTTPError(c *gin.Context, err error) {
 		switch failure {
 		case "invalid_request":
 			code, message, status = string(failure), "请求无效，请选择已结束的月份后重试。", http.StatusBadRequest
+		case "member_limit":
+			code, message, status = string(failure), fmt.Sprintf("按需调试仅支持最多 %d 位成员的组织。", simpleOnDemandMaxMembers), http.StatusBadRequest
 		case "state_changed":
 			code, message, status = string(failure), "登录权限或账单状态已变化，请刷新后重试。", http.StatusConflict
 		case "not_prepared":

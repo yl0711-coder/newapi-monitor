@@ -15,6 +15,20 @@ import (
 	monitorpkg "github.com/yl0711-coder/newapi-monitor/monitor"
 )
 
+// Both startups exercise the same pinned migration gate as a Monitor that
+// reopens its existing main and Usage stores after a lost acknowledgement.
+func prepareCollectorRestartStores(t *testing.T, cfg monitorpkg.Settings) {
+	t.Helper()
+	if _, err := monitorpkg.PrepareCompressedMigrationSnapshot(t.Context(), cfg.StorePath, cfg.UsageFactsStorePath, cfg.StoreBackupDir, cfg.StorePath, cfg.UsageFactsStorePath); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cfg.StorePath, cfg.UsageFactsStorePath} {
+		if err := monitorpkg.VerifyStoreIntegrityForMaintenance(t.Context(), path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // This intentionally keeps the legacy node authorization. It tests heartbeat
 // idempotency, not authenticated ECS task identity or source cursor isolation.
 func TestFrozenHeartbeatRealMonitorConflictRetryAndRestart(t *testing.T) {
@@ -119,6 +133,7 @@ func TestFrozenHeartbeatRealMonitorConflictRetryAndRestart(t *testing.T) {
 	}
 	server.Close()
 	m.Close()
+	prepareCollectorRestartStores(t, settings)
 	m, server = startMonitor()
 	c.evidenceSinkURL = server.URL + "/internal/nginx-evidence/v1"
 	if err := deliverEvidenceHeartbeat(ctx, c, now.Add(time.Minute)); err != nil {

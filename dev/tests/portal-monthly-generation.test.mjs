@@ -5,10 +5,11 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../../monitor/portal_monthly_generation_local.js', import.meta.url), 'utf8');
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-function fixture(month = '2026-09', calendar = false) {
+function fixture(month = '2026-09', calendar = false, onDemand = false) {
   const nodes = {}, calls = [], timers = new Map(), intervals = new Map(), docEvents = {}, winEvents = {}, refreshed = [];
   let next = 0, observer;
   const node = id => nodes[id] ||= {style: {display: 'block'}, value: '', disabled: false, textContent: '', events: {}, before() {}, addEventListener(k, fn) { this.events[k] = fn; }};
+  node('panel').querySelector = tag => node(`panel-${tag}`);
   node('monthlyMonth').value = month;
   const document = {hidden: false, createElement: () => node('panel'), addEventListener(k, fn) { docEvents[k] = fn; }};
   const ctx = vm.createContext({document, window: {addEventListener(k, fn) { winEvents[k] = fn; }}, $: node,
@@ -19,7 +20,10 @@ function fixture(month = '2026-09', calendar = false) {
     setInterval(fn, delay) { const id = ++next; intervals.set(id, {fn, delay}); return id; }, clearInterval(id) { intervals.delete(id); },
     fetch(url, options) { return new Promise((resolve, reject) => calls.push({url, options, resolve, reject})); }
   });
-  vm.runInContext(calendar ? source.replace('/*MONTHLY_CALENDAR_ENABLED*/ false', '/*MONTHLY_CALENDAR_ENABLED*/ true') : source, ctx);
+  let script = source;
+  if (calendar) script = script.replace('/*MONTHLY_CALENDAR_ENABLED*/ false', '/*MONTHLY_CALENDAR_ENABLED*/ true');
+  if (onDemand) script = script.replace('/*MONTHLY_ON_DEMAND*/ false', '/*MONTHLY_ON_DEMAND*/ true');
+  vm.runInContext(script, ctx);
   const reply = async (index, state, status = 200, returnedMonth) => {
     const call = calls[index];
     const m = returnedMonth || (call.options.body ? JSON.parse(call.options.body).month : new URL(call.url, 'http://local').searchParams.get('month'));
@@ -28,6 +32,23 @@ function fixture(month = '2026-09', calendar = false) {
   const fire = async delay => { const pair = [...timers].find(([, t]) => t.delay === delay); assert.ok(pair, `timer ${delay}`); timers.delete(pair[0]); pair[1].fn(); await flush(); };
   return {nodes, node, calls, timers, intervals, document, docEvents, winEvents, refreshed, reply, fire, observe: () => observer()};
 }
+
+test('on-demand failure allows another explicit single-month attempt without fetching a calendar or posting automatically', async () => {
+  const f = fixture('2026-09', false, true);
+  assert.equal(f.node('panel-strong').textContent, '按需调试月度账单');
+  assert.deepEqual(f.calls.map(c => [c.options.method, c.url]), [['GET', '/api/monthly-statement/generation?month=2026-09']]);
+  await f.reply(0, 'not_requested');
+  f.node('monthlyGenerate').events.click();
+  await f.reply(1, 'processing', 202);
+  await f.fire(5000);
+  await f.reply(2, 'needs_preparation');
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.node('monthlyGenerate').disabled, false);
+  assert.equal(f.calls.filter(c => c.options.method === 'POST').length, 1);
+  f.node('monthlyGenerate').events.click();
+  assert.equal(f.calls[3].options.method, 'POST');
+  assert.deepEqual(JSON.parse(f.calls[3].options.body), {month: '2026-09'});
+});
 
 test('read first; only explicit click posts once; draft readiness never publishes or downloads', async () => {
   const f = fixture(); assert.equal(f.calls.length, 1); assert.equal(f.calls[0].options.method, 'GET');

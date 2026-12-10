@@ -243,63 +243,18 @@ func TestLogChainFaultOurTimeoutGate(t *testing.T) {
 
 // TestLogChainFaultClientGoneUsesRealDistribution 客户断连按实测分布归因。
 //
-// 2026-08-24 实测 708 条 client_gone 的耗时分布：
-//
-//	<5s    342 条(48%) 平均输出 2 tok    → 客户主动取消
-//	5-30s  291 条(41%) 平均输出 35 tok   → 判不了
-//	>=120s   7 条(1%)  平均输出 295 tok  → 疑似上游拖慢
-//
-// 关键：client_gone 平均耗时 13 秒，**并不比正常请求 15 秒长**——
-// 所以"上游拖慢把客户等跑"不是主因，近半数是客户几秒内主动取消。
-func TestLogChainFaultClientGoneUsesRealDistribution(t *testing.T) {
-	tags := []string{logChainClientGoneEndReason}
-	for _, tc := range []struct {
-		name      string
-		useTime   int64
-		frtMs     int64
-		outTokens int64
-		wantFault string
-	}{
-		// —— 上游一字未回（无首字延迟），实测 66 条 ——
-		// 当前产品边界：3 秒内客户在上游来得及响应前取消，按正常客户行为。
-		// 这一条是我最初判反的地方：无首字 + 耗时短指向**下游**，不是上游。
-		{"无首字_2秒断开_客户抢先取消", 2, 0, 0, faultDownstream},
-		{"无首字_3秒断开_仍算抢先取消", 3, 0, 0, faultDownstream},
-		{"无首字_4秒断开_进入异常", 4, 0, 0, faultUpstream},
-		// 超过 3 秒上游仍一字未回。
-		{"无首字_15秒仍无响应_判上游", 15, 0, 0, faultUpstream},
-		{"无首字_60秒仍无响应_判上游", 60, 0, 0, faultUpstream},
-
-		// —— 上游已交付内容，实测 62 条 ——
-		// 有产出就是"上游确实响应过"的最强证据，必须先于首字延迟判定，
-		// 否则会出现"有 300 个 token 却说上游尚未开始返回内容"的自相矛盾依据。
-		{"已交付300token_客户中途走_判下游", 3, 800, 300, faultDownstream},
-		{"已交付少量token_客户中途走_判下游", 20, 1200, 35, faultDownstream},
-
-		// —— 上游开口但零产出 ——
-		// 实测 9 条：首字就要等 5 秒以上，上游慢是明确事实。
-		{"首字延迟8秒且零产出_判上游", 20, 8000, 0, faultUpstream},
-		// 实测 20 条：及时开口后 10 秒以上毫无产出，卡在上游。
-		{"及时开口后停滞15秒_判上游", 17, 2000, 0, faultUpstream},
-		// 实测 12 条：上游刚开口客户就走，来不及归咎上游。
-		{"开口后1秒即走_判下游", 3, 2000, 0, faultDownstream},
-		// 实测 19 条：开口后 2~10 秒断开且零产出，两种解释都通，不猜。
-		{"开口后5秒断开零产出_判不了", 7, 2000, 0, faultUnknown},
+// Elapsed time, a first data frame and usage are not evidence of who cancelled.
+func TestLogChainFaultClientGoneRetainsEvidenceBoundary(t *testing.T) {
+	for _, row := range []LogChainRow{
+		{UseTime: 2}, {UseTime: 3}, {UseTime: 4}, {UseTime: 60},
+		{UseTime: 20, FirstByteMs: 8000}, {UseTime: 17, FirstByteMs: 2000},
+		{UseTime: 3, FirstByteMs: 800, CompletionTokens: 300}, {UseTime: 20, CompletionTokens: 35},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := logChainAttributeFault(LogChainRow{
-				Type: 2, EndReason: logChainClientGoneEndReason,
-				UseTime: tc.useTime, FirstByteMs: tc.frtMs, CompletionTokens: tc.outTokens,
-			}, tags)
-			if got.Fault != tc.wantFault {
-				t.Errorf("耗时 %ds 首字 %dms 产出 %d tok 应判 %s，got=%s（依据: %s）",
-					tc.useTime, tc.frtMs, tc.outTokens, tc.wantFault, got.Fault, got.Why)
-			}
-			// 依据里必须带可复核的数字（耗时或 token 数），否则人无法验证这条推断。
-			if !strings.Contains(got.Why, "秒") && !strings.Contains(got.Why, "token") {
-				t.Errorf("客户断连的依据必须给出可复核的数字: %s", got.Why)
-			}
-		})
+		row.Type, row.EndReason, row.UseTimeKnown = 2, logChainClientGoneEndReason, true
+		f := logChainAttributeFault(row, []string{logChainClientGoneEndReason})
+		if f.Fault != faultUnknown || !strings.Contains(f.Why, "秒") || !strings.Contains(f.Why, "token") {
+			t.Fatalf("row=%+v fault=%+v", row, f)
+		}
 	}
 }
 
@@ -329,21 +284,10 @@ func TestLogChainFaultIsPureFunction(t *testing.T) {
 	}
 }
 
-// TestLogChainFaultStreamAnomalyGoesUpstream 流传输故障归上游，但只给中可信度。
-// end_reason 是 new-api 写下的事实，指向传输层；但也可能是网络中途出问题，
-// 所以不给高可信度，并把原值摆进依据里让人复核。
-func TestLogChainFaultStreamAnomalyGoesUpstream(t *testing.T) {
-	got := logChainAttributeFault(LogChainRow{
-		Type: 2, EndReason: "scanner_error", CompletionTokens: 456,
-	}, []string{"stream"})
-	if got.Fault != faultUpstream {
-		t.Errorf("流故障应判上游，got=%s", got.Fault)
-	}
-	if got.Confidence != faultConfMid {
-		t.Errorf("流故障可信度应为中（也可能是网络问题），got=%s", got.Confidence)
-	}
-	if !strings.Contains(got.Why, "scanner_error") {
-		t.Errorf("依据应含 end_reason 原值供复核: %s", got.Why)
+func TestLogChainFaultBareStreamErrorKeepsOwnerUnknown(t *testing.T) {
+	got := logChainAttributeFault(LogChainRow{Type: 2, EndReason: "scanner_error", CompletionTokens: 456}, []string{"stream"})
+	if got.Fault != faultUnknown || got.Confidence != faultConfNone || !strings.Contains(got.Why, "scanner_error") {
+		t.Fatal(got)
 	}
 }
 
@@ -367,9 +311,9 @@ func TestLogChainHumanFaultReasonHighlightsHighFirstByteWithoutAssigningBlame(t 
 	if got.Fault != faultUnknown {
 		t.Fatalf("首字延迟不能单独定责，got fault=%s", got.Fault)
 	}
-	if !strings.Contains(got.Reason, "等了 8 秒") ||
-		!strings.Contains(got.Reason, "没有交付回答") ||
-		!strings.Contains(got.Reason, "没有发生扣费") ||
+	if !strings.Contains(got.Reason, "首字耗时（NewAPI FRT）8 秒") ||
+		!strings.Contains(got.Reason, "零输出") ||
+		!strings.Contains(got.Reason, "无计费记录") ||
 		!strings.Contains(got.Reason, "缺少入口或上游流日志") {
 		t.Fatalf("高首字延迟应说明已知事实和缺失证据，reason=%q", got.Reason)
 	}
@@ -379,7 +323,7 @@ func TestLogChainHumanFaultReasonHighlightsHighFirstByteWithoutAssigningBlame(t 
 		AnomalyTags: []string{"undelivered_unbilled"},
 	}
 	shortFault := logChainAttributeFaultWithEvidence(short, short.AnomalyTags)
-	if strings.Contains(shortFault.Reason, "首字延迟") {
+	if strings.Contains(shortFault.Reason, "NewAPI FRT") {
 		t.Fatalf("低于阈值不应给出高首字延迟提示: %q", shortFault.Reason)
 	}
 }

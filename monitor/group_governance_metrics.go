@@ -9,10 +9,25 @@ import (
 	"time"
 )
 
+func ggErrorReasonMetadataValid(r ggErrorReason) bool {
+	if r.RuleID == logChainUnifiedDirectRuleID && r.RuleVersion != logChainUnifiedRuleVersion {
+		return false
+	}
+	if r.FaultClass == "" && r.EvidenceLevel == "" && r.ResponsibilityCode == "" && r.RuleVersion == "" && len(r.Missing) == 0 {
+		// Older current-version fixtures and retained rows can still be read. A
+		// newly written projection always carries the complete metadata below.
+		return true
+	}
+	return r.FaultClass.Valid() && r.EvidenceLevel.Valid() &&
+		IncidentResponsibility(r.ResponsibilityCode).Valid() && r.RuleVersion == logChainUnifiedRuleVersion
+}
+
 // Every threshold and resource bound for this rule revision is defined here.
 // Changes require a version bump so persisted hit history cannot mix policies.
 type ggPolicy struct {
 	Version                                                                         string `json:"version"`
+	ErrorVersion                                                                    int    `json:"error_projection_version"`
+	FRTRuleVersion                                                                  string `json:"frt_rule_version,omitempty"`
 	WindowMinutes, ExpandedMinutes, BaselineMinutes, MinSamples, PercentileChannels int
 	FRTAttention, FRTSevere, Pressure, GroupSlow, RecoveryRatio                     float64
 	FaultDelta, RecoveryFaultDelta                                                  float64
@@ -23,7 +38,7 @@ type ggPolicy struct {
 
 func groupGovernancePolicy() ggPolicy {
 	return ggPolicy{
-		Version: "gg-realtime-2026-11-11.2", WindowMinutes: 15, ExpandedMinutes: 30, BaselineMinutes: 30, MinSamples: 20, PercentileChannels: 5,
+		Version: "gg-realtime-2026-11-13.2", ErrorVersion: groupGovernanceErrorVersion, FRTRuleVersion: ggFRTRuleVersion, WindowMinutes: 15, ExpandedMinutes: 30, BaselineMinutes: 30, MinSamples: 20, PercentileChannels: 5,
 		FRTAttention: 1.3, FRTSevere: 1.5, Pressure: 1.5, GroupSlow: 1.5, RecoveryRatio: 1.2, FaultDelta: 5, RecoveryFaultDelta: 2,
 		MinErrors: 3, HitMinutes: 3, HitRequired: 2, RecoveryMinutes: 3, MinSlowShare: 20, CapacityReserve: 0.8, StaleSeconds: 180, PollSeconds: 30,
 	}
@@ -33,28 +48,36 @@ const groupGovernanceMaxMinuteRows = 60000
 const groupGovernanceReadBudget = 6 * time.Second
 
 type ggPoint struct {
-	At       int64    `json:"at"`
-	Requests int64    `json:"requests"`
-	Success  int64    `json:"success"`
-	MeanMs   *float64 `json:"mean_ms"`
-	Observed int64    `json:"observed"`
-	SumMs    int64    `json:"sum_ms"`
-	Errors   int64    `json:"errors"`
-	Pending  int64    `json:"pending"`
-	Complete bool     `json:"complete"`
+	At       int64         `json:"at"`
+	Requests int64         `json:"requests"`
+	Success  int64         `json:"success"`
+	MeanMs   *float64      `json:"mean_ms"`
+	Observed int64         `json:"observed"`
+	SumMs    int64         `json:"sum_ms"`
+	Errors   int64         `json:"errors"`
+	Pending  int64         `json:"pending"`
+	Complete bool          `json:"complete"`
+	Buckets  *ggFRTBuckets `json:"h,omitempty"`
 }
 type ggComparison struct {
-	Count          int      `json:"count"`
-	Method         string   `json:"method"`
-	P50            *float64 `json:"p50_ms"`
-	P80            *float64 `json:"p80_ms"`
-	P90            *float64 `json:"p90_ms"`
-	PeerMedian     *float64 `json:"other_channel_median_ms"`
-	Position       int      `json:"position"`
-	AboveMedianPct *float64 `json:"above_median_pct"`
+	Count                              int      `json:"count"`
+	Method                             string   `json:"method"`
+	P50                                *float64 `json:"p50_ms"`
+	P80                                *float64 `json:"p80_ms"`
+	P90                                *float64 `json:"p90_ms"`
+	PeerMedian                         *float64 `json:"other_channel_median_ms"`
+	Position                           int      `json:"position"`
+	AboveMedianPct                     *float64 `json:"above_median_pct"`
+	MedianP50Ms                        *float64 `json:"channel_p50_median_ms,omitempty"`
+	P80OfP50Ms                         *float64 `json:"channel_p50_p80_ms,omitempty"`
+	P90OfP50Ms                         *float64 `json:"channel_p50_p90_ms,omitempty"`
+	medianFRT, p80FRT, p90FRT, peerFRT ggFRTRange
+	meanReference                      *float64
 }
 type ggBaseline struct {
 	MeanMs          *float64 `json:"mean_ms"`
+	P50Ms           *float64 `json:"p50_ms,omitempty"`
+	P50Open         bool     `json:"p50_open,omitempty"`
 	RPM             *float64 `json:"rpm"`
 	PeakRPM         *float64 `json:"peak_rpm"`
 	Minutes         int      `json:"minutes"`
@@ -64,6 +87,7 @@ type ggBaseline struct {
 	Source          string   `json:"source"`
 	FreezeReason    string   `json:"freeze_reason,omitempty"`
 	ResumeCondition string   `json:"resume_condition,omitempty"`
+	frtRange        ggFRTRange
 }
 type ggFailureRun struct {
 	From     int64  `json:"from_ts"`
@@ -72,71 +96,74 @@ type ggFailureRun struct {
 	RuleID   string `json:"rule_id"`
 }
 type ggMetrics struct {
-	Key                  string          `json:"key"`
-	Group                string          `json:"group"`
-	ChannelID            int             `json:"channel_id"`
-	ChannelName          string          `json:"channel_name"`
-	ChannelStatus        int             `json:"channel_status"`
-	Model                string          `json:"model"`
-	From                 int64           `json:"from_ts"`
-	To                   int64           `json:"to_ts"`
-	WindowMinutes        int             `json:"window_minutes"`
-	WindowReason         string          `json:"window_reason,omitempty"`
-	Status               string          `json:"status"`
-	FRT                  ModelFRTMetrics `json:"frt"`
-	Over5s               *int64          `json:"over_5s"`
-	Over10s              *int64          `json:"over_10s"`
-	Over5sPct            *float64        `json:"over_5s_pct"`
-	Over10sPct           *float64        `json:"over_10s_pct"`
-	Comparison           ggComparison    `json:"comparison"`
-	Baseline             ggBaseline      `json:"baseline"`
-	FRTChangePct         *float64        `json:"frt_change_pct"`
-	Requests             int64           `json:"requests"`
-	Success              int64           `json:"success"`
-	Errors               int64           `json:"attributed_errors"`
-	Pending              int64           `json:"pending_errors"`
-	KnownOther           int64           `json:"other_errors"`
-	FaultRate            *float64        `json:"fault_rate_pct"`
-	FaultP50             *float64        `json:"fault_p50_pct"`
-	FaultP90             *float64        `json:"fault_p90_pct"`
-	FaultPeers           int             `json:"fault_peers"`
-	Reasons              []ggErrorReason `json:"error_reasons"`
-	RPM                  float64         `json:"rpm"`
-	PeakRPM              int64           `json:"peak_rpm"`
-	GrowthPct            *float64        `json:"growth_pct"`
-	SharePct             *float64        `json:"share_pct"`
-	Trend                []ggPoint       `json:"trend"`
-	Rules                []ggRuleResult  `json:"rules"`
-	Actions              []string        `json:"actions"`
-	Alternatives         []ggAlternative `json:"alternatives"`
-	Checks               []string        `json:"checks"`
-	Missing              []string        `json:"missing"`
-	RequestsComplete     bool            `json:"requests_complete"`
-	ErrorsComplete       bool            `json:"errors_complete"`
-	FRTThrough           int64           `json:"frt_through_ts"`
-	RequestsThrough      int64           `json:"requests_through_ts"`
-	ErrorsThrough        int64           `json:"errors_through_ts"`
-	ErrorCapturedAt      int64           `json:"error_captured_at"`
-	ConfigAt             int64           `json:"config_at"`
-	ConfigCurrent        bool            `json:"config_current"`
-	Stale                bool            `json:"stale"`
-	LongTail             bool            `json:"long_tail"`
-	GroupSlow            bool            `json:"group_slow"`
-	SharedFailure        bool            `json:"shared_failure"`
-	Unavailable          bool            `json:"unavailable"`
-	FailureRun           ggFailureRun    `json:"failure_run"`
-	CapacityLimited      bool            `json:"capacity_limited"`
-	Decision             ggDecision      `json:"decision"`
-	Quality              string          `json:"quality"`
-	FRTSourceComplete    bool            `json:"frt_source_complete"`
-	frtAggregate         modelFRTAggregate
-	groupMean, groupBase *float64
-	minutes              []ggPoint
-	normal               []ggPoint
-	channel              ChannelSnap
-	windowMetrics        []*ggMetrics // Shared, local-only comparison populations for both windows.
+	Key                      string          `json:"key"`
+	Group                    string          `json:"group"`
+	ChannelID                int             `json:"channel_id"`
+	ChannelName              string          `json:"channel_name"`
+	ChannelStatus            int             `json:"channel_status"`
+	Model                    string          `json:"model"`
+	From                     int64           `json:"from_ts"`
+	To                       int64           `json:"to_ts"`
+	WindowMinutes            int             `json:"window_minutes"`
+	WindowReason             string          `json:"window_reason,omitempty"`
+	Status                   string          `json:"status"`
+	FRT                      ModelFRTMetrics `json:"frt"`
+	Over5s                   *int64          `json:"over_5s"`
+	Over10s                  *int64          `json:"over_10s"`
+	Over5sPct                *float64        `json:"over_5s_pct"`
+	Over10sPct               *float64        `json:"over_10s_pct"`
+	Comparison               ggComparison    `json:"comparison"`
+	Baseline                 ggBaseline      `json:"baseline"`
+	FRTChangePct             *float64        `json:"frt_change_pct"`
+	Requests                 int64           `json:"requests"`
+	Success                  int64           `json:"success"`
+	Errors                   int64           `json:"attributed_errors"`
+	Pending                  int64           `json:"pending_errors"`
+	ScopeConflicts           int64           `json:"attempt_scope_conflicts,omitempty"`
+	conflictMinutes          map[string]int64
+	KnownOther               int64           `json:"other_errors"`
+	FaultRate                *float64        `json:"fault_rate_pct"`
+	FaultP50                 *float64        `json:"fault_p50_pct"`
+	FaultP90                 *float64        `json:"fault_p90_pct"`
+	FaultPeers               int             `json:"fault_peers"`
+	Reasons                  []ggErrorReason `json:"error_reasons"`
+	RPM                      float64         `json:"rpm"`
+	PeakRPM                  int64           `json:"peak_rpm"`
+	GrowthPct                *float64        `json:"growth_pct"`
+	SharePct                 *float64        `json:"share_pct"`
+	Trend                    []ggPoint       `json:"trend"`
+	Rules                    []ggRuleResult  `json:"rules"`
+	Actions                  []string        `json:"actions"`
+	Alternatives             []ggAlternative `json:"alternatives"`
+	Checks                   []string        `json:"checks"`
+	Missing                  []string        `json:"missing"`
+	RequestsComplete         bool            `json:"requests_complete"`
+	ErrorsComplete           bool            `json:"errors_complete"`
+	FRTThrough               int64           `json:"frt_through_ts"`
+	RequestsThrough          int64           `json:"requests_through_ts"`
+	ErrorsThrough            int64           `json:"errors_through_ts"`
+	ErrorCapturedAt          int64           `json:"error_captured_at"`
+	ConfigAt                 int64           `json:"config_at"`
+	ConfigCurrent            bool            `json:"config_current"`
+	Stale                    bool            `json:"stale"`
+	LongTail                 bool            `json:"long_tail"`
+	GroupSlow                bool            `json:"group_slow"`
+	SharedFailure            bool            `json:"shared_failure"`
+	Unavailable              bool            `json:"unavailable"`
+	FailureRun               ggFailureRun    `json:"failure_run"`
+	CapacityLimited          bool            `json:"capacity_limited"`
+	Decision                 ggDecision      `json:"decision"`
+	Quality                  string          `json:"quality"`
+	FRTSourceComplete        bool            `json:"frt_source_complete"`
+	frtAggregate             modelFRTAggregate
+	groupP50, groupNormalP50 ggFRTRange
+	minutes                  []ggPoint
+	normal                   []ggPoint
+	channel                  ChannelSnap
+	windowMetrics            []*ggMetrics // Shared, local-only comparison populations for both windows.
 }
 type ggRealtimeReport struct {
+	ConflictWindows   []ggConflictWindow `json:"attempt_conflict_windows,omitempty"`
 	RequestsComplete  bool               `json:"requests_complete"`
 	Version           string             `json:"rule_version"`
 	Policy            ggPolicy           `json:"policy"`
@@ -158,6 +185,15 @@ type ggRealtimeReport struct {
 	ConfigReady       bool               `json:"config_ready"`
 	ChannelMaxAge     int64              `json:"channel_max_age_seconds"`
 	comparisonMetrics []*ggMetrics
+}
+
+// Channel pending counts overlap when the source identifies several scopes
+// for one attempt. These whole-window totals count each such attempt once.
+type ggConflictWindow struct {
+	Minutes   int   `json:"window_minutes"`
+	Requests  int64 `json:"requests"`
+	Pending   int64 `json:"pending_errors"`
+	Conflicts int64 `json:"unique_scope_conflicts"`
 }
 type ggWindowCoverage struct {
 	requests, frt bool
@@ -205,7 +241,7 @@ func (m *Monitor) readGroupGovernanceMetrics(ctx context.Context, now time.Time)
 		return r, errModelFRTLimit
 	}
 	var errors []GroupGovernanceErrorMinute
-	if err = m.storeDB.WithContext(ctx).Where("bucket_ts>=? AND bucket_ts<?", start, end).Limit(groupGovernanceMaxMinuteRows + 1).Find(&errors).Error; err != nil {
+	if err = m.storeDB.WithContext(ctx).Where("bucket_ts>=? AND bucket_ts<? AND version=?", start, end, p.ErrorVersion).Limit(groupGovernanceMaxMinuteRows + 1).Find(&errors).Error; err != nil {
 		return r, err
 	}
 	if len(errors) > groupGovernanceMaxMinuteRows {
@@ -253,6 +289,34 @@ func (m *Monitor) readGroupGovernanceMetrics(ctx context.Context, now time.Time)
 	return r, ctx.Err()
 }
 
+func ggWindowPoint(rows []modelFRTRow, at, from int64, coverage map[int]ggWindowCoverage, p ggPolicy, n int) (ggPoint, modelFRTRow, *int64) {
+	var attempts modelFRTRow
+	for _, row := range rows {
+		attempts.Success += row.Success
+		attempts.Anomaly += row.Anomaly
+		attempts.Failed += row.Failed
+	}
+	a := ggAggregate(rows)
+	frt := a.view(true)
+	proof := coverage[n]
+	if at < from {
+		proof = coverage[p.ExpandedMinutes+p.BaselineMinutes]
+		if at >= from-int64(p.BaselineMinutes)*60 {
+			recent := coverage[n+p.BaselineMinutes]
+			proof.requests = proof.requests || recent.requests
+			proof.frt = proof.frt || recent.frt
+		}
+	}
+	point := ggPoint{At: at, Requests: attempts.Success + attempts.Anomaly + attempts.Failed, Success: attempts.Success, MeanMs: frt.MeanMs, Complete: proof.requests}
+	if proof.frt && frt.P50Ms != nil {
+		point.Buckets = ggMinuteFRTBuckets(a.hist)
+	}
+	if frt.MeanMs != nil {
+		point.Observed, point.SumMs = a.sumObserved, a.sumMs
+	}
+	return point, attempts, frt.Observed
+}
+
 func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinute, channels []ChannelSnap, end int64, coverage map[int]ggWindowCoverage, p ggPolicy, n int) []ggMetrics {
 	byKey := map[ggMetricKey][]modelFRTRow{}
 	byChannel := map[int]ChannelSnap{}
@@ -274,19 +338,21 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 	for _, e := range errors {
 		errorMap[ggMinuteKey{ggMetricKey{e.Grp, e.Model, e.ChannelID}, e.BucketTs}] = e
 	}
+	from := end - int64(n)*60
+	historyFrom := end - int64(p.ExpandedMinutes+p.BaselineMinutes)*60
+	attemptReasons := ggWindowAttemptReasons(rows, errors, historyFrom, from, end)
 	result := make([]ggMetrics, 0, len(byKey))
 	for k, rs := range byKey {
 		if len(result) >= modelFRTMaxLeaves {
 			break
 		}
 		proof := coverage[n]
-		from := end - int64(n)*60
 		c := byChannel[k.Channel]
 		v := ggMetrics{Key: ggKey(k), Group: k.Group, Model: k.Model, ChannelID: k.Channel, ChannelName: c.Name, ChannelStatus: c.Status, From: from, To: end, WindowMinutes: n, Status: "pending", ConfigAt: c.UpdatedAt, ConfigCurrent: c.ID > 0 && c.DeletedAt == 0 && ggHasString(splitList(c.Groups), k.Group) && ggHasString(splitList(c.Models), k.Model), channel: c, RequestsComplete: proof.requests, ErrorsComplete: proof.requests, RequestsThrough: proof.through, Missing: []string{}, Checks: []string{}, Actions: []string{}, Rules: []ggRuleResult{}, Alternatives: []ggAlternative{}, Reasons: []ggErrorReason{}}
 		var current []modelFRTRow
-		minuteRows := map[int64]modelFRTRow{}
+		minuteRows := map[int64][]modelFRTRow{}
 		for _, r := range rs {
-			minuteRows[r.BucketTs] = r
+			minuteRows[r.BucketTs] = append(minuteRows[r.BucketTs], r)
 			if r.BucketTs >= from && r.BucketTs < end {
 				current = append(current, r)
 			}
@@ -294,55 +360,44 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 		reasons := map[string]*ggErrorReason{}
 		runKey := ""
 		runIDs := map[string]bool{}
-		for t := end - int64(p.ExpandedMinutes+p.BaselineMinutes)*60; t < end; t += 60 {
-			r := minuteRows[t]
-			agg := ggAggregate([]modelFRTRow{r})
-			fv := agg.view(true)
-			point := ggPoint{At: t, Requests: r.Success + r.Anomaly + r.Failed, Success: r.Success, MeanMs: fv.MeanMs, Observed: r.FRTSumObserved, SumMs: r.FRTSumMs, Complete: coverage[p.ExpandedMinutes+p.BaselineMinutes].requests || (t >= from-int64(p.BaselineMinutes)*60 && coverage[n+p.BaselineMinutes].requests)}
-			if t >= from {
-				point.Complete = proof.requests
-			}
-			e, ok := errorMap[ggMinuteKey{k, t}]
-			complete := ok && e.Version == groupGovernanceErrorVersion && e.Failed == r.Failed && e.Anomaly == r.Anomaly && e.FailedRead == r.Failed && e.AnomalyRead == r.Anomaly
+		for t := historyFrom; t < end; t += 60 {
+			point, r, observed := ggWindowPoint(minuteRows[t], t, from, coverage, p, n)
+			minuteKey := ggMinuteKey{k, t}
+			e := errorMap[minuteKey]
+			minute := attemptReasons[minuteKey]
+			complete := minute != nil && e.Failed == r.Failed && e.Anomaly == r.Anomaly && e.FailedRead == r.Failed && e.AnomalyRead == r.Anomaly
 			// A proven zero error population needs no diagnostic record.
 			if r.Failed+r.Anomaly == 0 {
 				complete = true
 			}
 			var known []ggErrorReason
-			decodeErr := json.Unmarshal([]byte(e.ReasonsJSON), &known)
-			var reasonCount int64
-			validReasons := decodeErr == nil
-			for _, why := range known {
-				if why.Count <= 0 || (why.Attributed && why.Pending) {
-					validReasons = false
-				}
-				reasonCount += why.Count
-			}
-			if reasonCount != e.FailedRead+e.AnomalyRead {
-				validReasons = false
-			}
-			if r.Failed+r.Anomaly > 0 {
-				complete = complete && validReasons
-			}
 			var read int64
-			if validReasons && e.Version == groupGovernanceErrorVersion && e.Failed <= r.Failed && e.Anomaly <= r.Anomaly {
+			var uniqueRead int64
+			if minute != nil {
+				known, read = minute.reasons, minute.read
+				complete = complete && !minute.ambiguousScope
+				v.recordScopeConflicts(t, minute.conflictRefs)
 				for _, why := range known {
-					read += why.Count
+					uniqueRead += why.Count
 					if why.Attributed {
 						point.Errors += why.Count
 					} else if why.Pending {
 						point.Pending += why.Count
+					} else if t >= from {
+						v.KnownOther += why.Count
 					}
 					if t >= from {
-						key := why.RuleID + "\x00" + why.Code + "\x00" + why.Reason + "\x00" + why.Responsibility
+						key := ggErrorReasonKey(why)
 						if reasons[key] == nil {
 							x := why
 							x.Count = 0
+							x.DuplicateRows = 0
 							x.Samples = nil
 							reasons[key] = &x
 						}
 						dest := reasons[key]
 						dest.Count += why.Count
+						dest.DuplicateRows += why.DuplicateRows
 						for _, s := range why.Samples {
 							duplicate := false
 							for _, existing := range dest.Samples {
@@ -365,16 +420,16 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 				// failures even when an earlier minute had successful requests. A
 				// mixed/incomplete minute breaks the proof; sampled errors alone
 				// never establish ordering around an unseen success.
-				if !point.Complete || point.Requests > 0 {
-					if point.Complete && len(known) == 1 && known[0].Attributed && known[0].Unavailable && known[0].Count == point.Requests {
-						why := known[0]
+				distinctAttempts := point.Requests - (read - uniqueRead)
+				if !point.Complete || distinctAttempts > 0 {
+					if why, ok := ggUnavailableMinuteReason(known, distinctAttempts); point.Complete && ok {
 						identity := why.RuleID + "\x00" + why.Code + "\x00" + why.Reason
 						if identity != runKey {
 							v.FailureRun = ggFailureRun{From: t, RuleID: why.RuleID}
 							runIDs = map[string]bool{}
 							runKey = identity
 						}
-						v.FailureRun.Attempts += point.Requests
+						v.FailureRun.Attempts += distinctAttempts
 						for _, s := range why.Samples {
 							if s.RequestID != "" {
 								runIDs[s.RequestID] = true
@@ -385,15 +440,20 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 						v.FailureRun, runKey, runIDs = ggFailureRun{}, "", map[string]bool{}
 					}
 				}
+				point.Buckets = nil // The histogram is control input, not a public trend field.
+				if observed != nil {
+					point.Observed = *observed
+				}
 				v.Trend = append(v.Trend, point)
 				v.Requests += point.Requests
 				v.Success += point.Success
 				v.Errors += point.Errors
 				v.Pending += point.Pending
-				v.KnownOther += r.Failed + r.Anomaly - point.Errors - point.Pending
 				v.PeakRPM = max(v.PeakRPM, point.Requests)
 				v.ErrorsComplete = v.ErrorsComplete && complete
-				v.ErrorCapturedAt = max(v.ErrorCapturedAt, e.CapturedAt)
+				if minute != nil {
+					v.ErrorCapturedAt = max(v.ErrorCapturedAt, e.CapturedAt)
+				}
 			}
 		}
 		a := ggAggregate(current)
@@ -415,6 +475,7 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 			v.Over10sPct = &pct10
 		}
 		v.RPM = float64(v.Requests) / float64(n)
+		v.ScopeConflicts = int64(len(v.conflictMinutes))
 		if v.ErrorsComplete && v.Requests > 0 {
 			rate := float64(v.Errors) * 100 / float64(v.Requests)
 			v.FaultRate = &rate
@@ -431,11 +492,13 @@ func ggBuildWindowMetrics(rows []modelFRTRow, errors []GroupGovernanceErrorMinut
 		if !v.RequestsComplete {
 			v.Missing = append(v.Missing, "请求分钟覆盖不完整：窗口数值仅代表已采集尝试")
 		}
-		if !v.ErrorsComplete {
+		if v.ScopeConflicts > 0 {
+			v.Missing = append(v.Missing, "同一请求尝试记录在多个渠道、分组或模型下，归属待核对，渠道故障率不可计算")
+		} else if !v.ErrorsComplete {
 			v.Missing = append(v.Missing, "错误归责未完整：增量采集补取 logs.content/other；已发现错误保留，故障率不计算")
 		}
-		if v.FRT.MeanMs == nil {
-			v.Missing = append(v.Missing, ggFRTMissing(v.FRT.MeanUnavailableReason))
+		if v.FRT.P50Ms == nil {
+			v.Missing = append(v.Missing, ggFRTMissing(v.FRT.UnavailableReason))
 		}
 		if !proof.frt {
 			v.Missing = append(v.Missing, "FRT 分钟覆盖尚未完整")
