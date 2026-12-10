@@ -28,9 +28,11 @@ import (
 
 const (
 	storeIntegrityTimeout = 60 * time.Second
-	// Startup only reads the small, durable proof and migration control plane.
-	// Full quick_check belongs to the explicit offline maintenance command.
-	storeStartupIntegrityTimeout  = 30 * time.Second
+	// Ordinary restarts (no release-window proof) quick_check both stores
+	// within this budget. Production took 23 s (main) and 35 s (usage facts)
+	// during the 2026-12-09 release; 30 s would turn any unplanned restart
+	// into a restart loop. Keep the previously proven 3 minutes.
+	storeStartupIntegrityTimeout  = 3 * time.Minute
 	storeShutdownIntegrityTimeout = 5 * time.Second
 	// Offline maintenance is an explicit operator action. It has a separate
 	// budget from startup so a multi-GiB SQLite check cannot make ordinary

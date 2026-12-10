@@ -70,10 +70,14 @@ var ggLegacyCopyEvery = 30 * time.Minute
 
 const ggPublicationMaxBytes = 16 << 20
 
-// ggCheckPublicationBound caps the combined report and control payload.
+// ggCheckPublicationBound bounds each part on its own, exactly as
+// ggUnpackPublication reads it (also in v1.18.76/77 binaries, so a rollback can
+// read this row). The old combined check rejected every pass once
+// report+control together passed 16 MiB although each part was still readable
+// (2026-12-03).
 func ggCheckPublicationBound(report, control []byte) error {
-	if len(report)+len(control) > ggPublicationMaxBytes {
-		return fmt.Errorf("governance publication exceeds 16 MiB bound (report=%d bytes, control=%d bytes)", len(report), len(control))
+	if len(report) > ggPublicationMaxBytes || len(control) > ggPublicationMaxBytes {
+		return fmt.Errorf("governance publication write: report %d bytes, control %d bytes; a part exceeds 16 MiB bound", len(report), len(control))
 	}
 	return nil
 }

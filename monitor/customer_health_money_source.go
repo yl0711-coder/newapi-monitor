@@ -17,6 +17,11 @@ const (
 	customerMoneyDays       = 14
 	customerMoneyBatch      = 32
 	customerBalanceInterval = int64(300)
+	// A completed day is re-read from the replica one hour slice at a time.
+	// Re-checking each day every 5 minutes kept a source query running on
+	// every 5-second turn (14 days x every member batch, around the clock);
+	// hourly keeps the same repair coverage at a twelfth of the replica load.
+	customerMoneyRepairInterval = int64(3600)
 	// Older sums could retain replaced source groups or miss a refund while
 	// a member was off the roster. Rebuild them with the bounded money worker.
 	customerMoneyVersion = 200 + stabilityTrafficClassificationVersion
@@ -198,7 +203,7 @@ func (m *Monitor) nextCustomerMoneySlice(ctx context.Context, now time.Time) (cu
  SELECT user_id,day_ts,through_ts,repair_next_ts,(through_ts>=target) AS repair
  FROM work WHERE target>day_ts AND (through_ts<target OR checked_at<=?)
  ORDER BY (through_ts>=target), CASE WHEN through_ts<target THEN age ELSE checked_at END,
- day_ts,through_ts,user_id LIMIT ?`, day, customerMoneyVersion, customerMoneyVersion, target, now.Unix(), now.Unix()-customerBalanceInterval, customerMoneyBatch).Scan(&pending).Error
+ day_ts,through_ts,user_id LIMIT ?`, day, customerMoneyVersion, customerMoneyVersion, target, now.Unix(), now.Unix()-customerMoneyRepairInterval, customerMoneyBatch).Scan(&pending).Error
 	if err != nil || len(pending) == 0 {
 		return customerMoneySlice{}, err
 	}
@@ -219,9 +224,16 @@ func (m *Monitor) nextCustomerMoneySlice(ctx context.Context, now time.Time) (cu
 func (m *Monitor) readCustomerMoneySource(ctx context.Context, slice customerMoneySlice) ([]CustomerHealthMoneyBucket, error) {
 	in, args := usageIn("user_id", slice.ids)
 	args = append([]any{slice.from, slice.to}, args...)
+	// Same index as the portal member sums over user_id IN (...): without the
+	// hint the optimizer may walk (created_at, type) and read every site-wide
+	// row of the hour for at most 32 members.
+	source := "logs"
+	if m.usageLogsMySQL() {
+		source = "logs FORCE INDEX (idx_user_created_type)"
+	}
 	rows, err := m.prodDB.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(1800) */ user_id,created_at-created_at%900 AS bucket,
  COALESCE(SUM(CASE WHEN type=2 THEN quota END),0),COALESCE(SUM(CASE WHEN type=6 THEN quota END),0),COUNT(*)-COUNT(quota)
- FROM logs WHERE created_at>=? AND created_at<? AND type IN (2,6) AND `+in+" AND NOT ("+channelTestLogPredicateSQL()+") GROUP BY user_id,bucket", args...)
+ FROM `+source+` WHERE created_at>=? AND created_at<? AND type IN (2,6) AND `+in+" AND NOT ("+channelTestLogPredicateSQL()+") GROUP BY user_id,bucket", args...)
 	if err != nil {
 		return nil, err
 	}
