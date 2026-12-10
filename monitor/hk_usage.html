@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>香港站用量 · Monitor</title>
+<style>
+ :root{color-scheme:dark;--bg:#101218;--panel:#1a1d26;--text:#e3e8f0;--hint:#9facbf;--border:#303443;--active:#766df8;--warm:#f2ce8a}
+ *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}
+ main{max-width:1500px;margin:auto;padding:22px clamp(14px,3vw,36px)} nav,form{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+ nav a,nav span,button{display:inline-block;border:1px solid var(--border);border-radius:8px;padding:7px 13px}
+ a{color:#c3baff;text-decoration:none} nav span{border-color:var(--active);background:#262346} h1{font-size:26px;margin-bottom:4px}
+ p{color:var(--hint);margin:6px 0 12px}.panel{margin:16px 0;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+ label{display:inline-grid;gap:4px;color:var(--hint)} input,select,button{font:inherit;color:var(--text);background:#13161e;border:1px solid var(--border);border-radius:8px;padding:7px 10px}
+ button{align-self:end;background:#5149c7;cursor:pointer}.scroll{overflow-x:auto} table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+ th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--border)} th:first-child,td:first-child{text-align:left} th{color:var(--hint);background:#222632}
+ td:nth-child(2){color:var(--hint)} td:nth-child(3){color:var(--warm)} .baseline td{color:var(--hint);background:#171922}.warn{color:var(--warm)}
+</style>
+</head>
+<body>
+<main>
+  <nav aria-label="站点切换"><a href="/#tab=usage">主站用量</a><span aria-current="page">香港站用量</span></nav>
+  <h1>香港站用量分析</h1>
+  <p>香港站独立统计 · 北京时间 · 只看所选日期已结束的小时。</p>
+  <form action="/usage/sites/hk" method="get" class="panel">
+    <label>查看日期<input type="date" name="date" value="{{.Date}}" required></label>
+    <label>对比基准<select name="baseline">
+      <option value="previous" {{if eq .Baseline "previous"}}selected{{end}}>前一天同时段</option>
+      <option value="week" {{if eq .Baseline "week"}}selected{{end}}>上周同一天、同时段</option>
+      <option value="none" {{if eq .Baseline "none"}}selected{{end}}>不对比</option>
+    </select></label>
+    <button type="submit">查询</button>
+  </form>
+  {{if .Sync}}<p class="{{if .SyncWarn}}warn{{end}}" role="status">{{.Sync}}</p>{{end}}
+  {{if .Message}}<p class="panel warn" role="status">{{.Message}}</p>{{else}}
+  <div class="panel">
+    <p>统计 {{.Date}} 00:00 → {{.End}}（结束不含）{{if .HaveComparison}} · 对照日期 {{.BaselineDate}}{{end}}</p>
+    <p class="warn">仅展示已导入的记录，尚未核实小时覆盖；「未取得」不代表零用量。峰值 RPM/TPM 只统计已记录的消费请求，不含失败尝试。</p>
+    <div class="scroll"><table aria-label="所选时段汇总">{{template "heading" .}}<tbody>{{template "row" .Today}}</tbody>{{if .HaveComparison}}<tbody class="baseline">{{template "row" .Comparison}}</tbody>{{end}}</table></div>
+  </div>
+  <div class="panel"><h2>每小时用量</h2>
+    <div class="scroll"><table aria-label="每小时用量">{{template "heading" .}}<tbody>
+      {{range .Hours}}{{template "row" .Current}}{{end}}
+    </tbody></table></div>
+    {{if .HaveComparison}}<h3>对照日 {{.BaselineDate}}</h3>
+    <div class="scroll"><table aria-label="对照日每小时用量">{{template "heading" .}}<tbody class="baseline">
+      {{range .Hours}}{{template "row" .Baseline}}{{end}}
+    </tbody></table></div>{{end}}
+  </div>{{end}}
+</main>
+</body>
+</html>
+{{define "heading"}}<thead><tr><th scope="col">时段</th><th scope="col">数据状态</th><th scope="col">消费金额</th><th scope="col">退款金额</th><th scope="col">消费请求</th><th scope="col">退款笔数</th><th scope="col">输入 Tokens</th><th scope="col">输出 Tokens</th><th scope="col">峰值用量 RPM</th><th scope="col">峰值用量 TPM</th><th scope="col">缓存读 Tokens</th><th scope="col">缓存写 Tokens</th></tr></thead>{{end}}
+{{define "row"}}<tr><th scope="row">{{.Label}}</th><td>{{.Status}}</td><td>{{.Amount}}</td><td>{{.Refund}}</td><td>{{.Requests}}</td><td>{{.RefundCount}}</td><td>{{.Input}}</td><td>{{.Output}}</td><td>{{.PeakRPM}}</td><td>{{.PeakTPM}}</td><td>{{.CacheRead}}</td><td>{{.CacheWrite}}</td></tr>{{end}}
