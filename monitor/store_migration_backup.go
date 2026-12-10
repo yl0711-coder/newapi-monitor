@@ -1268,21 +1268,9 @@ func verifyPreMigrationSnapshotMode(ctx context.Context, snapshotDir, pinnedMani
 			}
 			continue
 		}
-		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
 		if verifyFiles {
-			var fileHash string
-			var size int64
-			var err error
-			if pinnedManifestHash == "" {
-				fileHash, size, err = verifySQLiteSnapshotFile(ctx, path, inventory)
-			} else {
-				fileHash, size, err = verifyPinnedSQLiteSnapshotBytes(ctx, path)
-			}
-			if err != nil {
+			if err := verifyPreMigrationSnapshotMember(ctx, path, store, pinnedManifestHash != ""); err != nil {
 				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照验证失败: %w", store.Role, err)
-			}
-			if size != store.SizeBytes || fileHash != store.FileSHA256 {
-				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照文件哈希/大小与 manifest 不一致", store.Role)
 			}
 		} else {
 			info, err := os.Lstat(path)

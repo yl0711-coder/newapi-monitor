@@ -11,6 +11,20 @@ import (
 	"testing"
 )
 
+var tokenMeterTestTables = []string{
+	"token_meter_audits",
+	"token_meter_eval_cases",
+	"token_meter_events",
+	"token_meter_exports",
+	"token_meter_findings",
+	"token_meter_notices",
+	"token_meter_observation_counts",
+	"token_meter_observations",
+	"token_meter_references",
+	"token_meter_report_clock",
+	"token_meter_states",
+}
+
 func TestTokenMeterMainMigrationAtomic(t *testing.T) {
 	m := newTestMonitor(t)
 	db := m.storeDB
@@ -128,9 +142,8 @@ func TestTokenMeterMainStoreRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectedTables := []string{"token_meter_audits", "token_meter_eval_cases", "token_meter_events", "token_meter_exports", "token_meter_findings", "token_meter_notices", "token_meter_observation_counts", "token_meter_observations", "token_meter_references", "token_meter_report_clock", "token_meter_states"}
 	for _, store := range manifest.Stores {
-		for _, key := range expectedTables {
+		for _, key := range tokenMeterTestTables {
 			if _, ok := store.TableRows[key]; ok {
 				t.Fatalf("input %s already had %s", store.Role, key)
 			}
@@ -213,7 +226,7 @@ func TestTokenMeterMainStoreRestart(t *testing.T) {
 		if err := db.Raw("SELECT name FROM main.sqlite_schema WHERE type='table' AND name GLOB 'token_meter_*' ORDER BY name").Scan(&actual).Error; err != nil {
 			t.Fatal(err)
 		}
-		if store.Role == "main" && !reflect.DeepEqual(actual, expectedTables) || store.Role == "facts" && len(actual) != 0 {
+		if store.Role == "main" && !reflect.DeepEqual(actual, tokenMeterTestTables) || store.Role == "facts" && len(actual) != 0 {
 			t.Fatalf("wrong table ownership %s: %v", store.Role, actual)
 		}
 		var moneyTables []string

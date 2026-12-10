@@ -222,6 +222,7 @@ func (m *Monitor) investigationResponse(result logChainInvestigationResult) logC
 	redact := logChainInvestigationRedactor(result)
 	result.RequestDiagnoses = m.logChainRequestDiagnoses(result.Requests, redact)
 	if result.SchemaVersion != observability.SchemaVersion {
+		result.Evidence = logChainPublicInvestigationEvidence(result.Evidence, redact)
 		return result
 	}
 	result.Summary.Diagnosis = logChainSafeDiagnosis(result.Summary.Diagnosis, redact)

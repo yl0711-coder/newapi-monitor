@@ -35,9 +35,9 @@ const userTrafficClassificationVersion = trafficclass.Current
 const stabilityTrafficClassificationVersion = trafficclass.DeliveryCurrent
 
 var (
-	currentMetricTrafficFilter = fmt.Sprintf(" AND metric_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
-	currentTokenTrafficFilter  = fmt.Sprintf(" AND token_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
-	currentHourTrafficFilter   = fmt.Sprintf(" AND hour_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentMetricTrafficFilter = fmt.Sprintf(" AND +metric_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentTokenTrafficFilter  = fmt.Sprintf(" AND +token_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
+	currentHourTrafficFilter   = fmt.Sprintf(" AND +hour_samples.traffic_class_version = %d", stabilityTrafficClassificationVersion)
 )
 
 // warnReadErr:读路径统一 fail-open——出错按"无数据"返回,页面显示空而不中断监控;
@@ -2163,7 +2163,7 @@ func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
 		query += ` AND bucket_ts < ?`
 		args = append(args, toTs)
 	}
-	query += ` AND traffic_class_version = ?
+	query += ` AND +traffic_class_version = ?
 		GROUP BY hour_ts
 		ON CONFLICT(hour_ts) DO UPDATE SET
 		  success=excluded.success, anomaly=excluded.anomaly, failed=excluded.failed,
@@ -2312,7 +2312,7 @@ func (m *Monitor) storeCompareE(nowUnix int64) (CompareStat, error) {
 
 func (m *Monitor) storeFreshness() (lastBucket int64) {
 	var v struct{ M int64 }
-	warnReadErr("storeFreshness", m.storeDB.Raw(`SELECT COALESCE(MAX(bucket_ts),0) AS m FROM metric_samples WHERE traffic_class_version = ?`, stabilityTrafficClassificationVersion).Scan(&v))
+	warnReadErr("storeFreshness", m.storeDB.Raw(`SELECT COALESCE(MAX(bucket_ts),0) AS m FROM metric_samples WHERE +traffic_class_version = ?`, stabilityTrafficClassificationVersion).Scan(&v))
 	return v.M
 }
 

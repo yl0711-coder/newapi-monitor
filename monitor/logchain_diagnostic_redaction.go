@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -181,6 +182,20 @@ func logChainSafeDiagnosis(d *LogChainDiagnosis, redact func(string) string) *Lo
 		m.Reason, m.RecordAt, m.AvailableFrom = redact(m.Reason), redact(m.RecordAt), redact(m.AvailableFrom)
 	}
 	return &out
+}
+
+// The task retains original evidence for retries and request association. Only
+// the diagnostic copy embedded in an HTTP response is projected here.
+func logChainPublicInvestigationEvidence(groups []logChainCloudWatchEvidence, redact func(string) string) []logChainCloudWatchEvidence {
+	view := slices.Clone(groups)
+	for i := range view {
+		rows := slices.Clone(view[i].Evidence)
+		for j := range rows {
+			rows[j].Diagnostic = logChainSafeDiagnosticFacts(rows[j].Diagnostic, redact)
+		}
+		view[i].Evidence = rows
+	}
+	return view
 }
 
 func logChainSafeDiagnosticFacts(f *LogChainDiagnosticFacts, redact func(string) string) *LogChainDiagnosticFacts {

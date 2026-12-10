@@ -447,14 +447,11 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	// Worker evidence keeps its strict label contract. Other sources can
-	// still record a rejection when an optional label is unsafe.
+	// A confirmed pre-route rejection with an invalid model label counts in
+	// the unknown-model bucket. cwBusinessLabel returns an empty label on failure.
 	var ok bool
-	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
-		if out.Source == cwSourceWorkerNewAPI {
-			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
-		}
-		out.Model = ""
+	if out.Model, ok = cwBusinessLabel(model, 128); !ok && out.Source == cwSourceWorkerNewAPI && !cwIsPreRouteClass(out.Category) {
+		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
 	}
 	if out.Group, ok = cwBusinessGroupLabel(group, 64); !ok {
 		if out.Source == cwSourceWorkerNewAPI {

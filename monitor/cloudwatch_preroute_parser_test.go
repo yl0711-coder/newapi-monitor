@@ -283,26 +283,19 @@ func TestCloudWatchPreRouteQuotedModelContextKeepsStrictLabelValidation(t *testi
 	parser := newCloudWatchParserForTest(t, false)
 	prefix := "[ERR] 2026/09/28 - 12:00:00 | 202609281200001234 | user 17 | model "
 	for _, tc := range []struct {
-		name, model, category string
-		wantMalformed         bool
+		name, model, wantModel string
 	}{
-		{name: "balanced outer quotes", model: "'gpt-5'", category: "model_not_found"},
-		{name: "unpaired quote", model: "'gpt-5", wantMalformed: true},
-		{name: "internal quote", model: "gpt-'5", wantMalformed: true},
-		{name: "secret-looking model", model: "'sk-sensitive'", wantMalformed: true},
+		{name: "balanced outer quotes", model: "'gpt-5'", wantModel: "gpt-5"},
+		{name: "unpaired quote", model: "'gpt-5"},
+		{name: "internal quote", model: "gpt-'5"},
+		{name: "secret-looking model", model: "'sk-sensitive'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evidence, err := parser.parse(cloudWatchEvidenceInput{
 				Source: cwSourceWorkerNewAPI, EventID: cwTestEventID(tc.name),
 				TimestampMS: time.Now().UnixMilli(), Message: prefix + tc.model + " does not exist",
 			})
-			if tc.wantMalformed {
-				if err == nil || cwParseErrorKind(err) != cwParseMalformed {
-					t.Fatalf("unsafe model was not rejected: err=%v", err)
-				}
-				return
-			}
-			if err != nil || evidence.Category != tc.category || evidence.Model != "gpt-5" {
+			if err != nil || evidence.Category != "model_not_found" || evidence.Model != tc.wantModel {
 				t.Fatalf("quoted model was not parsed: category=%q model=%q err=%v", evidence.Category, evidence.Model, err)
 			}
 		})
@@ -314,17 +307,18 @@ func TestCloudWatchPreRouteNoChannelRedactedModel(t *testing.T) {
 	const message = "No available channel for model [REDACTED] under group sample"
 	const at = "2026-12-02 12:20:00.001"
 	for _, tc := range []struct {
-		name, message, model, group, wantModel string
-		wantMalformed                          bool
+		name, message, model, group        string
+		wantCategory, wantModel, wantGroup string
+		wantMalformed                      bool
 	}{
-		{name: "unknown model", message: message},
-		{name: "independent model", message: message, model: "model-a", wantModel: "model-a"},
-		{name: "other brackets", message: strings.Replace(message, "[REDACTED]", "[other]", 1), wantMalformed: true},
-		{name: "different case", message: strings.Replace(message, "[REDACTED]", "[redacted]", 1), wantMalformed: true},
-		{name: "quoted marker", message: strings.Replace(message, "[REDACTED]", "'[REDACTED]'", 1), wantMalformed: true},
-		{name: "other category", message: "Model not found: [REDACTED]", wantMalformed: true},
-		{name: "structured marker only", message: "Invalid token", model: "[REDACTED]", wantMalformed: true},
-		{name: "unsafe independent model", message: message, model: "sk-example", wantMalformed: true},
+		{name: "unknown model", message: message, wantCategory: "route_no_channel", wantGroup: "sample"},
+		{name: "independent model", message: message, model: "model-a", wantCategory: "route_no_channel", wantModel: "model-a", wantGroup: "sample"},
+		{name: "other brackets", message: strings.Replace(message, "[REDACTED]", "[other]", 1), wantCategory: "route_no_channel", wantGroup: "sample"},
+		{name: "different case", message: strings.Replace(message, "[REDACTED]", "[redacted]", 1), wantCategory: "route_no_channel", wantGroup: "sample"},
+		{name: "quoted marker", message: strings.Replace(message, "[REDACTED]", "'[REDACTED]'", 1), wantCategory: "route_no_channel", wantGroup: "sample"},
+		{name: "other category", message: "Model not found: [REDACTED]", wantCategory: "model_not_found"},
+		{name: "structured marker only", message: "Invalid token", model: "[REDACTED]", wantCategory: "invalid_token"},
+		{name: "unsafe independent model", message: message, model: "sk-example", wantCategory: "route_no_channel", wantGroup: "sample"},
 		{name: "unsafe independent group", message: message, group: "[masked]", wantMalformed: true},
 		{name: "unsafe message group", message: strings.Replace(message, "group sample", "group [masked]", 1), wantMalformed: true},
 	} {
@@ -347,7 +341,7 @@ func TestCloudWatchPreRouteNoChannelRedactedModel(t *testing.T) {
 				t.Fatalf("expected one parsed event: parsed=%d failed=%d", batch.Parsed, batch.ParseFailed)
 			}
 			event := batch.Evidence[0]
-			if event.Category != "route_no_channel" || event.Model != tc.wantModel || event.Group != "sample" || event.EventRef == "" {
+			if event.Category != tc.wantCategory || event.Model != tc.wantModel || event.Group != tc.wantGroup || event.EventRef == "" {
 				t.Fatalf("wrong rejection: category=%q model=%q group=%q ref=%q", event.Category, event.Model, event.Group, event.EventRef)
 			}
 		})

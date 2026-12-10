@@ -152,7 +152,21 @@ func TestAsyncInvestigationReturnsAllSourceStatesAndRedactedTimeline(t *testing.
 	if len(result.Timeline) < 2 || result.Cost.Queries < 2 {
 		t.Fatalf("timeline/cost incomplete: timeline=%+v cost=%+v", result.Timeline, result.Cost)
 	}
-	encoded, _ := json.Marshal(result)
+	router := gin.New()
+	router.GET("/logchain/investigations/:id", func(c *gin.Context) {
+		c.Set("uname", "owner")
+		m.serveGetLogChainInvestigation(c)
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/logchain/investigations/"+created.InvestigationID, nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("read completed investigation: HTTP %d", response.Code)
+	}
+	encoded := response.Body.Bytes()
+	var public logChainInvestigationResult
+	if err := json.Unmarshal(encoded, &public); err != nil || len(public.Timeline) != len(result.Timeline) || len(public.Evidence) != len(result.Evidence) || len(public.Evidence) == 0 {
+		t.Fatalf("response did not retain the investigation evidence and timeline: %v", err)
+	}
 	for _, forbidden := range []string{requestID, "nginx/task", "203.0.113.1"} {
 		if strings.Contains(string(encoded), forbidden) {
 			t.Fatalf("investigation response leaked %q: %s", forbidden, encoded)
