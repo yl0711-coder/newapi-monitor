@@ -20,7 +20,7 @@ import (
 //	UPDATE_SCHEMA_PLAN_GOLDEN=1 go test ./monitor -run TestSchemaChangeRequiresPlanBump
 //
 // Scope: models migrated by openStore (main and usage-facts sets). Feature
-// stores migrated elsewhere (token store, nginx evidence, ECS ownership,
+// stores migrated elsewhere (nginx evidence, ECS ownership,
 // simple monthly generation) are not covered yet.
 const schemaPlanGoldenPath = "testdata/schema_plan.golden"
 

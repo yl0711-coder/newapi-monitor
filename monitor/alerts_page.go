@@ -262,7 +262,25 @@ func (m *Monitor) getRejectAlertsHandler(c *gin.Context) {
 	m.getRejectAlertsAt(c, time.Now())
 }
 
+// rejectAlertsCoverageNote explains incomplete or failed collection.
+// unfilteredEmpty is true when an unfiltered page returned no rows.
+func rejectAlertsCoverageNote(coverage AlertsCoverage, unfilteredEmpty, collectionFailed bool) string {
+	note := coverage.Note
+	if note == "" && unfilteredEmpty && !coverage.Complete {
+		note = alertsNoDataNote
+	}
+	if collectionFailed {
+		if coverage.Complete {
+			note += " CloudWatch 前置拒绝采集最近一次失败；已发布的连续区间仍可查看，后续数据尚未补齐。"
+		} else {
+			note += " CloudWatch 前置拒绝采集最近一次失败；以下仅为已采集部分，尚未证明该区间连续覆盖。"
+		}
+	}
+	return note
+}
+
 func (m *Monitor) getRejectAlertsAt(c *gin.Context, now time.Time) {
+	started := time.Now()
 	if !m.cfg.StabilityEnabled {
 		c.JSON(200, AlertsResponse{Enabled: false, GeneratedAt: now.Unix()})
 		return
@@ -304,6 +322,7 @@ func (m *Monitor) getRejectAlertsAt(c *gin.Context, now time.Time) {
 	} else {
 		scope = m.alertsQueryWindow(scope, now)
 	}
+	readStarted := time.Now()
 	rows, hasMore, nextCursor, stats, err := m.queryRejectPage(scope, filter)
 	if err != nil {
 		writeStabilityReadError(c, err)
@@ -364,19 +383,9 @@ func (m *Monitor) getRejectAlertsAt(c *gin.Context, now time.Time) {
 	if scope.ToTs%60 == 0 && scope.ToTs <= m.alertsTrustedThrough(requested, now) {
 		resp.CutoffTs = scope.ToTs
 	}
-	if coverage.Note != "" {
-		resp.CoverageNote = coverage.Note
-	} else if len(rows) == 0 && !coverage.Complete && filter.Reason == "" && filter.UserID == nil {
-		resp.CoverageNote = alertsNoDataNote
-	}
-	if collectionFailed {
-		if coverage.Complete {
-			resp.CoverageNote += " CloudWatch 前置拒绝采集最近一次失败；已发布的连续区间仍可查看，后续数据尚未补齐。"
-		} else {
-			resp.CoverageNote += " CloudWatch 前置拒绝采集最近一次失败；以下仅为已采集部分，尚未证明该区间连续覆盖。"
-		}
-	}
+	resp.CoverageNote = rejectAlertsCoverageNote(coverage, len(rows) == 0 && filter.Reason == "" && filter.UserID == nil, collectionFailed)
 	resp.From = time.Unix(scope.FromTs, 0).In(cstLocation).Format("2006-01-02")
 	resp.To = time.Unix(scope.ToTs-1, 0).In(cstLocation).Format("2006-01-02")
+	writeReportServerTiming(c, time.Since(started), reportStageTiming{Name: "sql", Duration: time.Since(readStarted)})
 	c.JSON(200, resp)
 }

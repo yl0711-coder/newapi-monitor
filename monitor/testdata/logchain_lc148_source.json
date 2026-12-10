@@ -1,0 +1,51 @@
+{
+  "source": "worker_newapi",
+  "original_log_id": 10820236,
+  "from": 1794462622000,
+  "to": 1794462862000,
+  "query_complete": true,
+  "events": [
+    {
+      "timestamp": 1794462737018,
+      "ingestionTime": 1794462737583,
+      "eventId": "eb9a6fa112c61142e4076f89dbcefde6095b87ab8d48c17bd006ff44c9ed9d80",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[INFO] 2026/11/12 - 13:52:17 | 20261112000000000000000000000000 | user 900 has enough quota, trusted without pre-consume (funding=wallet) \n"
+    },
+    {
+      "timestamp": 1794462742434,
+      "ingestionTime": 1794462742583,
+      "eventId": "174d399ee739c0c31e1bcd3b94873c490dc830dc7cc182d7f9971453b96302e8",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[ERR] 2026/11/12 - 13:52:22 | 20261112000000000000000000000000 | channel error (channel #195, status code: 502): status_code=502, Upstream request failed \n"
+    },
+    {
+      "timestamp": 1794462742435,
+      "ingestionTime": 1794462742583,
+      "eventId": "24ea53e67d79dd9fdce6d808c3a4b08610e4d2d1e95a1a440345306fc0de5b26",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[INFO] 2026/11/12 - 13:52:22 | 20261112000000000000000000000000 | record error log: userId=900, channelId=195, modelName=gpt-6-astra, tokenName=sanitized-token, content=status_code=502, Upstream request failed \n"
+    },
+    {
+      "timestamp": 1794462743239,
+      "ingestionTime": 1794462747583,
+      "eventId": "820b106215939f51947265f9bcaf1e8814d04f0e4380bda2f27634ddffd90409",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[INFO] 2026/11/12 - 13:52:23 | 20261112000000000000000000000000 | charging the difference after pre-consume: ＄0.003500 (actual ＄0.003500, pre-consumed ＄0.000000) \n"
+    },
+    {
+      "timestamp": 1794462743251,
+      "ingestionTime": 1794462747583,
+      "eventId": "20756aa7f2ab53dc63b2266941f433290d3e3d74aec4aa7b289172322044329f",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[INFO] 2026/11/12 - 13:52:23 | 20261112000000000000000000000000 | record consume log: userId=900, params={\"channel_id\":97,\"prompt_tokens\":0,\"completion_tokens\":0,\"model_name\":\"gpt-6-astra\",\"token_name\":\"sanitized-token\",\"quota\":1750,\"content\":[{\"key\":\"{{name}} called {{count}} times, cost {{quota}}\",\"params\":{\"count\":1,\"name\":\"web_search_preview\",\"quota\":\"＄0.003500\"}}],\"token_id\":900,\"use_time_seconds\":6,\"is_stream\":false,\"group\":\"codex 企业plus\",\"other\":{\"admin_info\":{\"request_policy\":[{\"attempt\":1,\"channel_id\":195,\"group\":\"codex 企业plus\",\"elapsed_ms\":1,\"decision\":{\"action\":\"attempt\",\"reason\":\"channel_selected\",\"source\":\"routing\"}},{\"attempt\":1,\"channel_id\":195,\"group\":\"codex 企业plus\",\"status\":502,\"error_code\":\"unknown_error\",\"error_source\":\"upstream\",\"elapsed_ms\":5418,\"decision\":{\"action\":\"failure\",\"reason\":\"upstream_failure\",\"source\":\"upstream\"}},{\"attempt\":1,\"channel_id\":195,\"group\":\"codex 企业plus\",\"status\":502,\"error_code\":\"unknown_error\",\"error_source\":\"upstream\",\"elapsed_ms\":5418,\"decision\":{\"action\":\"retry\",\"reason\":\"retry_status_matched\",\"source\":\"global\"},\"health\":\"channel_disable_requested\"},{\"attempt\":2,\"channel_id\":97,\"group\":\"codex 企业plus\",\"elapsed_ms\":5427,\"decision\":{\"action\":\"attempt\",\"reason\":\"channel_selected\",\"source\":\"routing\"}},{\"attempt\":2,\"channel_id\":97,\"group\":\"codex 企业plus\",\"elapsed_ms\":6234,\"decision\":{\"action\":\"success\",\"reason\":\"request_completed\",\"source\":\"upstream\"}}],\"usage_billing_path\":\"upstream\",\"use_channel\":[\"195\",\"97\"]},\"billing_mode\":\"tiered_expr\",\"billing_source\":\"wallet\",\"billing_unit\":\"token\",\"cache_ratio\":0,\"cache_tokens\":0,\"completion_ratio\":0,\"expr_b64\":\"bGVuIDw9IDI3MjAwMAogICAgPyB0aWVyKCJzaG9ydF9jb250ZXh0IiwgcCAqIDEwICsgY3IgKiAxICsgY2MgKiAxMi41ICsgY2MxaCAqIDEyLjUgKyBjICogNTApCiAgICA6IHRpZXIoImxvbmdfY29udGV4dCIsIHAgKiAyMCArIGNyICogMiArIGNjICogMjUgKyBjYzFoICogMjUgKyBjICogNzUp\",\"frt\":-1000,\"group_ratio\":0.35,\"matched_tier\":\"short_context\",\"model_price\":0,\"model_ratio\":0,\"request_conversion\":[\"openai_alpha_search\"],\"request_path\":\"/v1/alpha/search\",\"tool_surcharges\":[{\"name\":\"web_search_preview\",\"count\":1,\"price\":10}],\"user_group_ratio\":-1}} \n"
+    },
+    {
+      "timestamp": 1794462743258,
+      "ingestionTime": 1794462747583,
+      "eventId": "de9e49af100394d29f242fa1bb4f7993a1b17d51799c07820f65f8d9f4071a1c",
+      "logStreamName": "new-api/sanitized-worker",
+      "message": "[GIN] 2026/11/12 - 13:52:23 | relay | 20261112000000000000000000000000 | 200 |  6.243542563s |  192.0.2.1 |    POST /v1/alpha/search\n"
+    }
+  ]
+}

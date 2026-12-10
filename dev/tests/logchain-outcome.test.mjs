@@ -7,7 +7,7 @@ function requestView() {
   const source=readFileSync(new URL('../../monitor/logchain.js',import.meta.url),'utf8');
   const end=source.lastIndexOf('})();');
   assert.ok(end>0,'production logchain module closure exists');
-  const context=vm.createContext({window:{},document:{},URLSearchParams});
+  const context=vm.createContext({window:{},document:{getElementById:()=>null},URLSearchParams});
   vm.runInContext(source.slice(0,end)+'\nglobalThis.requestTest={lc,groupRequests,requestOutcome,requestGroupHTML};\n'+source.slice(end),context);
   return context.requestTest;
 }
@@ -35,7 +35,7 @@ test('same-second retry success uses the larger ID without inventing chain compl
   const {groupRequests,requestOutcome}=requestView();
   for(const rows of [[succeeded,failed],[failed,succeeded]]) {
     const [group]=groupRequests(rows);
-    assert.equal(requestOutcome(group).text,'当前可见日志的最后状态：正常');
+    assert.equal(requestOutcome(group).text,'当前可见日志的最后状态：消费日志，无已知异常标签');
     assert.equal(requestOutcome(group).cls,'lc-req-ok');
   }
 });
@@ -69,7 +69,7 @@ test('visible outcome keeps timestamp ahead of ID and describes anomalies withou
   const [group]=groupRequests([failed,later]);
   const outcome=requestOutcome(group);
   assert.equal(outcome.cls,'lc-req-warn');
-  assert.match(outcome.text,/^当前可见日志的最后状态：写入消费日志，但有交付\/计费异常/);
+  assert.match(outcome.text,/^当前可见日志的最后状态：消费日志 · 日志零输出/);
   assert.doesNotMatch(outcome.text,/最终|已记账/);
 });
 

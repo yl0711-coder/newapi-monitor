@@ -31,7 +31,7 @@ func TestCustomerDiagnosticChecklistAndOriginal300(t *testing.T) {
 	if err = json.Unmarshal(b, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if len(fixture.Rows) != 300 || len(logChainDiagnosticRules) != 186 {
+	if len(fixture.Rows) != 300 || len(logChainDiagnosticRules)-len(logChainAttemptHTTPRules) != 186 {
 		t.Fatal("checklist/input coverage changed")
 	}
 	covered := map[int]bool{}
@@ -169,7 +169,7 @@ func TestCustomerDiagnosticRedactionAndBounds(t *testing.T) {
 }
 
 func TestCustomerDiagnosticDoesNotChangeSharedMapping(t *testing.T) {
-	if logChainFaultByErrorCode["insufficient_user_quota"].fault != faultOurs || logChainFaultByErrorCode["user:concurrency_limited"].fault != faultOurs {
+	if logChainFaultByErrorCode["insufficient_user_quota"].fault != faultOurs || logChainFaultByErrorCode["account_quota_exceeded"].fault != faultOurs || logChainFaultByErrorCode["user:concurrency_limited"].fault != faultOurs {
 		t.Fatal("shared customer-health classification changed")
 	}
 	var portal LogRow
@@ -205,7 +205,12 @@ func TestCustomerDiagnosticDynamicOriginals(t *testing.T) {
 				t.Fatal("dynamic values broke matching")
 				return
 			}
-			want, got := logChainDiagnosticParties(row.Responsibility), append([]string(nil), d.ResponsibleParties...)
+			facts := logChainRowDiagnosticFacts(LogChainRow{Type: 5, Content: text})
+			want := logChainDiagnosticParties(row.Responsibility)
+			if facts.Truncated || facts.identityConflict() {
+				want = []string{faultUnknown}
+			}
+			got := append([]string(nil), d.ResponsibleParties...)
 			sort.Strings(want)
 			sort.Strings(got)
 			if !reflect.DeepEqual(got, want) {
@@ -231,6 +236,13 @@ func TestCustomerDiagnosticCloudWatchSupplementAndAttemptIsolation(t *testing.T)
 	logChainApplyFault(&r, logChainAttributeFaultWithEvidence(r, nil))
 	result := logChainInvestigationResult{Requests: []LogChainRow{r}, Evidence: []logChainCloudWatchEvidence{{Source: cwSourceWorkerNewAPI, Evidence: []cloudWatchStructuredEvidence{e}}}}
 	m.rediagnoseInvestigationRequests(&result)
+	if result.Requests[0].Diagnosis.CauseKnown {
+		t.Fatal("root-only evidence attributed to a single visible retry")
+	}
+	r.DiagnosticFacts = logChainParseDiagnosticFacts(r.Content, `{"attempt_id":"attempt-a"}`, "logs", 100)
+	e.Diagnostic.put("attempt_id", "attempt-a", "cloudwatch:newapi", 100, "request")
+	result.Requests, result.Evidence[0].Evidence = []LogChainRow{r}, []cloudWatchStructuredEvidence{e}
+	m.rediagnoseInvestigationRequests(&result)
 	if result.Requests[0].Fault != faultDownstream || !strings.Contains(result.Requests[0].FaultReason, "thinking") {
 		t.Fatalf("not refined: %+v", result.Requests[0].Diagnosis)
 	}
@@ -240,6 +252,10 @@ func TestCustomerDiagnosticCloudWatchSupplementAndAttemptIsolation(t *testing.T)
 		t.Fatal("summary lost specific cause")
 	}
 	// Same timestamp/Request ID without an attempt binding is insufficient.
+	e.Diagnostic = logChainCloneDiagnosticFacts(e.Diagnostic)
+	delete(e.Diagnostic.Fields, "attempt_id")
+	result.Evidence[0].Evidence = []cloudWatchStructuredEvidence{e}
+	r.DiagnosticFacts = nil
 	r2 := r
 	r2.ID = 2
 	result.Requests = []LogChainRow{r, r2}
@@ -267,6 +283,130 @@ func TestCustomerDiagnosticCloudWatchSupplementAndAttemptIsolation(t *testing.T)
 	}
 }
 
+func TestCustomerDiagnosticWorkerReplayNeedsAttemptAndStage(t *testing.T) {
+	m := newLogChainCloudWatchTestMonitor(t, &fakeCloudWatchLogsClient{})
+	parser, err := m.customerDiagnosticEvidenceParser(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const root = "202612060900101234567898268d9d6qStage"
+	const raw = `{"attempt_id":"try-1","stream_status":{"response_status":"failed"}}`
+	for _, tc := range []struct {
+		name        string
+		fields      string
+		boundEvents int
+	}{
+		{"missing_attempt", `{"failure_stage":"await_response_headers","transport_error":"upstream_timeout","error_source":"upstream"}`, 0},
+		{"timeout_missing_stage", `{"attempt_id":"try-1","error_source":"upstream","transport_error":"upstream_timeout"}`, 1},
+		{"reset_missing_stage", `{"attempt_id":"try-1","error_source":"upstream","transport_error":"upstream_reset"}`, 1},
+		{"timeout_unknown_stage", `{"attempt_id":"try-1","failure_stage":"redacted","error_source":"upstream","transport_error":"upstream_timeout"}`, 1},
+		{"reset_cancel_label_as_stage", `{"attempt_id":"try-1","failure_stage":"client","error_source":"upstream","transport_error":"upstream_reset"}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := parser.parseNewAPI(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, EventID: "event", TimestampMS: 100000,
+				Message: "[ERR] 2026/12/06 - 09:00:00 | " + root + " | request failed " + tc.fields})
+			if err != nil || e.EventRef == "" {
+				t.Fatalf("parse replay: event_ref_present=%t err=%v", e.EventRef != "", err)
+			}
+			e.EvidenceLevel = "exact"
+			r := LogChainRow{ID: 1, RequestID: root, ChannelID: 7, Type: 2, CreatedAt: 100, UseTime: 20, UseTimeKnown: true,
+				DiagnosticFacts: logChainParseDiagnosticAcquisitionFacts("", raw, "logs", 100)}
+			task := logChainInvestigationResult{Requests: []LogChainRow{r}, Evidence: []logChainCloudWatchEvidence{{Source: cwSourceWorkerNewAPI, Evidence: []cloudWatchStructuredEvidence{e}}},
+				SourceStatus: []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNewAPI, Status: "found", Events: 1, Parsed: 1}}}
+			m.rediagnoseInvestigationRequests(&task)
+			row := task.Requests[0]
+			if row.Diagnosis == nil || row.Diagnosis.CauseKnown || row.Fault != faultUnknown || len(row.diagnosticBoundRefs) != tc.boundEvents {
+				t.Fatalf("incomplete Worker evidence: fault=%q bound=%d diagnosis=%+v", row.Fault, len(row.diagnosticBoundRefs), row.Diagnosis)
+			}
+			if row.Diagnosis.ResponsibilityCode != string(RespInsufficientEvidence) || row.FaultEvidence == nil || row.FaultEvidence.GovernanceEligible {
+				t.Fatalf("incomplete Worker evidence received responsibility: %+v", row.FaultEvidence)
+			}
+		})
+	}
+}
+
+func TestCustomerDiagnosticBoundWorkerCompletesInvalidStage(t *testing.T) {
+	m := newLogChainCloudWatchTestMonitor(t, &fakeCloudWatchLogsClient{})
+	parser, err := m.customerDiagnosticEvidenceParser(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const root = "202612060900101234567898268d9d6qStage"
+	const raw = `{"attempt_id":"try-1","error_source":"upstream","failure_stage":"redacted","transport_error":"upstream_timeout","stream_status":{"response_status":"failed"}}`
+	row := LogChainRow{ID: 1, RequestID: root, ChannelID: 7, Type: 2, CreatedAt: 100, UseTime: 20, UseTimeKnown: true,
+		DiagnosticFacts: logChainParseDiagnosticAcquisitionFacts("", raw, "logs", 100)}
+	task := logChainInvestigationResult{Requests: []LogChainRow{row}}
+	m.rediagnoseInvestigationRequests(&task)
+	d := task.Requests[0].Diagnosis
+	if d == nil || d.CauseKnown || !logChainDiagnosticNeedsSource(task.Requests, root, cwSourceWorkerNewAPI) {
+		t.Fatal("invalid local stage must schedule Worker evidence")
+	}
+	stageGap := false
+	for _, missing := range d.Missing {
+		stageGap = stageGap || missing.Field == "failure_stage"
+	}
+	if !stageGap {
+		t.Fatal("failure_stage absent from acquisition gaps")
+	}
+	lookup := func(id, attempt, fields string) LogChainRow {
+		t.Helper()
+		message := "[ERR] 2026/12/06 - 09:00:00 | " + root + ` | request failed {"attempt_id":"` + attempt + `",` + fields + "}"
+		e, err := parser.parseNewAPI(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, EventID: id, TimestampMS: 100000, Message: message})
+		if err != nil || e.EventRef == "" {
+			t.Fatalf("Worker event parse: %v", err)
+		}
+		e.EvidenceLevel = "exact"
+		task.Evidence = []logChainCloudWatchEvidence{{Source: cwSourceWorkerNewAPI, Evidence: []cloudWatchStructuredEvidence{e}}}
+		task.SourceStatus = []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNewAPI, Status: "found", Events: 1, Parsed: 1}}
+		m.rediagnoseInvestigationRequests(&task)
+		return task.Requests[0]
+	}
+	const stage = `"failure_stage":"await_response_headers","received_response_headers":false`
+	if wrong := lookup("other-attempt", "try-2", stage); wrong.Diagnosis.CauseKnown || len(wrong.diagnosticBoundRefs) != 0 {
+		t.Fatal("different attempt filled the stage")
+	}
+	resolved := lookup("resolved", "try-1", stage)
+	f := resolved.DiagnosticFacts.Fields["failure_stage"]
+	if !strings.HasPrefix(f.Source, "cloudwatch:newapi") || f.Value != "await_response_headers" || len(resolved.diagnosticBoundRefs) != 1 ||
+		!resolved.Diagnosis.CauseKnown || resolved.Diagnosis.Variant != "response_header_timeout" || resolved.Diagnosis.ResponsibilityCode != string(RespUpstream) {
+		t.Fatalf("bound stage was not applied: field=%+v diagnosis=%+v", f, resolved.Diagnosis)
+	}
+	// A later refresh starts from the original row plus the bound publication.
+	// The conflicting observation must withdraw even a previously known cause.
+	pub, err := m.compactLogChainDiagnosis(resolved, flattenInvestigationEvidence(task.Evidence), 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyLogChainSavedDiagnosis(&row, pub)
+	task.Requests = []LogChainRow{row}
+	conflict := lookup("conflict", "try-1", `"received_response_headers":true,"received_first_event":false`)
+	if conflict.Diagnosis.CauseKnown || !conflict.Diagnosis.Conflict || conflict.Diagnosis.ResponsibilityCode != string(RespInsufficientEvidence) ||
+		conflict.FaultEvidence == nil || conflict.FaultEvidence.GovernanceEligible || !logChainPublicationConflict(conflict, conflict.DiagnosticFacts, flattenInvestigationEvidence(task.Evidence)) {
+		t.Fatalf("contradictory Worker observation retained a verdict: %+v", conflict.Diagnosis)
+	}
+}
+
+func TestCustomerDiagnosticContradictoryTransferMilestones(t *testing.T) {
+	for _, tc := range []struct{ name, stage, fields string }{
+		{"event_without_headers", "await_response_headers", `"received_response_headers":false,"received_first_event":true,"received_first_content":false`},
+		{"content_without_event", "stream", `"received_first_event":false,"received_first_content":true`},
+		{"content_without_headers", "stream", `"received_response_headers":false,"received_first_content":true`},
+		{"conflicting_header_alias", "stream", `"received_response_headers":false,"headers_received":true`},
+		{"awaiting_headers_after_headers", "await_response_headers", `"received_response_headers":true`},
+		{"response_headers_alias_after_headers", "response_headers", `"received_response_headers":true,"received_first_event":false`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"attempt_id":"try-1","error_source":"upstream","failure_stage":"` + tc.stage + `","transport_error":"upstream_timeout",` + tc.fields + "}"
+			r := LogChainRow{ID: 1, RequestID: "fixture-root", ChannelID: 7, Type: 2, DiagnosticFacts: logChainParseDiagnosticAcquisitionFacts("", raw, "logs", 100)}
+			fault := logChainAttributeFaultWithEvidence(r, nil)
+			if fault.Diagnosis == nil || fault.Diagnosis.CauseKnown || !fault.Diagnosis.Conflict ||
+				fault.Diagnosis.ResponsibilityCode != string(RespInsufficientEvidence) || fault.Unified == nil || fault.Unified.GovernanceEligible {
+				t.Fatalf("contradictory milestones received responsibility: %+v", fault.Diagnosis)
+			}
+		})
+	}
+}
+
 func TestCustomerDiagnosticFieldsAndMissingSourceSelection(t *testing.T) {
 	r := LogChainRow{Type: 5, RequestID: "req", Content: "status_code=503, system cpu overloaded (current 99.25%, threshold 87.5%)"}
 	r.DiagnosticFacts = logChainParseDiagnosticFacts(r.Content, "", "logs", 123)
@@ -281,6 +421,37 @@ func TestCustomerDiagnosticFieldsAndMissingSourceSelection(t *testing.T) {
 		if missing.RecordAt == "" || missing.Reason == "" {
 			t.Fatal("missing capture layer")
 		}
+	}
+}
+
+func TestLogChainDiagnosticProtocolFactsArePathAware(t *testing.T) {
+	other := `{"attempt_id":"attempt-1","stream_status":{"response_status":"incomplete"},"stream_delivery":{"terminal_event_type":"response.incomplete","incomplete_reason":"upstream_reset"},"admin_info":{"reject_reason":"policy_block"},"claude_stop_reason":"refusal","route_snapshot":{"status":503},"error":{"status":502,"message":"upstream gateway"}}`
+	facts := logChainParseDiagnosticFacts("", other, "logs.other", 123)
+	for _, want := range []struct{ key, value string }{
+		{"attempt_id", "attempt-1"},
+		{"response_status", "incomplete"},
+		{"terminal_event_type", "response.incomplete"},
+		{"incomplete_reason", "upstream_reset"},
+		{"reject_reason", "policy_block"},
+		{"claude_stop_reason", "refusal"},
+	} {
+		if got := facts.value(want.key); got != want.value {
+			t.Fatalf("protocol field %s=%q, want %q", want.key, got, want.value)
+		}
+	}
+	// The error object's status survives as a payload operand. Neither it nor
+	// the unrelated route snapshot attests a provider HTTP response.
+	foundErrorStatus := false
+	for _, e := range facts.Errors {
+		if e.Path == "other.error" && e.PayloadStatus == 502 && e.Status == 0 {
+			foundErrorStatus = true
+		}
+		if e.Status == 503 || e.PayloadStatus == 503 {
+			t.Fatalf("arbitrary route_snapshot.status was treated as HTTP status: %+v", facts.Errors)
+		}
+	}
+	if !foundErrorStatus {
+		t.Fatal("missing status at other.error")
 	}
 }
 
@@ -322,7 +493,7 @@ func TestCustomerDiagnosticVersionedCorrectionKeepsIdentityAndImmutableSnapshots
 	before, _ := json.Marshal(result)
 	for range 4 {
 		got := m.investigationResponse(result)
-		if len(got.Requests) != 0 || len(got.RequestDiagnoses) != 1 || got.RequestDiagnoses[0].Reference != m.logChainDiagnosticReference(r) || !got.RequestDiagnoses[0].Diagnosis.CauseKnown {
+		if len(got.Requests) != 0 || len(got.RequestDiagnoses) != 1 || got.RequestDiagnoses[0].Reference != m.logChainDiagnosticReference(r) || !got.RequestDiagnoses[0].Diagnosis.CauseKnown || got.RequestDiagnoses[0].FaultEvidence == nil {
 			t.Fatal("versioned row correction lost")
 		}
 		encoded, _ := json.Marshal(got.RequestDiagnoses)
@@ -493,7 +664,7 @@ func TestCustomerDiagnosticNginxKeyRotationDoesNotMixAttempts(t *testing.T) {
 	if err := m.attachNginxEvidence(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows[0].EdgeEvidence != nil || rows[1].EdgeEvidence != nil || rows[2].EdgeEvidence == nil {
+	if rows[0].RootEdgeEvidence != nil || rows[1].RootEdgeEvidence != nil || rows[2].RootEdgeEvidence == nil || rows[2].EdgeEvidence != nil {
 		t.Fatal("HMAC rotation mixed retries or suppressed an unrelated unique request")
 	}
 }

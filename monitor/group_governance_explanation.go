@@ -35,7 +35,7 @@ func ggQuality(v *ggMetrics) (string, string) {
 		return "abnormal", fmt.Sprintf("已确认 %d 次渠道或上游错误，暂不纳入正常分钟", v.Errors)
 	}
 	for _, r := range v.Rules {
-		if r.ID != "pressure" && ((r.Eligible && r.Hit) || r.Active) {
+		if r.ID != "pressure" && ((r.Eligible && r.Hit) || (r.Active && (!ggSpeedRule(r.ID) || r.Eligible))) {
 			return "abnormal", "延迟恶化或明确故障尚未完成连续恢复"
 		}
 	}
@@ -45,15 +45,18 @@ func ggQuality(v *ggMetrics) (string, string) {
 	if !v.FRTSourceComplete {
 		return "unknown", "首字耗时采集覆盖尚未完整"
 	}
-	if v.FRT.MeanMs == nil {
-		return "unknown", ggFRTMissing(v.FRT.MeanUnavailableReason)
+	if v.FRT.P50Ms == nil {
+		return "unknown", ggFRTMissing(v.FRT.UnavailableReason)
 	}
 	if v.Requests == 0 {
 		return "unknown", "近期没有请求，尚无本分钟质量样本"
 	}
 	r := ggFindRule(v, "frt_attention")
-	if r == nil || !r.Eligible {
+	if r == nil {
 		return "unknown", "有效样本、可比较渠道或自身正常基准不足，首字耗时质量无法判断"
+	}
+	if !r.Eligible {
+		return "unknown", r.Reason
 	}
 	return "normal", ""
 }
@@ -62,8 +65,8 @@ func ggFRTMissing(reason string) string {
 	switch reason {
 	case "no_valid_samples", "":
 		return "无有效首字耗时样本，暂不能比较速度"
-	case "historical_sum_unavailable", "historical_unsupported":
-		return "已采集记录缺少可用的首字耗时总和或计量版本，暂不能比较速度"
+	case "historical_unsupported":
+		return "已采集记录缺少可用的首字耗时分桶版本，暂不能比较速度"
 	default:
 		return "首字耗时记录校验未通过，暂不能比较速度（" + reason + "）"
 	}
@@ -87,17 +90,8 @@ func ggRuleValue(n *float64, unit string) string {
 
 func ggDescribeRule(v *ggMetrics, r *ggRuleResult, p ggPolicy) {
 	switch r.ID {
-	case "frt_attention", "frt_severe":
+	case "frt_attention", "frt_severe", "group_slow":
 		r.Unit = "ms"
-		r.Comparison = v.Comparison.P50
-		r.ComparisonKind = "同组同模型可比渠道的平均首字耗时中位数"
-		if v.Comparison.Count < 2 {
-			r.Comparison = v.Baseline.MeanMs
-			r.ComparisonKind = "自身此前有效正常分钟的平均首字耗时"
-		} else if v.Comparison.Count < p.PercentileChannels {
-			r.Comparison = v.Comparison.PeerMedian
-			r.ComparisonKind = "同组同模型其他可比渠道的平均首字耗时中位数"
-		}
 	case "fault_attention":
 		r.Unit = "percent"
 		r.Comparison = v.FaultP50
@@ -106,14 +100,6 @@ func ggDescribeRule(v *ggMetrics, r *ggRuleResult, p ggPolicy) {
 		r.Unit = "rpm"
 		r.Comparison = v.Baseline.RPM
 		r.ComparisonKind = "此前正常请求强度"
-	case "group_slow":
-		r.Unit = "ms"
-		r.Actual = v.groupMean
-		r.Comparison = v.groupBase
-		r.ComparisonKind = "同一渠道集合此前正常首字耗时的中位数"
-		if v.groupBase != nil {
-			r.Threshold = ggFloat(*v.groupBase * p.GroupSlow)
-		}
 	case "capacity_limit":
 		r.Unit = "attempts"
 		var n int64
@@ -133,7 +119,7 @@ func ggDescribeRule(v *ggMetrics, r *ggRuleResult, p ggPolicy) {
 	}
 	r.DeviationPct = ggRatioPct(r.Actual, r.Comparison)
 	r.Description = r.Reason + "。"
-	if r.Actual != nil && r.Threshold != nil {
+	if r.Actual != nil && r.Threshold != nil && !ggSpeedRule(r.ID) {
 		r.Description = fmt.Sprintf("当前 %s", ggRuleValue(r.Actual, r.Unit))
 		if r.Comparison != nil {
 			r.Description += fmt.Sprintf("，参照%s为 %s", r.ComparisonKind, ggRuleValue(r.Comparison, r.Unit))
@@ -177,8 +163,8 @@ func ggExplainMetric(v *ggMetrics, report *ggRealtimeReport, p ggPolicy) {
 	if v.Comparison.Count < 2 {
 		d.Gaps = append(d.Gaps, "可比较渠道不足：不使用横向排名，需自身正常基准")
 	}
-	if v.Baseline.MeanMs == nil || v.Baseline.RPM == nil {
-		d.Gaps = append(d.Gaps, fmt.Sprintf("正常基准不足：已取得 %d / %d 个正常分钟", v.Baseline.Minutes, p.BaselineMinutes))
+	if v.Baseline.P50Ms == nil && v.Requests > 0 {
+		d.Gaps = append(d.Gaps, fmt.Sprintf("正常首字 P50 基准待建立：已取得 %d / %d 个正常分钟", v.Baseline.Minutes, p.BaselineMinutes))
 	}
 	if !v.ErrorsComplete || v.Pending > 0 {
 		d.Gaps = append(d.Gaps, "错误尚有待判或覆盖缺口，不能当作没有渠道故障")
@@ -192,8 +178,8 @@ func ggExplainMetric(v *ggMetrics, report *ggRealtimeReport, p ggPolicy) {
 	if severe := ggFindRule(v, "frt_severe"); severe != nil && severe.Eligible && (severe.Hit || severe.Active) {
 		frt = severe
 	}
-	if v.FRT.MeanMs == nil {
-		d.FRT = ggFRTMissing(v.FRT.MeanUnavailableReason)
+	if v.FRT.P50Ms == nil {
+		d.FRT = ggFRTMissing(v.FRT.UnavailableReason)
 	} else if frt != nil {
 		d.FRTRuleID = frt.ID
 		d.FRT = frt.Description
@@ -201,7 +187,7 @@ func ggExplainMetric(v *ggMetrics, report *ggRealtimeReport, p ggPolicy) {
 		d.FRT = "尚无足够有效首字耗时样本，本轮不能判断是否偏慢。"
 	}
 	if v.LongTail {
-		d.FRT += "单次请求的中位耗时与慢请求占比提示可能是偶发长尾，不能只凭均值建议暂停。"
+		d.FRT += "典型首字未超过关注线，仍有少量慢请求，可结合 P95 和超过 3 秒的比例观察。"
 	}
 	d.Errors = fmt.Sprintf("同窗共有 %d 次请求尝试，已确认渠道或上游错误 %d 次", v.Requests, v.Errors)
 	if v.FaultRate != nil {
@@ -209,7 +195,7 @@ func ggExplainMetric(v *ggMetrics, report *ggRealtimeReport, p ggPolicy) {
 	} else {
 		d.Errors += "；归责覆盖未完成或无请求，故障率不可计算"
 	}
-	d.Errors += fmt.Sprintf("；待判错误 %d 次，其他已明确责任错误 %d 次。", v.Pending, v.KnownOther)
+	d.Errors += fmt.Sprintf("；待判错误 %d 次，其他已明确责任错误 %d 次。同窗请求日志直接判定，结合可靠诊断。", v.Pending, v.KnownOther)
 	for i, r := range v.Reasons {
 		if i >= 3 {
 			break
@@ -232,7 +218,7 @@ func ggExplainMetric(v *ggMetrics, report *ggRealtimeReport, p ggPolicy) {
 	} else {
 		d.Traffic += "是否需要补渠道还须结合持续延迟和明确容量限制，不能仅按流量增长判断。"
 	}
-	summary := fmt.Sprintf("最近 %d 分钟有 %d 次请求尝试，平均首字耗时 %s，已确认渠道或上游错误 %d 次。", v.WindowMinutes, v.Requests, ggRuleValue(v.FRT.MeanMs, "ms"), v.Errors)
+	summary := fmt.Sprintf("最近 %d 分钟有 %d 次请求尝试，典型首字（P50）%s，已确认渠道或上游错误 %d 次。", v.WindowMinutes, v.Requests, ggP50(v.FRT).text(), v.Errors)
 	d.Label = "继续观察"
 	d.Reason = summary
 	var actions []ggAction

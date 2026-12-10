@@ -36,6 +36,7 @@ const ch={
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=n=>(+n||0).toLocaleString('zh-CN');
+const localDateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
 
 // pct 格式化稳定率。null/undefined 一律显示「—」而不是 0%：
 // 「今天还没有日志记录」和「全部失败」是完全不同的结论，显示成 0% 会造成误判。
@@ -66,7 +67,7 @@ const SCOPE_LABEL={
   only_this_customer:'更像该公司问题',
   all_customers:'更像渠道问题',
   sole_user:'该渠道只有这家在用',
-  no_problem:'今天无问题',
+  no_problem:'统计窗口内无问题',
   unknown:'无法判断',
 };
 
@@ -181,6 +182,14 @@ function setFormError(msg){ch.formError=msg}
 // onRowClick 事件委托。按钮判定必须排在整行展开之前：
 // 否则点「删除」会同时触发展开，页面在确认框弹出时抖一下。
 function onRowClick(e){
+  const alert=e.target.closest('[data-ch-low]');
+  if(alert){
+    const id=+alert.dataset.chLow;
+    ch.expanded.add(id);
+    render();
+    $('chPattern-'+id)?.focus();
+    return;
+  }
   const jump=e.target.closest('[data-ch-jump]');
   // 客户维护是一个明确的排障入口，不能继承排障页上一次遗留的日期、渠道、
   // 模型、令牌等筛选。preset 由排障页统一恢复“今天全部问题”的干净视图。
@@ -313,15 +322,19 @@ function renderContent(){
   if(!box)return;
   $('chFormError')&&($('chFormError').textContent=ch.formError||'');
   $('chConfirm')&&($('chConfirm').disabled=!!ch.saving);
+  const collection=ch.report?.collection;
+  const snapshot=collection?.mode==='local_snapshot';
+  const trial=collection?.mode==='short_window_trial';
+  if($('chRecordsHeading'))$('chRecordsHeading').textContent=snapshot?'日志记录':'今日日志记录';
+  if($('chSpendHeading'))$('chSpendHeading').textContent=snapshot?'消耗':'今日消耗';
   const meta=$('chMeta');
   if(meta){
-    const collection=ch.report?.collection;
     meta.textContent=ch.report
-      ? '统计日 '+ch.report.day+'（'+ch.report.time_zone+'）· 出报于 '+
-        new Date((ch.report.generated_at||0)*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'})+
-        ' · 查询水位 '+(collection?.through_ts>ch.report.from_ts?new Date(collection.through_ts*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'尚未采集／未知')+
-        (collection?.through_ts>ch.report.from_ts&&Number.isFinite(collection?.lag_seconds)&&collection.lag_seconds>0?' · 延迟 '+Math.ceil(collection.lag_seconds/60)+' 分钟':'')+
-        (collection?.metrics_available===false?' · 正在采集/数据可能不完整':'')+
+      ? '统计日 '+(ch.report.day||'未知')+'（'+ch.report.time_zone+'）· 出报于 '+localDateTime(ch.report.generated_at||0)+
+        (snapshot?' · 快照截止 ':' · 查询水位 ')+(collection?.through_ts>ch.report.from_ts?localDateTime(collection.through_ts):'尚未采集／未知')+
+        (!snapshot&&!trial&&collection?.through_ts>ch.report.from_ts&&Number.isFinite(collection?.lag_seconds)&&collection.lag_seconds>0?' · 延迟 '+Math.ceil(collection.lag_seconds/60)+' 分钟':'')+
+        (!snapshot&&!trial&&collection?.metrics_available===false?' · 正在采集/数据可能不完整':'')+
+        (trial&&collection.sample_through_ts?' · 试验窗口 '+localDateTime(collection.sample_from_ts)+' 至 '+localDateTime(collection.sample_through_ts):'')+
         (collection?.note?' · '+collection.note:'')+
         (collection?.membership_source
           ? ' · 名单：'+collection.membership_source+' · '+num(collection.membership_groups||0)+'家公司/'+
@@ -361,8 +374,8 @@ function rowHTML(r){
   const cls=[bad?'lc-err':'',open?'lc-open':''].filter(Boolean).join(' ');
   const metric=v=>metricsReady?num(v):'<span class="ch-unknown">—</span>';
   const tds=[
-    `<td class="ch-company"><span class="ch-arrow">${open?'▾':'▸'}</span>${esc(r.company)}</td>`,
-    `<td>${num(r.members.length)}</td>`,
+    `<td class="ch-company"><button type="button" class="ch-company-toggle" aria-expanded="${open}"><span class="ch-arrow">${open?'▾':'▸'}</span>${esc(r.company)}</button>${patternOverview(r)}</td>`,
+    companyBalanceCell(r),
     `<td><div><b>${metric(r.total)}</b></div><div class="ch-mix">`+
       `<span class="ok">正常 ${metric(r.success)}</span>`+
       `<span class="anom">异常 ${metric(r.anomaly)}</span>`+
@@ -412,7 +425,9 @@ function spendCell(r){
   }
   // finalized 必须在格子里就标出来，不能只写在展开区：
   // 那是"只统计到某个小时"的金额，看成全天会低估。
-  const state=r.spend_state===SPEND_STATE_KEY_FINALIZED
+  const state=ch.report?.collection?.mode==='local_snapshot'&&r.spend_through_ts
+    ? `<span class="ch-spend-state" title="${esc(note)}">截至 ${esc(localDateTime(r.spend_through_ts))}</span>`
+    : r.spend_state===SPEND_STATE_KEY_FINALIZED
     ? `<span class="ch-spend-state" title="${esc(note)}">${esc(SPEND_STATE_LABEL.finalized)}</span>`
     : `<span class="ch-spend-state" title="${esc(note)}">${esc(SPEND_STATE_LABEL[r.spend_state]||'')}</span>`;
   return `<td class="ch-spend"><b title="${esc(note)}">${esc(amount)}</b>${state}</td>`;
@@ -431,23 +446,102 @@ function faultCell(r){
   return `<span class="lc-fault-tag ${cls}${dim}" title="${esc(tip)}">${esc(String(r.fault).split('+').map(p=>FAULT_LABEL[p]||p).join(' / '))}</span>`;
 }
 
+const patternMoney=value=>money(value)??'—';
+const dayState={complete:'完整',partial:'部分覆盖',missing:'缺少覆盖',incomplete_quota:'扣费或退款额度缺失'};
+function patternChart(days){
+  const points=days.map(d=>d.state==='missing'||!Number.isFinite(d.net_usd)?null:d.net_usd);
+  const values=points.filter(v=>v!==null);
+  if(!values.length)return '';
+  const lo=Math.min(0,...values),hi=Math.max(0,...values);
+  const y=v=>3+(hi-v)*26/(hi-lo||1),baseline=y(0);
+  const bars=points.map((v,i)=>{
+    if(v===null)return '';
+    const d=days[i],top=Math.min(y(v),baseline);
+    return `<rect x="${i*10+1}" y="${top}" width="7" height="${Math.max(1,Math.abs(y(v)-baseline))}" class="${d.state==='partial'?'ch-partial':''}"><title>${esc(d.date)} · ${esc(dayState[d.state]||'')} · ${patternMoney(v)}</title></rect>`;
+  }).join('');
+  return `<svg class="ch-trend" role="img" aria-label="近两周逐日净消耗，逐日金额见展开明细" viewBox="0 0 140 32"><line x1="0" x2="140" y1="${baseline}" y2="${baseline}"/>${bars}</svg>`;
+}
+
+function patternOverview(r){
+  const p=r.spend_pattern;
+  if(!p)return '';
+  const full=(p.day_type==='weekend'?p.weekend:p.weekday)?.full;
+  const usual=Number.isFinite(full?.median_usd)?`通常全天 ${patternMoney(full.median_usd)}。`:'';
+  return `<div class="ch-pattern-summary">${usual}${esc(p.summary||'')}</div>`+
+    (p.reason&&!p.low&&!p.summary?.includes(p.reason)?`<span class="ch-pattern-note">${esc(p.reason)}</span>`:'')+
+    patternChart(p.days||[])+
+    (p.low?`<button type="button" class="ch-mini ch-danger" data-ch-low="${r.group_id}" aria-controls="chPattern-${r.group_id}">消耗偏低</button>`:'');
+}
+
+function patternDetails(r){
+  const p=r.spend_pattern;
+  if(!p)return '';
+  const stamp=ts=>ts>0?esc(localDateTime(ts)):'未取得';
+  const distribution=(label,stats)=>[ ['全天',stats?.full],['同期',stats?.same_time] ].map(([period,s])=>
+    `<tr><th scope="row">${label} · ${period}</th><td>${s?.n??0}</td><td>${patternMoney(s?.median_usd)}</td><td>${Number.isFinite(s?.p25_usd)&&Number.isFinite(s?.p75_usd)?patternMoney(s.p25_usd)+' ～ '+patternMoney(s.p75_usd):'—'}</td></tr>`).join('');
+  const comparison=(label,c)=>`<tr><th scope="row">${label} ${esc(c?.date||'')}</th><td>${patternMoney(c?.net_usd)}</td><td>${patternMoney(c?.delta_usd)}</td><td>${pct(c?.change_pct)}</td><td>${esc(c?.reason||'')}</td></tr>`;
+  const dates=(p.reference_dates||[]).map(esc).join('、');
+  const daily=(p.days||[]).map(d=>`<tr><th scope="row">${esc(d.date)}</th><td>${esc(dayState[d.state]||'未取得')}</td><td>${patternMoney(d.spend_usd)}</td><td>${patternMoney(d.refund_usd)}</td><td>${patternMoney(d.net_usd)}</td><td>${patternMoney(d.same_time_net_usd)}</td></tr>`).join('');
+  return `<section class="ch-pattern" id="chPattern-${r.group_id}" tabindex="-1">
+    <h3>近两周净消耗</h3><p>按当前成员回看 · 单位为美元 · 金额截至 ${stamp(p.as_of_ts)} · 同期比较截至 ${stamp(p.cutoff_ts)}</p>
+    <p><b>${p.low?'消耗偏低 · ':''}本期 ${patternMoney(p.today_usd)}　预警下限 ${patternMoney(p.lower_usd)}</b>　${esc(p.reason==='消耗偏低'?'':p.reason||'')}</p>
+    <p>参照日期　${dates||'暂无可比日期'}</p>
+    <div class="ch-pattern-grid"><div><table><caption>公司通常消耗</caption><thead><tr><th>时段</th><th>样本天数</th><th>中位数</th><th>通常范围（P25–P75）</th></tr></thead><tbody>${distribution('工作日',p.weekday)}${distribution('周末',p.weekend)}</tbody></table>
+    <table><caption>同一截止对比</caption><thead><tr><th>参照</th><th>净消耗</th><th>今天减参照</th><th>变化率</th><th>说明</th></tr></thead><tbody>${comparison('昨天',p.yesterday)}${comparison('上周同日',p.last_week)}</tbody></table></div>
+    <div><table><caption>逐日金额</caption><thead><tr><th>日期</th><th>覆盖</th><th>扣费</th><th>退款</th><th>净消耗</th><th>同期净消耗</th></tr></thead><tbody>${daily}</tbody></table></div></div></section>`;
+}
+
+const balanceNumber=new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+function balanceMoney(usd){
+  return Number.isFinite(usd)?'$'+balanceNumber.format(usd):null;
+}
+
+function companyBalanceCell(row){
+  const b=row.company_balance;
+  if(!b)return '<td class="ch-company-balance">余额未核全</td>';
+  if(b.state==='no_members')return '<td class="ch-company-balance">无有效成员</td>';
+  const subtotal=balanceMoney(b.verified_usd);
+  if(b.state==='partial'){
+    const count='余额未核全（已核实 '+num(b.verified_members)+'/'+num(b.members)+'）';
+    return '<td class="ch-company-balance">'+(subtotal===null?'':'已核实小计 <b>'+esc(subtotal)+'</b>')+
+      '<span class="ch-spend-state">'+count+'</span></td>';
+  }
+  const pattern=row.spend_pattern;
+  const period=pattern?.[pattern.day_type];
+  const median=money(period?.full?.median_usd);
+  const low=b.state==='low';
+  const label=low?'余额仅够约一天或更少':b.state==='sufficient'?'':'日耗待判断';
+  const title=median===null?'':(pattern.day_type==='weekend'?'周末':'工作日')+'典型全天净消耗 '+median+'（'+num(period.full.n)+' 天）';
+  return '<td class="ch-company-balance'+(low?' ch-balance-low':'')+'" title="'+esc(title)+'"><b>'+esc(subtotal??'未取得')+'</b>'+
+    (label?'<span class="ch-spend-state">'+label+'</span>':'')+'</td>';
+}
+
+function memberBalance(balance){
+  const state={stale:'旧余额',missing:'未取得',not_found:'账户不存在',failed:'读取失败'};
+  const value=balanceMoney(balance?.usd);
+  const label=balance?.state==='stale'&&value===null?'待重新核实':state[balance?.state]||'';
+  const checked=balance?.captured_at>0?' · 最后核实 '+esc(localDateTime(balance.captured_at)):'';
+  return `<span class="ch-balance">可用余额 <b>${value??'未取得'}</b>${label&&(value!==null||label!=='未取得')?' · '+label:''}${checked}</span>`;
+}
+
 function detailHTML(r){
   const editing=ch.editing===r.group_id;
   const spend=money(r.today_spend_usd);
   const metricsReady=r.metrics_ready!==false;
+  const snapshot=ch.report?.collection?.mode==='local_snapshot';
   const metric=v=>metricsReady?num(v):'—';
   // 指标区。金额与日志记录数并排：这两个是本页最常一起看的数
   //（"花了这么多钱，稳定性却这么差"）。
   // 金额取不到时给「—」并把原因写在下面一行，不给 0。
   const stats=`<div class="ch-stats">
-      <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.total)}</b><span>今日日志记录</span></div>
+      <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.total)}</b><span>${snapshot?'日志记录':'今日日志记录'}</span></div>
       <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.success)}</b><span>正常记录</span></div>
       <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.anomaly)}</b><span>异常记录</span></div>
       <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.failed)}</b><span>错误记录</span></div>
       <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.stability_anomaly)}</b><span>计入稳定性的异常</span></div>
       <div><b${metricsReady?'':' class="ch-unknown"'}>${metric(r.stability_failed)}</b><span>计入稳定性的错误</span></div>
       <div><b>${metricsReady?pct(r.stability_pct):'—'}</b><span>记录稳定率</span></div>
-      <div><b${spend===null?' class="ch-unknown"':''}>${spend===null?'—':esc(spend)}</b><span>今日消耗（全部用户）</span></div>
+      <div><b${spend===null?' class="ch-unknown"':''}>${spend===null?'—':esc(spend)}</b><span>${snapshot?'消耗':'今日消耗'}（全部用户）</span></div>
     </div>`;
   const primary=`<div class="ch-reason">
       <div class="ch-reason-line"><span class="ch-tag">主要模型</span>${primaryModelsHTML(r)}</div>
@@ -474,7 +568,8 @@ function detailHTML(r){
     return `<div class="ch-member">
         <span class="ch-mid">#${mb.user_id}</span>
         <span class="ch-mname">${esc(mb.username||'（无用户名）')}</span>
-        <span class="ch-spend"><b${mine===null?' class="ch-unknown"':''}>${mine===null?'—':esc(mine)}</b></span>
+        <span class="ch-spend">消耗 <b${mine===null?' class="ch-unknown"':''}>${mine===null?'—':esc(mine)}</b></span>
+        ${memberBalance(mb.balance)}
         <button type="button" class="ch-mini" data-ch-jump="${mb.user_id}">去排障</button>
         ${editing?`<button type="button" class="ch-mini ch-danger" data-ch-deluser="${mb.user_id}">删除用户</button>`:''}
       </div>`}).join('')}</div>`;
@@ -494,7 +589,7 @@ function detailHTML(r){
       ${deleteControlHTML(r)}
       <span class="ch-hint">本页不列请求日志，具体内容点「去排障」</span>
     </div>`;
-  return `<div class="ch-detail">${stats}${metricsNote}${spendNote}${primary}${reason}${members}${editBox}${actions}</div>`;
+  return `<div class="ch-detail">${patternDetails(r)}${stats}${metricsNote}${spendNote}${primary}${reason}${members}${editBox}${actions}</div>`;
 }
 
 })();

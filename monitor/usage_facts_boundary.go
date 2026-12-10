@@ -187,35 +187,15 @@ func (m *Monitor) discoverUsageFactSourceBoundaries(ctx context.Context, ids []i
 }
 
 // withUsageFactHistorySourceQuery gives cold history the low-priority source
-// lane.  It never consumes the Tail execution budget while waiting, yields to
-// interactive reads, and caps each SQL execution at five seconds.  A durable
+// lane. It waits in the same source FIFO as interactive reads and caps
+// each SQL execution at five seconds after admission. A durable
 // job treats busy/cancelled as retryable without fabricating coverage.
 func (m *Monitor) withUsageFactHistorySourceQuery(ctx context.Context, fn func(context.Context) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if m.usageInteractiveWaiters.Load() > 0 {
-		return errUsageFactSourceBusy
-	}
-	releaseSource, err := m.acquireBackgroundSourceLow(ctx)
+	release, err := m.acquireUsageFactSource(ctx, backgroundSourceLow)
 	if err != nil {
 		return err
 	}
-	defer releaseSource()
-
-	waitCtx, cancelWait := context.WithTimeout(ctx, usageFactSourceGateWait)
-	err = m.acquireUsageGate(waitCtx)
-	cancelWait()
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return errUsageFactSourceBusy
-		}
-		return err
-	}
-	defer m.releaseUsageGate()
-	if m.usageInteractiveWaiters.Load() > 0 {
-		return errUsageFactSourceBusy
-	}
+	defer release()
 
 	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelQuery()

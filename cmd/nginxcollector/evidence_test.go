@@ -117,6 +117,37 @@ func TestEvidenceUsesSameParseForMinuteAndRetrySequence(t *testing.T) {
 	}
 }
 
+func TestEvidenceOptionalTransport(t *testing.T) {
+	for _, withFields := range []bool{false, true} {
+		cfg := evidenceConfig(t.TempDir())
+		line := schema2Line(time.Now().Unix(), "200", "200", "OK", "fixture-nginx", "fixture-oneapi")
+		if withFields {
+			line = strings.TrimSuffix(line, "}") + `,"request_length":"1500","content_length":"1200","content_encoding":"gzip","cookie":"fixture-private"}`
+		}
+		if err := os.WriteFile(cfg.logPath, []byte(line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		payload, _, ok, err := readBatch(cfg, cursor{})
+		if err != nil || !ok || payload.Evidence == nil || len(payload.Evidence.Events) != 1 {
+			t.Fatal("missing event", err)
+		}
+		e := payload.Evidence.Events[0]
+		b, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !withFields {
+			if strings.Contains(string(b), "content_length") || strings.Contains(string(b), "content_encoding") {
+				t.Fatal("legacy event wire changed")
+			}
+			continue
+		}
+		if e.ContentLength == nil || *e.ContentLength != 1200 || e.ContentLengthState != "valid" || e.RequestLength == nil || *e.RequestLength != 1500 || e.ContentEncoding != "gzip" || strings.Contains(string(b), "fixture-private") {
+			t.Fatal("optional transport projection lost its redaction or numeric semantics")
+		}
+	}
+}
+
 func TestEvidenceWireIncludesPersistFailureTimestamp(t *testing.T) {
 	cfg := evidenceConfig(t.TempDir())
 	value := cursor{Version: cursorVersion, Inode: 1, EvidencePersistFailures: 1, EvidenceDroppedEvents: 2, LastEvidencePersistFailureAt: 1234567890}

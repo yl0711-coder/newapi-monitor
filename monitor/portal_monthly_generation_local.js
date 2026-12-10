@@ -2,6 +2,7 @@
 // publication flags or task IDs here; production wiring replaces the title.
 (() => {
   const useCalendar = /*MONTHLY_CALENDAR_ENABLED*/ false;
+  const onDemand = /*MONTHLY_ON_DEMAND*/ false;
   const panel = document.createElement('div');
   panel.id = 'monthlyGenerationLocal';
   panel.className = 'card';
@@ -9,6 +10,10 @@
   panel.innerHTML = '<strong>生成账单 · 本机验收</strong><p>选择已结束的月份，点击生成后由后台处理，无需一直等待。生成成功后保存，可随时查看、下载；已有账单不重复生成。</p><button type="button" class="btn p" id="monthlyGenerate" disabled>生成账单</button> <button type="button" class="btn" id="monthlyGenerationCheck" disabled>刷新进度</button><p id="monthlyGenerationStatus" role="status" aria-live="polite"></p>';
   $('monthlyStatus').before(panel);
   const submit = $('monthlyGenerate'), check = $('monthlyGenerationCheck'), status = $('monthlyGenerationStatus');
+  if (onDemand) {
+    panel.querySelector('strong').textContent = '按需调试月度账单';
+    panel.querySelector('p').textContent = '请选择一个已结束的月份，点击生成后读取该组织所选月份的数据。已保存的账单可在列表中查看和下载。';
+  }
   const messages = {
     available: '账单已生成并保存，可在列表中查看和下载。',
     not_prepared: '该月账单暂未准备好，请稍后查看。',
@@ -139,8 +144,11 @@
     return validMonth(month) && (useCalendar ? calendar?.months.includes(month) : month <= lastClosedMonth()) ? month : '';
   }
   function buttons() {
-    submit.disabled = !selected || busy || posting || state !== 'not_requested';
+    submit.disabled = !selected || busy || posting || !canSubmit();
     check.disabled = busy || posting || (useCalendar && !calendar ? calendarLoading : !selected);
+  }
+  function canSubmit() {
+    return state === 'not_requested' || (onDemand && ['needs_preparation', 'needs_review', 'temporarily_unavailable'].includes(state));
   }
   function stop() {
     epoch++;
@@ -159,7 +167,7 @@
     if (month) void request(false);
   }
   async function request(write) {
-    if (!selected || selected !== activeMonth() || busy || posting || (write && state !== 'not_requested')) return;
+    if (!selected || selected !== activeMonth() || busy || posting || (write && !canSubmit())) return;
     clearTimeout(timer); timer = null;
     const month = selected, version = epoch, ctrl = new AbortController();
     controller = ctrl; busy = true; if (write) posting = true;
@@ -176,6 +184,14 @@
       if (response.status === 401) { state = ''; status.textContent = '登录状态已失效，请重新登录。'; return; }
       if (!response.ok) {
         state = '';
+        if (onDemand && response.status === 400) {
+          const problem = await response.json();
+          if (!current()) return;
+          if (problem.code === 'member_limit') {
+            status.textContent = '组织成员数超过按需调试上限。';
+            return;
+          }
+        }
         // Render only known business codes, never upstream/raw error text.
         // A month outside prepared rollout is not a network/server outage.
         if (response.status === 409) {

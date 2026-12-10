@@ -8,6 +8,8 @@ const meanReasons={historical_sum_unavailable:'历史样本缺少真实耗时总
 const state={inited:false,active:false,window:'24h',from:'',to:'',range:'',dates:null,filters:{},generation:0,abort:null,report:null,open:new Set()};
 const time=value=>{const d=new Date(value);return Number.isFinite(d.getTime())?d.toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'未确认'};
 const duration=value=>typeof value==='number'&&Number.isFinite(value)&&value>0?(value/1000).toLocaleString('zh-CN',{maximumFractionDigits:3})+' 秒':'—';
+const percentileDuration=(value,open)=>open||value>10000?'>10 秒':value>0?duration(value):'不可计算';
+const slowRate=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100?value.toLocaleString('zh-CN',{maximumFractionDigits:2})+'%':'不可计算';
 
 window.modelStatisticsPageActivate=function(){
   if(!state.inited)init();
@@ -96,7 +98,7 @@ window.modelFRTRefresh=()=>{if(state.active&&!state.abort)load()};
 function metrics(frt){
   frt=frt||{};
   const count=typeof frt.observed==='number'&&Number.isSafeInteger(frt.observed)&&frt.observed>=0?frt.observed.toLocaleString('zh-CN'):'—';
-  const values=[['FRT 样本',count],['平均 FRT',typeof frt.mean_ms==='number'&&Number.isFinite(frt.mean_ms)&&frt.mean_ms>0?duration(frt.mean_ms):'不可计算'],['P50',duration(frt.p50_ms)],['P95',duration(frt.p95_ms)],['P99',duration(frt.p99_ms)],['最大 FRT',duration(frt.max_ms)],['数据覆盖',frt.coverage_complete?'已核验':'未完整']];
+  const values=[['典型首字（P50）',percentileDuration(frt.p50_ms,frt.p50_open)],['平均 FRT',frt.mean_ms>0?duration(frt.mean_ms):'不可计算'],['P95',percentileDuration(frt.p95_ms,frt.p95_open)],['超过 3 秒',slowRate(frt.over_3s_pct)],['有效样本',count],['P99',percentileDuration(frt.p99_ms)],['最大 FRT',duration(frt.max_ms)],['数据覆盖',frt.coverage_complete?'已核验':'未完整']];
   return '<dl class="frt-values">'+values.map(([k,v])=>'<div><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>'+(frt.unavailable_reason?'<span class="frt-reason">'+esc(reasons[frt.unavailable_reason]||'样本不可用，原因待确认。')+'</span>':'')+(frt.mean_unavailable_reason&&frt.mean_unavailable_reason!==frt.unavailable_reason?'<span class="frt-reason">'+esc(meanReasons[frt.mean_unavailable_reason]||reasons[frt.mean_unavailable_reason]||'平均 FRT 不可计算，缺少总和覆盖证明。')+'</span>':'');
 }
 function node(key,title,frt,children,kind){return '<details class="frt-node frt-'+kind+'" data-frt-key="'+esc(key)+'"'+(state.open.has(key)?' open':'')+'><summary><b class="frt-title">'+title+'</b>'+metrics(frt)+'</summary>'+children+'</details>'}
@@ -114,8 +116,8 @@ function renderContent(report){
     ?'另有 '+Number(report.mean_filter_excluded).toLocaleString('zh-CN')+' 个渠道的平均 FRT 不可计算，未参与本次阈值筛选，既不表示达标也不表示超标。':'';
   $('frtCoverage').textContent=(window.ModelReportDates?.describe(report.range)||'')+(scope?'筛选：'+scope+'；各层统计均为此筛选范围。':'')+'统计区间 '+time(report.from)+' 至 '+time(report.to)+'（北京时间，左闭右开）。'+(state.to&&state.range!=='calendar'?'已固定为原统计窗口；':'')+c.note+(c.from&&c.through?' FRT 连续证明范围 '+time(c.from)+' 至 '+time(c.through)+'。':'')+excluded;
   $('frtCoverage').textContent+=' '+(window.MonitorView?.timing(report)||'');
-  const right=Number(report.actual_through_ts??report.through_ts??report.to_ts??Math.floor(Date.parse(report.to)/1000));
-  $('frtCoverage').textContent+=' · 数据截至 '+(right>0?time(right*1000):'未知');
+  const right=Number(report.actual_through_ts??report.through_ts);
+  $('frtCoverage').textContent+=' · 数据截至 '+(right>0?time(right*1000):'未知')+' · P50、P95 和 P99 为分桶估算。';
   $('frtCoverage').classList.toggle('gap',!c.complete||!!sync?.warning||!!report.collection_failed);
   $('frtTree').innerHTML=report.channels.map(channel=>{
     const groups=(channel.groups||[]).map(group=>{

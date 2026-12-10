@@ -9,6 +9,7 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -421,6 +422,13 @@ func (m *Monitor) serveFollowUpsAt(c *gin.Context, nowUnix int64) {
 	result, err := m.computeFollowUpsWithCoverage(c.Request.Context(), nowUnix)
 	if err != nil {
 		if abortCanceledUsageRequest(c, err) {
+			return
+		}
+		if errors.Is(err, errUsageDevelopmentFactsRequired) {
+			result.Available = false
+			result.Companies = []FollowUpCompany{}
+			result.Message = err.Error()
+			c.JSON(http.StatusOK, followUpResponse(result))
 			return
 		}
 		// facts 切读已被显式请求后，本地读故障只能是这一个数据域

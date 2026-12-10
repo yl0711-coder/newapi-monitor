@@ -5,10 +5,23 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number=(n,d=0)=>typeof n==='number'&&Number.isFinite(n)?n.toLocaleString('zh-CN',{maximumFractionDigits:d}):'—';
 const seconds=n=>typeof n==='number'?number(n/1000,3)+' 秒':'不可计算';
+const frtPercentile=(n,open)=>open||n>10000?'>10 秒':n>0?seconds(n):'不可计算';
+const slowRate=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=100?number(n,2)+'%':'不可计算';
 const percent=n=>typeof n==='number'?number(n,1)+'%':'不可计算';
 const dt=ts=>+ts?new Date(+ts*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'未确认';
 const labels={pause:'建议暂停',increase:'建议增加渠道',attention:'继续观察',no_requests:'近期没有请求',low_sample:'有效样本不足',stale:'采集落后',pending:'暂无法判断',unchanged:'不用调整'};
 const ruleLabels={frt_attention:'FRT 一般关注',frt_severe:'FRT 显著偏慢',fault_attention:'渠道故障关注',pressure:'请求压力上升',unavailable:'明确不可用',capacity_limit:'明确容量限制',group_slow:'整组共同变慢',shared_failure:'共同故障来源'};
+const faultClassLabels={upstream_5xx:'上游 5xx',transport_timeout:'传输超时',rate_limit_capacity:'限流或容量',auth_quota_account:'账号额度',route_no_channel:'无可用渠道',model_not_found:'模型或资源不存在',protocol_invalid:'协议或参数错误',client_gone:'客户端取消',telemetry_gap:'采集证据缺口',unknown:'待判'};
+const evidenceLabels={exact:'精确证据',correlated:'关联证据',inferred:'规则推断',unavailable:'证据不足'};
+const responsibilityLabels={upstream:'上游',platform:'平台',client:'客户端',user_config:'客户配置或额度',unknown:'无法分类',insufficient_evidence:'证据不足，责任待判'};
+function governanceErrorReason(r){
+ const code=String(r?.code||r?.error_code||'').trim().toLowerCase();
+ const owner=String(r?.responsibility_code||r?.responsibility||'').trim().toLowerCase();
+ if(code==='insufficient_user_quota'&&owner==='platform')return '上游报告我方账号额度不足';
+ if(code==='account_quota_exceeded'&&owner==='platform')return '上游报告我方账号额度超限';
+ if(code==='account_quota_exceeded'&&(owner==='upstream'||owner==='upstream_relay'||owner==='model_provider'))return '上游账号额度超限';
+ return r?.reason||'';
+}
 const badge=(status,text)=>`<span class="gg-badge ${esc(status)}">${esc(text||labels[status]||status)}</span>`;
 const key=(...parts)=>JSON.stringify(parts);
 const domID=k=>'gg-'+Array.from(new TextEncoder().encode(k),v=>v.toString(16).padStart(2,'0')).join('');
@@ -52,6 +65,7 @@ function renderHeader(){
  const notes=[];if(!enabled)notes.push('分组治理尚未启用，当前不会生成调整建议。');else if(!s.last_success_at)notes.push('当前配置尚未同步；分组总数不可确认。');
  if(state.refreshError)notes.push('刷新失败，保留上次结果：'+state.refreshError);else if(ready&&rt.adjustment_count===0)notes.push('当前已完成判断，暂无需要执行的调整事项；仍需观察或缺证的渠道在下方单列，不代表全部正常。');else if(!ready)notes.push('建议暂不可判断；已有指标和故障仍保留，请查看配置及覆盖状态。');
  if(rt.config_ready===false)notes.push('渠道配置尚未更新，暂不能确认调整范围。');
+ for(const w of rt.attempt_conflict_windows||[])notes.push(`近 ${number(w.window_minutes)} 分钟共 ${number(w.requests)} 条请求尝试记录，全窗待判 ${number(w.pending_errors)} 次，其中归属冲突 ${number(w.unique_scope_conflicts)} 次。同一冲突在相关渠道分别提示，全窗只计一次。`);
  if(s.last_error)notes.push(s.last_error);if(rt.note)notes.push(rt.note);if(!rt.generated_at)notes.push('近期指标等待后台首轮计算。');
  $('ggAlert').hidden=!notes.length;$('ggAlert').className='gg-alert'+(state.refreshError?' bad':'');$('ggAlert').textContent=notes.join(' ');
 }
@@ -96,7 +110,7 @@ function channelDetails(m){
  <p class="gg-window">${dt(m.from_ts)} 至 ${dt(m.to_ts)}（右边界不含） · 实际数据截止 ${dt(m.to_ts)} · 本分组请求尝试，包含失败重试。</p>
  ${m.window_reason?`<p class="gg-window">${esc(m.window_reason)}</p>`:''}
  <div class="gg-core-grid">
-  <section class="gg-core">${metric('首字耗时',seconds(f.mean_ms))}<p>${esc(d.frt||'首字样本或同类参照尚未就绪，暂不能比较速度')}</p></section>
+  <section class="gg-core">${metric('典型首字（P50）',frtPercentile(f.p50_ms,f.p50_open),'P50、P95 为分桶估算')}<p>P95 ${esc(frtPercentile(f.p95_ms,f.p95_open))} · 超过 3 秒 ${esc(slowRate(f.over_3s_pct))} · 有效样本 ${number(f.observed)}</p><p>平均首字 ${seconds(f.mean_ms)} · 首字数据截至 ${dt(m.frt_through_ts)}${f.coverage_complete?'':' · 覆盖未完整'}</p><p>${esc(d.frt||'首字样本或同类参照尚未就绪，暂不能比较速度')}</p></section>
   <section class="gg-core">${metric('已确认渠道／上游错误',number(m.attributed_errors)+' 次 · '+percent(m.fault_rate_pct))}<p>${esc(d.errors||'错误归责尚未就绪，已发现错误仍保留')}</p></section>
   <section class="gg-core">${metric('请求量',`最近${number(m.window_minutes)}分钟 ${number(m.requests)} 次`)}<p>${esc(d.traffic||'尚无足够正常数据，暂不能计算增长')}</p></section>
  </div>
@@ -107,15 +121,15 @@ function channelDetails(m){
 }
 function channelEvidence(m){
  const f=m.frt||{},b=m.baseline||{},actions=(state.report?.realtime?.actions||[]).filter(a=>m.actions?.includes(a.id));
- const errors=(m.error_reasons||[]).map(r=>`<tr><td>${esc(r.reason)}<small class="gg-sub">${esc(r.rule_id)} · ${esc(r.code||'未记录错误码')}</small></td><td>${esc(r.responsibility)}</td><td>${number(r.count)}${r.pending?'（待判）':''}</td><td>${(r.samples||[]).map(s=>s.request_id?`<button type="button" class="gg-link" data-gg-request="${esc(JSON.stringify({...s,channel_id:m.channel_id,model:s.model||'',group:m.group}))}">${esc(s.request_id)}</button><small class="gg-sub">log #${number(s.log_id)} · ${dt(s.created_at)}</small>`:`<small>log #${number(s.log_id)} · 未记录 Request ID</small>`).join('')}</td></tr>`).join('');
+  const errors=(m.error_reasons||[]).map(r=>`<tr><td>${esc(governanceErrorReason(r))}<small class="gg-sub">${esc(r.rule_id||'统一规则')} · ${r.direct?'同次日志直接判定':''}${r.basis?` · ${esc(r.basis)}`:''}${r.source?` · 来源：${esc(r.source)}`:''}</small></td><td>${esc(faultClassLabels[r.fault_class]||r.fault_class||'待判')}</td><td>${esc(evidenceLabels[r.evidence_level]||r.evidence_level||'证据不足')}</td><td>${esc(responsibilityLabels[r.responsibility_code]||r.responsibility||'证据不足，责任待判')}</td><td>${r.status?'HTTP '+number(r.status):'未记录'}</td><td>${esc(r.code||'未记录')}</td><td>${esc((r.missing||[]).join('、')||'无')}</td><td>${number(r.count)}${r.pending?'（待判）':''}</td><td>${(r.samples||[]).map(s=>s.request_id?`<button type="button" class="gg-link" data-gg-request="${esc(JSON.stringify({...s,channel_id:m.channel_id,model:s.model||'',group:m.group}))}">${esc(s.request_id)}</button><small class="gg-sub">log #${number(s.log_id)} · ${dt(s.created_at)}</small>`:`<small>log #${number(s.log_id)} · 未记录 Request ID</small>`).join('')}</td></tr>`).join('');
  return `<div class="gg-detail-box">
  <section class="gg-detail-card gg-wide"><h3>调整事项与影响范围</h3>${actions.map(actionHTML).join('')||'<p>当前没有可执行的调整事项，已知故障和缺项见当前说明。</p>'}<p>当前分组 ${esc(m.group)}，渠道 #${number(m.channel_id)} ${esc(m.channel_name)}；关联能力：${esc((m.models||[]).join('、')||'未记录')}。实际暂停范围为整个渠道。</p></section>
  <section class="gg-detail-card gg-wide"><h3>渠道汇总与正常基准</h3><div class="gg-metrics">${metric('请求尝试总数',number(m.requests)+' 次')}${metric('平均请求强度','每分钟 '+number(m.rpm,2)+' 次')}${metric('峰值请求强度','每分钟 '+number(m.peak_rpm)+' 次','同一分钟跨模型先合计，再取最大值')}${metric('待判错误',number(m.pending_errors)+' 次')}${metric('其他责任错误',number(m.other_errors)+' 次')}${metric('本分组流量占比',percent(m.share_pct))}${metric('有效首字样本',number(f.observed)+' 次')}${metric('同模型可比较样本',number(m.compared_samples)+' 次')}${metric('正常基准',b.rpm==null?'尚无足够正常数据':'每分钟 '+number(b.rpm,2)+' 次')}</div><p>基准 ${dt(b.from_ts)} 至 ${dt(b.to_ts)}，${number(b.minutes)} 个正常分钟；${esc(b.source||'尚未建立')}。</p>${b.frozen?`<p>基准冻结：${esc(b.freeze_reason)}。${esc(b.resume_condition)}</p>`:'<p>正常分钟继续更新基准；流量增长本身不会冻结。</p>'}</section>
- <section class="gg-detail-card gg-wide"><h3>同模型比较与连续评估</h3><p>后台按同模型比较，再按当前渠道的有效样本构成汇总参照；不直接比较不同模型构成的渠道均值。规则版本 ${esc(state.report?.realtime?.rule_version)}。</p>${(m.evidence||[]).map(e=>`<div class="gg-rule"><h4>${esc(e.model)}</h4><p>实际平均 ${seconds(e.mean_ms)}，有效样本 ${number(e.observed)}；同模型可比渠道 ${number(e.comparison?.count)} 条。渠道平均耗时的 P50 ${seconds(e.comparison?.p50_ms)}、P80 ${seconds(e.comparison?.p80_ms)}、P90 ${seconds(e.comparison?.p90_ms)}。</p>${(e.rules||[]).map(r=>`<p><b>${esc(ruleLabels[r.id]||r.id)}：</b>${esc(r.description||r.reason)}</p>`).join('')}<small>${dt(e.from_ts)} 至 ${dt(e.to_ts)}</small></div>`).join('')||'<p>近期没有有效请求可进行同模型比较。</p>'}<p>渠道内单次请求耗时 P50 ${seconds(f.p50_ms)}、P95 ${seconds(f.p95_ms)}（直方图估算），不是渠道平均耗时的分位线。超过3秒 ${number(f.over_3s)}次（${percent(f.over_3s_pct)}），超过5秒 ${number(m.over_5s)}次（${percent(m.over_5s_pct)}），超过10秒 ${number(m.over_10s)}次（${percent(m.over_10s_pct)}）。</p></section>
- <section class="gg-detail-card gg-wide"><h3>具体错误与排障样本</h3><p>${m.errors_complete?'错误数量与同窗请求尝试已核对':'归责覆盖未完成，已发现错误保留，完整故障率暂不可计算'}。</p><div class="gg-scroll"><table><thead><tr><th>原因／错误码</th><th>责任方</th><th>次数</th><th>留存样本，点击仅预填排障</th></tr></thead><tbody>${errors||'<tr><td colspan="4">未取得具体错误，是否完整以覆盖状态为准。</td></tr>'}</tbody></table></div></section>
+ <section class="gg-detail-card gg-wide"><h3>同模型比较与连续评估</h3><p>后台用同组、同模型、同窗口的首字 P50 判慢。可比较渠道每条贡献一个 P50。${esc(state.report?.realtime?.policy?.frt_rule_version||'首字规则待更新')}。</p>${(m.evidence||[]).map(e=>`<div class="gg-rule"><h4>${esc(e.model)}</h4><p>典型首字 ${esc(frtPercentile(e.p50_ms,e.p50_open))}，实际平均 ${seconds(e.mean_ms)}，有效样本 ${number(e.observed)}；同模型可比渠道 ${number(e.comparison?.count)} 条。</p><p>可比渠道首字 P50 的中位数 ${seconds(e.comparison?.channel_p50_median_ms)}、P80 ${seconds(e.comparison?.channel_p50_p80_ms)}、P90 ${seconds(e.comparison?.channel_p50_p90_ms)}。自身正常首字 P50 ${e.baseline?.p50_ms==null?'待建立':esc(frtPercentile(e.baseline.p50_ms,e.baseline.p50_open))}。</p>${(e.rules||[]).map(r=>`<p><b>${esc(ruleLabels[r.id]||r.id)}：</b>${esc(r.description||r.reason)}</p>`).join('')}<small>${dt(e.from_ts)} 至 ${dt(e.to_ts)}</small></div>`).join('')||'<p>近期没有有效请求可进行同模型比较。</p>'}<p>超过 3 秒 ${number(f.over_3s)} 次，超过 5 秒 ${number(m.over_5s)} 次（${percent(m.over_5s_pct)}），超过 10 秒 ${number(m.over_10s)} 次（${percent(m.over_10s_pct)}）。</p></section>
+  <section class="gg-detail-card gg-wide"><h3>具体错误与排障样本</h3><p>${m.errors_complete?'错误数量与同窗请求尝试已核对':'归责覆盖未完成，已发现错误保留，完整故障率暂不可计算'}。</p><div class="gg-scroll"><table><thead><tr><th>原因</th><th>故障类别</th><th>证据等级</th><th>责任方</th><th>状态码</th><th>错误码</th><th>待补字段</th><th>次数</th><th>留存样本，点击仅预填排障</th></tr></thead><tbody>${errors||'<tr><td colspan="9">未取得具体错误，是否完整以覆盖状态为准。</td></tr>'}</tbody></table></div></section>
  <section class="gg-detail-card gg-wide"><h3>替代渠道与承接检查</h3>${(m.evidence||[]).filter(e=>(e.alternatives||[]).length||(e.checks||[]).length).map(e=>`<p><b>${esc(e.model)}：</b>${(e.alternatives||[]).map(a=>`#${number(a.channel_id)} ${esc(a.name)}，近期成功 ${number(a.success)} 次，平均 ${seconds(a.mean_ms)}；当前每分钟 ${number(a.rpm,2)} 次，保守承接线 ${number(a.proven_rpm,2)} 次，余量 ${number(a.headroom_rpm,2)} 次。${esc(a.basis)}`).join('；')||'暂无已确认可承接的渠道'}。${(e.checks||[]).map(esc).join('；')}</p>`).join('')||'<p>当前没有完成承接核验的替代方案，不能仅凭渠道启用就建议暂停。</p>'}</section>
  <section class="gg-detail-card gg-wide"><h3>分钟趋势</h3><div class="gg-scroll"><table><thead><tr><th>分钟</th><th>请求尝试</th><th>平均首字</th><th>有效样本</th><th>已确认错误</th><th>待判</th></tr></thead><tbody>${(m.trend||[]).map(p=>`<tr><td>${dt(p.at)}</td><td>${number(p.requests)}</td><td>${seconds(p.mean_ms)}</td><td>${number(p.observed)}</td><td>${number(p.errors)}</td><td>${number(p.pending)}</td></tr>`).join('')}</tbody></table></div></section>
- <section class="gg-detail-card gg-wide"><h3>数据状态与来源</h3><p>请求截止 ${dt(m.requests_through_ts)}（${m.requests_complete?'覆盖完整':'覆盖不足'}）；首字来源截止 ${dt(m.frt_through_ts)}（${m.frt_source_complete?'采集覆盖完整':'覆盖不足'}）；错误归责截止 ${dt(m.errors_through_ts)}，错误投影采集于 ${dt(m.error_captured_at)}；配置快照 ${dt(m.config_at)}。</p><p>请求及首字来自本地 capacity_user_minute_samples；归责来自同批日志的客户排障规则投影。无首字样本与采集缺口分别判断；当前配置只用于确认操作范围。</p></section>
+ <section class="gg-detail-card gg-wide"><h3>数据状态与来源</h3><p>请求截止 ${dt(m.requests_through_ts)}（${m.requests_complete?'覆盖完整':'覆盖不足'}）；首字来源截止 ${dt(m.frt_through_ts)}（${m.frt_source_complete?'采集覆盖完整':'覆盖不足'}）；错误归责截止 ${dt(m.errors_through_ts)}，错误投影采集于 ${dt(m.error_captured_at)}；配置快照 ${dt(m.config_at)}。</p><p>请求及首字来自本地 capacity_user_minute_samples；错误来自同窗请求日志直接判定，结合可靠诊断。无首字样本与采集缺口分别判断；当前配置只用于确认操作范围。</p></section>
  </div>`;
 }
 

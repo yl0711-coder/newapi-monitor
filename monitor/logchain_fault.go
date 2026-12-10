@@ -101,6 +101,12 @@ var logChainFaultByErrorCode = map[string]struct {
 	// 上游在说"你的余额不够"，需要我方去上游充值，不是客户的问题。
 	"insufficient_user_quota": {faultOurs, faultConfHigh,
 		"上游报告我方账号额度不足（error_code=insufficient_user_quota），需到该上游充值"},
+	// account_quota_exceeded is the upstream's explicit statement that the
+	// account configured by this platform exceeded its quota. Keep it separate
+	// from a provider-reported balance shortage so pages can show the account
+	// owner and the original evidence precisely.
+	"account_quota_exceeded": {faultOurs, faultConfHigh,
+		"上游报告我方账号额度超限（error_code=account_quota_exceeded），需核对该上游账号额度"},
 	// 2 条，429。上游对我方账号限流。可行动方在我方（降并发或申请提额），
 	// 但也可能是上游限额过低，故给中可信度。
 	"user:concurrency_limited": {faultOurs, faultConfMid,
@@ -270,27 +276,8 @@ var logChainFaultByStatus = map[int]logChainFaultStatusRule{
 	408: {faultUnknown, faultConfNone, "请求超时，需读原文判断是我方闸门还是上游超时"},
 }
 
-// 客户断连的判别阈值。**全部来自 2026-08-24 生产实测(200 条无偏样本)。**
-//
-// 判别核心不是"猜客户为什么走"，而是**上游有没有响应、什么时候响应、响应后有没有产出**——
-// 这三件都是客观事实，比拿耗时猜客户心理可靠得多。
-//
-// 实测分布（这组数字是阈值的唯一依据）：
-//
-//	无首字延迟(上游一字未回)  66 条   平均耗时  5s   其中 49 条在 5 秒内
-//	有首字延迟(上游已开口)   134 条   平均耗时 20s   平均输出 117 tok
-//
-// 关键发现（推翻了我最初的假设）：「无首字」**不是**上游没响应把客户等跑了，
-// 恰恰相反——大多是客户在上游来得及响应之前就自己取消了（39 条在 3 秒内）。
-// 所以「无首字 + 耗时短」指向下游，「无首字 + 耗时长」才指向上游。
-const (
-	// logChainCGSlowFirstByteMS 首字延迟超过此值 → 上游开口过慢（实测 9 条）。
-	logChainCGSlowFirstByteMS = 5000
-	// logChainCGStallSec 上游开口后无产出超过此秒数 → 上游开口即卡住（实测 20 条）。
-	logChainCGStallSec = 10
-	// logChainCGLeaveAfterOpenSec 上游开口后客户在此秒数内就走 → 客户侧行为（实测 12 条）。
-	logChainCGLeaveAfterOpenSec = 2
-)
+// A high first-byte delay can be displayed as latency context. It does not identify who ended a stream.
+const logChainCGSlowFirstByteMS = 5000
 
 func logChainFirstByteDelayText(ms int64) string {
 	if ms%1000 == 0 {
@@ -319,6 +306,10 @@ type logChainFault struct {
 	// Reason 是给排障人员直接看的简短说明。Why 保留机器可复核的判据，
 	// Reason 不替代原文，只把“谁出了什么问题”用大白话说清楚。
 	Reason string
+	// Unified is the shared, machine-readable verdict consumed by customer
+	// troubleshooting and group governance. Fault/Confidence remain for
+	// backward-compatible page wording and historical projections.
+	Unified *logChainFaultEvidence `json:"-"`
 }
 
 // logChainAttributeFaultWithEvidence 是主列表使用的第二层归因。
@@ -332,10 +323,10 @@ func logChainAttributeFaultWithEvidence(r LogChainRow, tags []string) logChainFa
 	r = logChainWithExactUpstreamDiagnostic(r)
 	// Unified order: specific catalogue cause, trusted same-attempt code,
 	// then generic wrappers. Evidence may refine the cause without changing SQL.
-	if diagnosis := logChainDiagnose(r); diagnosis != nil {
-		return logChainDiagnosisFault(diagnosis)
-	}
 	f := logChainAttributeFault(r, tags)
+	if f.Diagnosis != nil {
+		return logChainAttachUnifiedFault(r, f)
+	}
 	// Nginx 的 upstream_status 是 NewAPI 的 HTTP 状态，不是模型供应商的。
 	// type=2 的流错误/断连耗时也不能单独证明供应商责任；已验证入口
 	// 任一 5xx 与它们并存时保持待判。真正的供应商关联目前只附到 type=5。
@@ -347,11 +338,13 @@ func logChainAttributeFaultWithEvidence(r LogChainRow, tags []string) logChainFa
 	} else if logChainVerifiedClientDisconnect(r) {
 		f = logChainVerifiedClientDisconnectFault()
 	} else if f.Fault == faultUnknown {
-		f = logChainRefineUnknownFault(r, f)
+		f = logChainRefineFromMatchedEvidence(r, f)
 	}
-	f.Reason = logChainHumanFaultReason(r, f)
+	// The row already includes its exact upstream evidence and has no specific
+	// diagnosis. Reuse that result for both attribution and display.
+	f.Reason = logChainFallbackFaultReason(r, f)
 	f.Diagnosis = logChainDeliveryDiagnostic(r, f)
-	return f
+	return logChainAttachUnifiedFault(r, f)
 }
 
 func logChainEdgeNewAPIErrorUnknownFault(e *LogChainEdgeEvidence) logChainFault {
@@ -382,7 +375,7 @@ func logChainVerifiedClientDisconnect(r LogChainRow) bool {
 		return false
 	}
 	if e.Status == 499 {
-		return true
+		return false // 499 records who closed the connection, not who caused the failure.
 	}
 	return r.EndReason == logChainClientGoneEndReason && logChainCompletionIsClientDisconnect(e.Completion)
 }
@@ -412,6 +405,10 @@ func logChainRefineUnknownFault(r LogChainRow, f logChainFault) logChainFault {
 	if diagnosis := logChainDiagnose(r); diagnosis != nil {
 		return logChainDiagnosisFault(diagnosis)
 	}
+	return logChainRefineFromMatchedEvidence(r, f)
+}
+
+func logChainRefineFromMatchedEvidence(r LogChainRow, f logChainFault) logChainFault {
 	if f.Fault != faultUnknown {
 		return f
 	}
@@ -488,6 +485,10 @@ func logChainHumanFaultReason(r LogChainRow, f logChainFault) string {
 	if diagnosis := logChainDiagnose(logChainWithExactUpstreamDiagnostic(r)); diagnosis != nil {
 		return diagnosis.Reason
 	}
+	return logChainFallbackFaultReason(r, f)
+}
+
+func logChainFallbackFaultReason(r LogChainRow, f logChainFault) string {
 	if f.Fault == "" {
 		return ""
 	}
@@ -513,35 +514,10 @@ func logChainHumanFaultReason(r LogChainRow, f logChainFault) string {
 			}
 		}
 		if r.EndReason == logChainClientGoneEndReason {
-			if f.Fault == faultDownstream {
-				if r.EdgeEvidenceVerified && r.EdgeEvidence != nil && r.EdgeEvidence.Status == 499 {
-					return "入口日志确认客户先断开连接，未发现上游返回错误"
-				}
-				if r.CompletionTokens > 0 {
-					return "上游已经输出部分内容，客户随后断开连接（客户拿到的是部分回答）"
-				}
-				if r.UseTime >= 0 && r.UseTime <= logChainClientGoneNormalMaxSec {
-					return "客户在 3 秒内主动断开，当时还没有收到内容，按客户取消处理"
-				}
-				return "客户连接提前断开，现有入口证据更支持下游主动结束"
+			if logChainVerifiedClientDisconnect(r) {
+				return "入口日志记录客户端连接先关闭，取消原因待核对"
 			}
-			if f.Fault == faultUpstream {
-				if r.CompletionTokens > 0 {
-					return "上游虽已输出部分内容，但随后出现上游侧异常，客户连接中断"
-				}
-				return "上游超过 3 秒仍没有返回可用内容，客户等候后连接断开，问题更像上游响应过慢"
-			}
-			if f.Fault == faultOurs {
-				return "请求在我们这边的入口或转发过程中中断，客户连接随后断开"
-			}
-			// unknown：把已经知道的事实和缺失的证据同时说出来，不猜责任方。
-			if r.CompletionTokens > 0 {
-				return "上游曾输出部分内容后连接断开，但还缺少入口/上游流证据，暂时不能判断是谁导致中断"
-			}
-			if r.FirstByteMs > 0 {
-				return "上游已经开始响应但没有产出内容，连接随后断开；还缺少入口日志或上游流日志，暂时不能判断是上游停滞还是客户放弃"
-			}
-			return "连接断开且没有内容产出；还缺少入口或上游流日志，暂时不能判断是谁的问题"
+			return logChainClientGoneFault(r).Why
 		}
 		if f.Fault == faultUnknown {
 			switch {
@@ -551,14 +527,20 @@ func logChainHumanFaultReason(r LogChainRow, f logChainFault) string {
 				// 也不能排除入口/网络排队。因此保留 Fault=unknown，
 				// 但把高延迟事实写进人话摘要，告诉排障人员先核对哪里。
 				if logChainHighFirstByteHintEligible(r) {
-					return "等了 " + logChainFirstByteDelayText(r.FirstByteMs) + " 仍没有交付回答，也没有发生扣费；目前只能确认响应很慢，缺少入口或上游流日志，先查上游和入口"
+					return "日志记录首字耗时（NewAPI FRT）" + logChainFirstByteDelayText(r.FirstByteMs) + "、零输出且无计费记录，缺少入口或上游流日志"
 				}
-				return "没有交付回答，也没有发生扣费；目前没找到入口或上游错误日志，暂时不能判断是上游还是我们这边的问题"
+				return "日志零输出，无计费记录，需核对入口及应用流证据"
 			default:
 				if logChainHighFirstByteHintEligible(r) {
-					return "等了 " + logChainFirstByteDelayText(r.FirstByteMs) + " 才开始响应，链路明显偏慢；目前还缺入口或上游流日志，先查上游和入口"
+					return "日志记录首字耗时（NewAPI FRT）" + logChainFirstByteDelayText(r.FirstByteMs) + "，缺少入口或上游流日志"
 				}
-				return "请求确实失败了，但目前没有能区分上游和我们这边的入口/上游日志，暂时不能定责"
+				if containsAny(strings.Join(r.AnomalyTags, " "), "billing_unpaid") {
+					return "日志零输出，有计费记录，需核对"
+				}
+				if containsAny(strings.Join(r.AnomalyTags, " "), "billing_free") {
+					return "日志有输出，未记录扣费，需核对"
+				}
+				return "日志记录交付异常，缺少可区分责任方的证据"
 			}
 		}
 		if f.Fault == faultUpstream {
@@ -579,6 +561,10 @@ func logChainHumanFaultReason(r LogChainRow, f logChainFault) string {
 		}
 		return "客户连接或请求过程导致本次请求提前结束"
 	}
+	return logChainRequestErrorReason(r, f)
+}
+
+func logChainRequestErrorReason(r LogChainRow, f logChainFault) string {
 	// error_code 是上游或路由层记录的更具体事实。优先把它翻译成人话，
 	// 但只有责任方与代码语义一致时才使用，避免证据冲突时再造一层矛盾。
 	if reason := logChainHumanErrorCodeReason(r.UpstreamErrorCode, f.Fault); reason != "" {
@@ -686,15 +672,22 @@ func logChainHumanFaultReason(r LogChainRow, f logChainFault) string {
 	return "客户请求或客户端连接导致请求失败"
 }
 
-func logChainRefreshFaults(rows []LogChainRow) {
+func (r *LogChainRow) needsLogChainFaultRefresh() bool {
+	return r.Type == 5 || len(r.AnomalyTags) > 0
+}
+
+func logChainRefreshFaults(rows []LogChainRow) int {
+	refreshed := 0
 	for i := range rows {
-		if len(rows[i].AnomalyTags) == 0 && rows[i].Type != 5 {
+		if !rows[i].needsLogChainFaultRefresh() {
 			continue
 		}
 		rows[i] = logChainWithExactUpstreamDiagnostic(rows[i])
 		f := logChainAttributeFaultWithEvidence(rows[i], rows[i].AnomalyTags)
 		logChainApplyFault(&rows[i], f)
+		refreshed++
 	}
+	return refreshed
 }
 
 type logChainAttributionSummary struct {
@@ -813,14 +806,23 @@ func logChainAttributeFault(r LogChainRow, tags []string) logChainFault {
 	// —— 异常行（type=2 但有标签）——
 	for _, t := range tags {
 		switch t {
+		case anomalyResponseFailed:
+			return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
+				Why: "响应协议明确报告 failed；HTTP 状态、EOF、输出和计费不能覆盖这条协议失败事实"}
+		case anomalyResponseIncomplete:
+			return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
+				Why: "响应协议明确报告 incomplete；需按记录的完成原因区分正常输出上限与响应未完成"}
+		case anomalyRefusal:
+			return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
+				Why: "管理员日志明确记录模型拒绝；该事实不直接证明技术故障、客户违规或原厂责任"}
 		case logChainClientGoneEndReason:
 			return logChainClientGoneFault(r)
 		case "stream":
 			// 流传输真的出故障：timeout / scanner_error / panic / ping_fail 或未知取值。
 			// end_reason 是 new-api 写的事实，指向传输层，通常是上游侧的流异常；
 			// 但也可能是网络中途出问题，故给中可信度并把原值摆出来让人复核。
-			return logChainFault{Fault: faultUpstream, Confidence: faultConfMid,
-				Why: "流传输异常结束（end_reason=" + r.EndReason + "），通常为上游侧流故障"}
+			return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
+				Why: "流连接异常结束（end_reason=" + r.EndReason + "），缺少同次尝试的失败来源"}
 		}
 	}
 	// 未交付且未扣费只有“上游未返回可计费用量”这一事实，不能把日志中的“可能超时”
@@ -828,73 +830,23 @@ func logChainAttributeFault(r LogChainRow, tags []string) logChainFault {
 	for _, t := range tags {
 		if t == anomalyUndeliveredUnbilled {
 			return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
-				Why: "文本请求未交付且未扣费，上游未返回可计费用量；可能超时，但需结合流状态与日志原文核对"}
+				Why: "日志零输出，无计费记录，需核对流状态与日志原文"}
 		}
 	}
 	// 只有其它消费异常、没有流问题：扣费与交付不一致，但责任方无从判断。
 	// 这类需要人工核对计费口径，规则不该猜。
 	return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
-		Why: "计费与交付不一致，但无流中断等旁证，责任方需人工核对"}
+		Why: "日志中的输出与计费记录需核对，当前证据不足以确认交付结果或责任方"}
 }
 
-// logChainClientGoneFault 客户断连的归因。
-//
-// 判据只用四个客观事实，不猜客户心理：
-//   - 上游有没有开口（FirstByteMs > 0）
-//   - 什么时候开口（FirstByteMs 的值）
-//   - 开口后有没有产出（CompletionTokens）
-//   - 开口后客户又等了多久（UseTime - FirstByteMs）
-//
-// 阈值来自 2026-08-24 的 200 条无偏实测样本，见上方常量注释。
-// 用这套判据后可归因率从 32% 升到约 85%，且每一档都有实测条数支撑。
+// Usage and waiting time describe the row, never the party who cancelled.
 func logChainClientGoneFault(r LogChainRow) logChainFault {
-	sec := func(v int64) string { return strconv.FormatInt(v, 10) }
-
-	// **有产出必须最先判**：产出 token 是"上游确实响应过"的最强证据，
-	// 比首字延迟更可靠（FirstByteMs 可能因上游版本或字段缺失而为 0）。
-	// 顺序反了会出现"有 300 个 token 却说上游尚未开始返回内容"这种自相矛盾的依据。
-	if r.CompletionTokens > 0 {
-		// 实测 62/134。上游确实交付了内容，客户在流中途离开。
-		return logChainFault{Fault: faultDownstream, Confidence: faultConfMid,
-			Why: "上游已交付 " + strconv.FormatInt(r.CompletionTokens, 10) + " 个 token，客户在流传输中途断开——属客户侧行为"}
+	reason := "连接断开"
+	if r.UseTimeKnown && r.UseTime >= 0 {
+		reason = "等待 " + strconv.FormatInt(r.UseTime, 10) + " 秒后连接断开"
 	}
-
-	// —— 零产出：靠首字延迟判上游有没有开口 ——
-	if r.FirstByteMs <= 0 {
-		if r.UseTime <= logChainClientGoneNormalMaxSec {
-			// 实测 49/66。客户在上游来得及响应之前就取消了。
-			// 这是我最初判断反了的地方：无首字 + 耗时短指向**下游**，不是上游。
-			return logChainFault{Fault: faultDownstream, Confidence: faultConfHigh,
-				Why: "客户在 " + sec(r.UseTime) + " 秒内断开，上游尚未开始返回内容——属客户侧主动取消"}
-		}
-		// 超过 3 秒上游仍一字未回，按当前产品口径进入异常并指向上游响应过慢。
-		return logChainFault{Fault: faultUpstream, Confidence: faultConfMid,
-			Why: "客户等待 " + sec(r.UseTime) + " 秒，上游始终未返回任何内容（无首字延迟）——疑似上游无响应"}
-	}
-
-	// —— 上游已开口但零产出。先看开口本身是否已经很慢 ——
-	if r.FirstByteMs >= logChainCGSlowFirstByteMS {
-		// 实测 9 条。首字就要等 5 秒以上，上游慢是明确事实。
-		return logChainFault{Fault: faultUpstream, Confidence: faultConfMid,
-			Why: "上游首字延迟 " + strconv.FormatInt(r.FirstByteMs/1000, 10) + " 秒且此后无产出——上游开口过慢"}
-	}
-
-	// 开口及时但之后卡住：用"开口后又等了多久"区分是上游卡住还是客户走了。
-	afterOpen := r.UseTime - r.FirstByteMs/1000
-	switch {
-	case afterOpen >= logChainCGStallSec:
-		// 实测 20 条。上游及时开口后 10 秒以上没有产出，卡在上游。
-		return logChainFault{Fault: faultUpstream, Confidence: faultConfMid,
-			Why: "上游开口后 " + sec(afterOpen) + " 秒无任何产出——上游开口即停滞"}
-	case afterOpen < logChainCGLeaveAfterOpenSec:
-		// 实测 12 条。上游刚开口客户就走了，来不及归咎上游。
-		return logChainFault{Fault: faultDownstream, Confidence: faultConfMid,
-			Why: "上游已开口，客户在 " + sec(afterOpen) + " 秒内即断开——属客户侧行为"}
-	default:
-		// 实测 19 条。开口后 2~10 秒之间断开且零产出，两种解释都说得通，不猜。
-		return logChainFault{Fault: faultUnknown, Confidence: faultConfNone,
-			Why: "上游已开口但零产出，客户在 " + sec(afterOpen) + " 秒后断开——时长不足以区分上游停滞与客户放弃"}
-	}
+	reason += "，日志输出 " + strconv.FormatInt(r.CompletionTokens, 10) + " token。缺少入口日志或上游流日志，责任待判"
+	return logChainFault{Fault: faultUnknown, Confidence: faultConfNone, Why: reason, Reason: reason}
 }
 
 func logChainHumanErrorCodeReason(errorCode, fault string) string {
@@ -925,7 +877,11 @@ func logChainHumanErrorCodeReason(errorCode, fault string) string {
 		}
 	case "insufficient_user_quota":
 		if fault == faultOurs {
-			return "我们配置的上游账号额度不足，需要到上游充值或更换账号"
+			return "上游报告我方账号额度不足，需要到上游充值或更换账号"
+		}
+	case "account_quota_exceeded":
+		if fault == faultOurs {
+			return "上游报告我方账号额度超限，需要核对上游账号额度"
 		}
 	case "user:concurrency_limited":
 		if fault == faultOurs {

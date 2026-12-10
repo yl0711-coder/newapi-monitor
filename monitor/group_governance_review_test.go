@@ -227,6 +227,7 @@ func TestGGPressureAndSlowChannelsAllAppearInEvidence(t *testing.T) {
 func TestGGExplanationUsesExactRuleReferenceAndMissingKinds(t *testing.T) {
 	v := ggTestMetrics(1, 2000)[0]
 	v.Baseline.MeanMs = ggFloat(1000)
+	v.Baseline.frtRange = ggFRTRange{lower: 1000, upper: 1000}
 	v.Baseline.RPM = ggFloat(10)
 	r := ggEvaluate(&v, groupGovernancePolicy())[0]
 	ggDescribeRule(&v, &r, groupGovernancePolicy())

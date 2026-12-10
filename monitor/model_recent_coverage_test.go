@@ -88,8 +88,11 @@ func TestModelNormalSamplerPublishesLatestWithoutGovernanceAndSurvivesEnrichment
 		t.Fatal("latest FRT proof missing", frt, err)
 	}
 	m.cfg.GroupGovernanceEnabled = true
-	if err = m.storeDB.Callback().Create().Before("gorm:create").Register("gg-window-fail", func(tx *gorm.DB) {
+	injected := false
+	writer := m.queuedWriteStore()
+	if err = writer.Callback().Create().Before("gorm:create").Register("gg-window-fail", func(tx *gorm.DB) {
 		if tx.Statement.Table == "group_governance_error_minutes" {
+			injected = true
 			_ = tx.AddError(errors.New("enrichment failed"))
 		}
 	}); err != nil {
@@ -99,10 +102,13 @@ func TestModelNormalSamplerPublishesLatestWithoutGovernanceAndSurvivesEnrichment
 		t.Fatal(err)
 	}
 	read()
+	if !injected {
+		t.Fatal("governance publication did not exercise the injected failure")
+	}
 	if ok, _, _, _ := restarted.modelStatisticsFactsCoverage(context.Background(), from, now); !ok {
 		t.Fatal("optional governance failure blocked shared requests")
 	}
-	if err := m.storeDB.Callback().Create().Remove("gg-window-fail"); err != nil {
+	if err := writer.Callback().Create().Remove("gg-window-fail"); err != nil {
 		t.Fatal(err)
 	}
 	read()

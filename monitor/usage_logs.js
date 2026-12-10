@@ -42,7 +42,7 @@ const ICON={
 const st={
   inited:false,meta:null,items:[],total:0,page:1,pageSize:0,loading:false,
   applied:null,draft:null,expanded:false,masked:false,stat:null,seq:0,statSeq:0,
-  cols:loadCols(),datePop:false,
+  cols:loadCols(),datePop:false,linkedLog:false,
   pageCursors:new Map(),
   totalKnown:false,hasMore:false,countTask:null,countError:'',statRequested:false,
   // Exact list total of this search, reused while paging the same filter.
@@ -274,7 +274,7 @@ function renderToggle(){
   b.setAttribute('aria-expanded',String(st.expanded));
   b.classList.toggle('active',!st.expanded&&n>0);
   $('ulAdv').hidden=!st.expanded;
-  $('ulReset').disabled=!anyFilter(st.draft);
+  $('ulReset').disabled=!st.linkedLog&&!anyFilter(st.draft);
   $('ulDiagnosticHint').hidden=!(st.draft.message||['issues','rejected'].includes(st.draft.type));
   renderShortcuts();
 }
@@ -342,8 +342,11 @@ function renderColsPop(){
 // ---------- URL 状态（hash） ----------
 const FILTER_KEYS=['startTime','endTime','type','model','token','channel','group','username','requestId','upstreamRequestId','message'];
 const HASH_KEYS=[...FILTER_KEYS,'page','pageSize'];
-function readHash(){
-  const q=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1));
+function preferredPageSize(){
+  let size=0;try{size=Number(localStorage.getItem(PAGE_SIZE_KEY))}catch{}
+  return [10,20,30,40,50,100].includes(size)?size:(MOBILE()?20:100);
+}
+function readHash(q=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1))){
   const d={};for(const k of HASH_KEYS){const v=q.get(k);if(v!=null&&v!=='')d[k]=v}
   const out={startTime:Number(d.startTime)||0,endTime:Number(d.endTime)||0,type:/^(?:[0-7]|issues|rejected)$/.test(d.type||'')?d.type:'0',model:d.model||'',token:d.token||'',channel:d.channel||'',group:d.group||'',username:d.username||'',requestId:d.requestId||'',upstreamRequestId:d.upstreamRequestId||'',message:d.message||''};
   st.page=Math.max(1,Number(d.page)||1);
@@ -356,6 +359,10 @@ function writeHash(){
   if(st.page>1)q.set('page',String(st.page));
   if(st.pageSize)q.set('pageSize',String(st.pageSize));
   history.replaceState(null,'',location.pathname+location.search+'#'+q.toString());
+  if(st.linkedLog){
+    st.linkedLog=false;
+    renderToggle();
+  }
 }
 function queryParams(withPage){
   const a=st.applied,r=rangeOf(a),q=new URLSearchParams();
@@ -462,6 +469,7 @@ function prepareSearch(){
   st.stat=null;renderStats(true);
 }
 async function search(){
+  if(!$('ulModal').hidden)closeModal();
   const seq=st.activationSeq;readDraftFromInputs();
   // Repeated Enter must not keep killing/restarting the same running SQL.
   // Changed filters still supersede it immediately; completed searches
@@ -472,6 +480,7 @@ async function search(){
 }
 function reset(){
   const r=defaultRange();
+  if(st.linkedLog)st.pageSize=preferredPageSize();
   st.draft={startTime:r.start,endTime:r.end,type:'0',model:'',token:'',channel:'',group:'',username:'',requestId:'',upstreamRequestId:'',message:''};
   writeInputs();search();
 }
@@ -485,14 +494,24 @@ async function getJSON(url,signal){
   if(res.status===401){location.href='/login';throw new Error('未登录')}
   const j=await res.json().catch(()=>null);
   if(!j)throw new Error('HTTP '+res.status);
-  if(!j.success)throw new Error(j.message||'请求失败');
+  if(!j.success)throw new Error(j.message||j.error||'请求失败');
   return j.data;
   }catch(e){if(timedOut)throw new Error('查询等待超时，请缩小时间范围或增加筛选条件后重试');throw e}
   finally{clearTimeout(timer);if(signal)signal.removeEventListener('abort',abort)}
 }
-async function loadMeta(){
-  try{st.meta=await getJSON('/usage-logs/meta');if(!st.meta)throw new Error('站点设置为空')}
-  catch(e){st.meta=null;st.items=[];renderTable();$('ulTableWrap').innerHTML=`<div class="ul-empty"><b class="ul-err">暂时无法读取站点货币设置</b><div class="muted">${esc(e.message)}；请点击搜索重试。</div></div>`;$('ulStats').textContent='统计暂不可用';toast('读取站点设置失败：'+e.message);return false}
+async function loadMeta(signal){
+  const activation=st.activationSeq;
+  try{
+    const m=await getJSON('/usage-logs/meta',signal);
+    if(signal?.aborted||activation!==st.activationSeq)return false;
+    if(!m)throw new Error('站点设置为空');
+    st.meta=m;
+  }catch(e){
+    if(signal?.aborted||activation!==st.activationSeq)return false;
+    st.meta=null;st.items=[];renderTable();
+    $('ulTableWrap').innerHTML=`<div class="ul-empty"><b class="ul-err">暂时无法读取站点货币设置</b><div class="muted">${esc(e.message)}；请点击搜索重试。</div></div>`;
+    $('ulStats').textContent='统计暂不可用';toast('读取站点设置失败：'+e.message);return false;
+  }
   const dl=$('ulGroupList');if(dl)dl.innerHTML=(meta().groups||[]).filter(g=>g!=='auto').map(g=>`<option value="${esc(g)}">`).join('');
   return true;
 }
@@ -512,6 +531,7 @@ async function loadList(continuing=false){
     if(seq!==st.seq)return;
     if(bounded)applyScan(d);
     st.items=d.items||[];st.hasMore=!!d.has_more;st.pageSize=d.page_size||st.pageSize;
+    for(const item of st.items)if(item.id_text)item.id=item.id_text;
     const listKey=queryParams(false).toString();
     if(d.total_pending!==true){st.totalKnown=true;st.total=d.total||0;st.totalKey=listKey;st.totalCached=st.total}
     // Paging the same search reuses its exact total instead of re-running a
@@ -520,7 +540,7 @@ async function loadList(continuing=false){
     else{st.totalKnown=false;st.total=0}
     // A successful response supersedes any stale anchors after this page.
     for(const key of st.pageCursors.keys())if(key>st.page)st.pageCursors.delete(key);
-    if(d.next_cursor)st.pageCursors.set(st.page+1,d.next_cursor);
+    if(d.next_cursor)st.pageCursors.set(st.page+1,{...d.next_cursor,id:st.items.at(-1)?.id_text||d.next_cursor.id});
     const pages=Math.max(1,Math.ceil(st.total/st.pageSize));
     if(!bounded&&st.totalKnown&&st.page>pages&&st.total>0&&!st.items.length){st.page=pages;writeHash();return loadList()}
     observeConsumption(d);
@@ -813,8 +833,8 @@ function copy(text){if(!text)return;(navigator.clipboard?navigator.clipboard.wri
 function toast(msg){let el=$('ulToast');if(!el){el=document.createElement('div');el.id='ulToast';el.className='ul-toast';document.body.appendChild(el)}el.textContent=msg;el.classList.add('show');clearTimeout(el._t);el._t=setTimeout(()=>el.classList.remove('show'),2200)}
 
 // ---------- 弹窗 ----------
-function openModal(title,body,foot,wide){st.modalSeq=(st.modalSeq||0)+1;if(st.userAbort){st.userAbort.abort();st.userAbort=null}$('ulModalTitle').innerHTML=title;$('ulModalBody').innerHTML=body;$('ulModalFoot').innerHTML=foot||'';$('ulModal').hidden=false;$('ulModal').querySelector('.ul-dialog').classList.toggle('wide',!!wide)}
-function closeModal(){st.modalSeq=(st.modalSeq||0)+1;$('ulModal').hidden=true;if(st.userAbort){st.userAbort.abort();st.userAbort=null}}
+function openModal(title,body,foot,wide){st.modalSeq=(st.modalSeq||0)+1;if(st.modalAbort){st.modalAbort.abort();st.modalAbort=null}$('ulModalTitle').innerHTML=title;$('ulModalBody').innerHTML=body;$('ulModalFoot').innerHTML=foot||'';$('ulModal').hidden=false;$('ulModal').querySelector('.ul-dialog').classList.toggle('wide',!!wide)}
+function closeModal(){st.modalSeq=(st.modalSeq||0)+1;$('ulModal').hidden=true;if(st.modalAbort){st.modalAbort.abort();st.modalAbort=null}}
 
 // ---------- 常用用户快捷标签（每个管理员各自一份，存监控本地库） ----------
 async function postJSON(url,body){
@@ -1035,7 +1055,7 @@ function openDetail(it){
 }
 async function openUser(id){
   openModal('用户信息','<div class="ul-empty"><span class="ul-spin big"></span><div class="muted">加载中…</div></div>');
-  const seq=st.modalSeq,ctrl=new AbortController();st.userAbort=ctrl;
+  const seq=st.modalSeq,ctrl=new AbortController();st.modalAbort=ctrl;
   try{
     const u=await getJSON('/usage-logs/user/'+encodeURIComponent(id),ctrl.signal);
     if(seq!==st.modalSeq)return;
@@ -1053,20 +1073,53 @@ async function openUser(id){
 }
 
 // ---------- 入口 ----------
+async function openLinkedLog(epoch,id){
+  st.items=[];st.total=0;st.totalKnown=false;st.hasMore=false;st.stat=null;st.rates=null;
+  $('ulPager').textContent='';
+  $('ulStats').textContent='按消费日志 ID 精确定位';
+  $('ulTableWrap').textContent='可使用上方条件搜索其他日志。';
+  $('ulTableWrap').classList.remove('refreshing');
+  $('ulSearch').disabled=false;$('ulSearch').classList.remove('loading');updateQueryControls();
+  openModal('消费日志详情','正在读取这笔消费日志…');
+  $('ulModalClose').focus();
+  const seq=st.modalSeq,ctrl=new AbortController();st.modalAbort=ctrl;
+  try{
+    const params=new URLSearchParams({source_epoch:epoch,log_id:id});
+    const item=await getJSON('/usage-logs/detail?'+params,ctrl.signal);
+    if(seq!==st.modalSeq)return;
+    if(item?.source_epoch!==epoch||item.id!==id||item.type!==2)throw new Error('返回记录与所选消费不一致');
+    if(!st.meta&&!await loadMeta(ctrl.signal))throw new Error('暂时无法读取站点货币设置，请稍后重试');
+    if(seq!==st.modalSeq)return;
+    st.items=[item];st.total=1;st.totalKnown=true;renderTable();
+    $('ulPager').textContent='消费日志 ID '+id+' · 1 笔';
+    openDetail(item);
+  }catch(e){
+    if(seq!==st.modalSeq||ctrl.signal.aborted)return;
+    $('ulModalBody').textContent=e.message;
+    $('ulTableWrap').textContent=e.message;
+  }finally{if(st.modalAbort===ctrl)st.modalAbort=null}
+}
+
 async function activate(){
+  if(st.inited)deactivate();
   const seq=(st.activationSeq||0)+1;st.activationSeq=seq;
   if(!st.inited){
     st.inited=true;shell();loadShortcuts();
-    if(!st.pageSize){let ps=0;try{ps=Number(localStorage.getItem(PAGE_SIZE_KEY))}catch{}st.pageSize=[10,20,30,40,50,100].includes(ps)?ps:(MOBILE()?20:100)}
+    if(!st.pageSize)st.pageSize=preferredPageSize();
   }
-  const fromHash=readHash();
+  const params=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1));
+  const fromHash=readHash(params);
   // Pin the default range to the displayed selection. Otherwise each page
   // change silently advances its upper bound and changes the query scope.
   const range=rangeOf(fromHash);fromHash.startTime=range.start;fromHash.endTime=range.end;
   st.pageCursors.clear();st.totalKey=null;st.totalCached=null;
   st.draft={...fromHash};st.applied={...fromHash};
   if(boundedDiagnosticSearch())st.page=1;
+  st.linkedLog=params.has('source_epoch')||params.has('log_id');
   writeInputs();
+  if(st.linkedLog){
+    return openLinkedLog(params.get('source_epoch')||'',params.get('log_id')||'');
+  }
   if(!st.meta&&!await loadMeta())return;
   if(seq!==st.activationSeq)return;
   prepareSearch();loadList();

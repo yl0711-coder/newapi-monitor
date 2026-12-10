@@ -870,6 +870,9 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 			if calendarEnabled {
 				script = strings.Replace(script, "/*MONTHLY_CALENDAR_ENABLED*/ false", "/*MONTHLY_CALENDAR_ENABLED*/ true", 1)
 			}
+			if m.cfg.LogChainOnDemandOnly {
+				script = strings.Replace(script, "/*MONTHLY_ON_DEMAND*/ false", "/*MONTHLY_ON_DEMAND*/ true", 1)
+			}
 			html = strings.Replace(html, "</body>", "<script>"+script+"</script></body>", 1)
 		}
 		c.String(http.StatusOK, html)

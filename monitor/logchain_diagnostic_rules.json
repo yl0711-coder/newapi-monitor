@@ -3322,7 +3322,7 @@
   },
   {
     "id": "LC-136",
-    "version": "2026-11-08.1",
+    "version": "2026-11-16.1",
     "document_lines": [
       218,
       219
@@ -3343,12 +3343,14 @@
       "upstream_request_id"
     ],
     "cause_known": false,
+    "direct_status_rule": "LC-DIRECT-UPSTREAM-STATUS-v1",
+    "direct_status_condition": "same attempt + channel + upstream source + unique HTTP status",
     "document_reason": "上游返回 502。依据：channel + 上游 502",
     "document_example": "bad response status code 502"
   },
   {
     "id": "LC-137",
-    "version": "2026-11-08.1",
+    "version": "2026-11-16.1",
     "document_lines": [
       220
     ],
@@ -3368,6 +3370,8 @@
       "upstream_request_id"
     ],
     "cause_known": false,
+    "direct_status_rule": "LC-DIRECT-UPSTREAM-STATUS-v1",
+    "direct_status_condition": "same attempt + channel + upstream source + unique HTTP status",
     "document_reason": "上游通用 openai_error。依据不足",
     "document_example": "openai_error"
   },
@@ -4646,5 +4650,33 @@
     "cause_known": true,
     "document_reason": "源站 120 秒内未返回完整响应（Proxy Read Timeout）。依据：耗时 + CF 文案",
     "document_example": "The origin did not return a complete response within the 120-second Proxy Read Timeout"
+  },
+  {
+    "id": "original_route_unavailable",
+    "version": "2026-11-29.1",
+    "status": 503,
+    "pattern": "(?i)\\boriginal_route_unavailable\\b",
+    "profile": "attempt",
+    "reason": "会话原路由不可用",
+    "action": "核对同次尝试的错误码和实际转发路径",
+    "required_fields": [
+      "error_source",
+      "attempt_id"
+    ],
+    "cause_known": true
+  },
+  {
+    "id": "missing_original_thinking_blocks",
+    "version": "2026-11-29.1",
+    "status": 400,
+    "pattern": "(?i)\\bmissing original thinking blocks\\b",
+    "profile": "attempt",
+    "reason": "工具续接失败：缺少原始推理块",
+    "action": "核对同次尝试的错误码和实际转发路径",
+    "required_fields": [
+      "error_source",
+      "attempt_id"
+    ],
+    "cause_known": true
   }
 ]

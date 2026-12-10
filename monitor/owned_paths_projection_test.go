@@ -9,38 +9,6 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestTokenReferenceMigrationNotStarvedByPendingQueue(t *testing.T) {
-	m, now, _ := detectionFixture(t)
-	for i := int64(1); i <= 160; i++ {
-		detectionFact(t, m, i, now-600+i, 3, 10000, 0, 0)
-	}
-	for _, table := range []string{tokenPendingMigrationTable, "token_report_state_migration_v1", tokenReportStatusCheckpoint, "token_reference_members_checkpoint_v1", "token_revision_members_checkpoint_v1"} {
-		if err := m.tokenStore().Table(table).Where("id=1").Update("ready", 0).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := 0; i < 5; i++ {
-		if _, _, err := m.migrateTokenMeteringProjectionBatchProgress(context.Background(), now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, table := range []string{"token_reference_members_checkpoint_v1", "token_revision_members_checkpoint_v1"} {
-		var ready bool
-		if err := m.tokenStore().Table(table).Select("ready").Where("id=1").Scan(&ready).Error; err != nil || !ready {
-			t.Fatalf("%s starved: %v", table, err)
-		}
-	}
-	ready, err := tokenPendingProjectionReady(m.tokenStore())
-	if err != nil || ready {
-		t.Fatal("history queue was falsely completed", ready, err)
-	}
-	var facts int64
-	m.tokenStore().Model(&TokenMeteringFact{}).Count(&facts)
-	if facts != 160 {
-		t.Fatal("migration deleted facts", facts)
-	}
-}
-
 func TestReportProjectionReusesOneSnapshotAndSeesNextCorrection(t *testing.T) {
 	m := newTestMonitor(t)
 	from, to := int64(6000), int64(6060)

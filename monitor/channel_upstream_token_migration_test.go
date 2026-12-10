@@ -91,7 +91,11 @@ func TestUpstreamTokenMigrationPinsFreshDualStoreRollbackPoint(t *testing.T) {
 						}
 					}
 					snapshotMain := openReadOnlyTestStore(t, filepath.Join(current, preMigrationMainSnapshotName))
-					for _, table := range []string{"channel_upstream_token_configs", "channel_upstream_token_scan_checkpoints", "channel_upstream_token_work_states", "incidents", "incident_ingest_cursors", "token_metering_facts", "token_detection_currents", "token_detection_revisions", "token_detection_references", "token_detection_states", "token_detection_buckets", "token_evidence_exports", "token_delivery_audits", "token_notify_outboxes", "token_notify_targets", "token_delivery_states", "portal_monthly_bills", "portal_monthly_bill_withdrawals"} {
+					addedTables := []string{
+						"channel_upstream_token_configs", "channel_upstream_token_scan_checkpoints", "channel_upstream_token_work_states",
+						"incidents", "incident_ingest_cursors", "portal_monthly_bills", "portal_monthly_bill_withdrawals",
+					}
+					for _, table := range append(addedTables, tokenMeterTestTables...) {
 						if sqliteHasTable(t, snapshotMain, table) || !sqliteHasTable(t, mainWriter, table) {
 							t.Fatalf("table %s must be added only after the fresh backup", table)
 						}

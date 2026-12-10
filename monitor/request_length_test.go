@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +22,7 @@ func TestRequestLengthCloudWatchParsingAndLocalPersistence(t *testing.T) {
 	for _, tc := range []struct {
 		value, state string
 		want         *int64
-	}{{"", "missing", nil}, {"null", "null", nil}, {"0", "valid", ptrTokenMetering(0)}, {`"1234"`, "valid", ptrTokenMetering(1234)}, {`"-"`, "sentinel", nil}, {"1.5", "invalid", nil}, {`"bad"`, "invalid", nil}} {
+	}{{"", "missing", nil}, {"null", "null", nil}, {"0", "valid", cwInt64Pointer(0)}, {`"1234"`, "valid", cwInt64Pointer(1234)}, {`"-"`, "sentinel", nil}, {"1.5", "invalid", nil}, {`"bad"`, "invalid", nil}} {
 		t.Run(tc.state+tc.value, func(t *testing.T) {
 			now := time.Now().Unix()
 			message := `{"log_schema":2,"request_method":"POST","uri":"/v1/responses","status":"200","request_time":"0.1","oneapi_request_id":"synthetic","request_completion":"OK"`
@@ -29,10 +31,10 @@ func TestRequestLengthCloudWatchParsingAndLocalPersistence(t *testing.T) {
 			}
 			message += "}"
 			item, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNginx, EventID: "synthetic-event", TimestampMS: now * 1000, Message: message})
-			if err != nil || item.RequestLengthState != tc.state || !sameTokenMeteringLength(item.RequestLength, tc.want) {
+			if err != nil || item.RequestLengthState != tc.state || !reflect.DeepEqual(item.RequestLength, tc.want) {
 				t.Fatalf("%+v %v", item, err)
 			}
-			m, _, _ := tokenMeteringFixture(t)
+			m, _ := newCloudWatchNginxRecoveryTestMonitor(t)
 			// Existing checkpoint tables used by the continuous writer, with no source calls.
 			if err := m.nginxEvidenceDB.AutoMigrate(&CloudWatchNginxEvidenceCheckpoint{}); err != nil {
 				t.Fatal(err)
@@ -44,7 +46,7 @@ func TestRequestLengthCloudWatchParsingAndLocalPersistence(t *testing.T) {
 			if err := m.nginxEvidenceDB.First(&row).Error; err != nil {
 				t.Fatal(err)
 			}
-			if row.RequestLengthState != tc.state || !sameTokenMeteringLength(row.RequestLength, tc.want) {
+			if row.RequestLengthState != tc.state || !reflect.DeepEqual(row.RequestLength, tc.want) {
 				t.Fatalf("%+v", row)
 			}
 		})
@@ -56,8 +58,8 @@ func TestRequestLengthCloudWatchParsingAndLocalPersistence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		item.RequestLength = ptrTokenMetering(-1)
-		m, _, _ := tokenMeteringFixture(t)
+		item.RequestLength = cwInt64Pointer(-1)
+		m, _ := newCloudWatchNginxRecoveryTestMonitor(t)
 		if err := m.nginxEvidenceDB.AutoMigrate(&CloudWatchNginxEvidenceCheckpoint{}); err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +89,7 @@ func TestRequestLengthNodePayloadOldHashShapeAndIngest(t *testing.T) {
 	m := newTestMonitor(t)
 	enableTestNginxEvidence(t, m)
 	in := validEvidenceBatch()
-	in.Events[0].RequestLength = ptrTokenMetering(0)
+	in.Events[0].RequestLength = cwInt64Pointer(0)
 	in.Events[0].RequestLengthState = "valid"
 	in.Events[0].RequestLengthVersion = "request-length-v1"
 	if w := postNginxEvidence(t, m, in); w.Code != 200 {
@@ -108,7 +110,9 @@ func TestRequestLengthMigrationBackupsAndHistoricalUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := legacy.Exec("CREATE TABLE nginx_request_evidences (event_id TEXT PRIMARY KEY, event_ms INTEGER); INSERT INTO nginx_request_evidences VALUES ('old',1)"); err != nil {
+	if _, err := legacy.Exec(`CREATE TABLE nginx_request_evidences (event_id TEXT PRIMARY KEY, event_ms INTEGER,
+		request_length INTEGER, request_length_state TEXT, request_length_version TEXT);
+		INSERT INTO nginx_request_evidences(event_id,event_ms) VALUES ('old',1)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacy.Close(); err != nil {
@@ -117,9 +121,14 @@ func TestRequestLengthMigrationBackupsAndHistoricalUnknown(t *testing.T) {
 	if err := backupNginxLengthMigration(path); err != nil {
 		t.Fatal(err)
 	}
-	backups, err := filepath.Glob(filepath.Join(root, "nginx-evidence-migration-backups", preMigrationSnapshotPrefix+"*"))
-	if err != nil || len(backups) == 0 {
-		t.Fatalf("snapshot absent %v %v", backups, err)
+	backupDir := filepath.Join(root, "nginx-evidence-migration-backups")
+	backups := preMigrationSnapshotDirs(t, backupDir)
+	if len(backups) != 1 {
+		t.Fatalf("expected one pre-migration snapshot, got %v", backups)
+	}
+	manifest, _, err := loadAndVerifyPreMigrationSnapshot(t.Context(), backups[0])
+	if err != nil || len(manifest.Stores) != 1 || manifest.Stores[0].TableRows["nginx_request_evidences"] != 1 {
+		t.Fatalf("snapshot did not preserve the evidence row: %v", err)
 	}
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
@@ -128,27 +137,22 @@ func TestRequestLengthMigrationBackupsAndHistoricalUnknown(t *testing.T) {
 	dbSQL, _ := db.DB()
 	defer dbSQL.Close()
 	// Add only the nullable fields here; older unrelated schemas are outside this migration.
-	if err := db.Exec("ALTER TABLE nginx_request_evidences ADD COLUMN request_length INTEGER").Error; err != nil {
-		t.Fatal(err)
+	for _, column := range []string{"content_length INTEGER", "content_length_state TEXT", "content_encoding TEXT"} {
+		if err := db.Exec("ALTER TABLE nginx_request_evidences ADD COLUMN " + column).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := db.Exec("ALTER TABLE nginx_request_evidences ADD COLUMN request_length_state TEXT").Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Exec("ALTER TABLE nginx_request_evidences ADD COLUMN request_length_version TEXT").Error; err != nil {
-		t.Fatal(err)
-	}
-	var row struct {
-		Length *int64
-		State  *string
-	}
-	if err := db.Raw("SELECT request_length AS length, request_length_state AS state FROM nginx_request_evidences").Scan(&row).Error; err != nil {
-		t.Fatal(err)
-	}
-	if row.Length != nil || row.State != nil {
-		t.Fatalf("historical null turned into zero %+v", row)
+	var unknown int64
+	if err := db.Raw(`SELECT COUNT(*) FROM nginx_request_evidences WHERE event_id='old'
+		AND request_length IS NULL AND request_length_state IS NULL AND request_length_version IS NULL
+		AND content_length IS NULL AND content_length_state IS NULL AND content_encoding IS NULL`).Scan(&unknown).Error; err != nil || unknown != 1 {
+		t.Fatalf("historical lengths and encoding must remain unknown: rows=%d err=%v", unknown, err)
 	}
 	if err := backupNginxLengthMigration(path); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(preMigrationSnapshotDirs(t, backupDir), backups) {
+		t.Fatal("an already migrated store replaced its recovery snapshot")
 	}
 }
 func TestRequestLengthMigrationBackupFailureDoesNotAlterSource(t *testing.T) {
@@ -189,8 +193,16 @@ func TestRequestLengthAllFixedNginxProjections(t *testing.T) {
 		{cwQueryWorkerRequestID, "synthetic-id"}, {cwQueryWorkerPath, "/v1/responses"}, {cwQueryWorkerNginxContinuous, ""},
 	} {
 		_, query, _, err := buildCloudWatchInsightsQuery(cloudWatchInsightsRequest{Kind: tc.kind, From: now.Add(-time.Minute), To: now, Value: tc.value, Limit: 10})
-		if err != nil || !strings.Contains(query, "bytes_sent, request_length, request_completion") {
-			t.Fatalf("%s: %s %v", tc.kind, query, err)
+		if err != nil {
+			t.Fatal(tc.kind, err)
+		}
+		_, projection, _ := strings.Cut(query, " | fields ")
+		projection, _, _ = strings.Cut(projection, " | ")
+		fields := strings.Split(projection, ", ")
+		for _, required := range []string{"bytes_sent", "request_length", "content_length", "content_encoding", "request_completion"} {
+			if !slices.Contains(fields, required) {
+				t.Fatalf("%s missing projected field %s: %s", tc.kind, required, projection)
+			}
 		}
 	}
 }

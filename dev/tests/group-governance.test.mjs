@@ -9,7 +9,7 @@ function harness(){
  const document={hidden:false,getElementById:element,addEventListener:(k,f)=>events.set(k,f)};
  const window={addEventListener:(k,f)=>events.set(k,f),MonitorView:{preserve:(el,fn)=>fn()},monitorNavigate:(...args)=>navigations.push(args)};
  const context=vm.createContext({window,document,TextEncoder,URLSearchParams,AbortController,Intl,Date,location:{href:''},setTimeout(f,ms){const id=++next;timers.set(id,{f,ms});return id},clearTimeout:id=>timers.delete(id),fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve,reject}))});
- const source=read('group_governance.js'),end=source.lastIndexOf('})();');vm.runInContext(source.slice(0,end)+'\nglobalThis.testing={state,load,render,renderHeader,filtered,groups,channelHTML,actionHTML,groupHTML,channelDetails,channelEvidence,priority,openTroubleshooting,key};\n'+source.slice(end),context);
+ const source=read('group_governance.js'),end=source.lastIndexOf('})();');vm.runInContext(source.slice(0,end)+'\nglobalThis.testing={state,load,render,renderHeader,filtered,groups,channelHTML,actionHTML,groupHTML,channelDetails,channelEvidence,priority,openTroubleshooting,key,governanceErrorReason};\n'+source.slice(end),context);
  return {...context.testing,window,document,element,requests,timers,events,navigations};
 }
 const model={key:'model-key',group:'g',model:'m',channel_id:1,channel_name:'c1',channel_status:1,status:'unchanged',from_ts:1700000000,to_ts:1700000300,window_minutes:5,requests:50,rpm:10,peak_rpm:12,frt:{mean_ms:1000,observed:50,p50_ms:900,p95_ms:1600,over_3s:0,over_3s_pct:0,coverage_complete:true},over_5s:0,over_10s:0,over_5s_pct:0,over_10s_pct:0,comparison:{count:5,p50_ms:1000,p80_ms:1100,p90_ms:1500,position:2,above_median_pct:0},baseline:{mean_ms:900,rpm:8,minutes:30},rules:[{id:'frt_attention',eligible:true,hit:false,hits:0,recoveries:0,actual:1000,threshold:1300,reason:'未达到触发线'}],requests_complete:true,errors_complete:true,attributed_errors:0,pending_errors:0,other_errors:0,fault_rate_pct:0,error_reasons:[],actions:[],alternatives:[],checks:[],missing:[],trend:[]};
@@ -17,15 +17,38 @@ const channel={...model,model:'',key:'channel-key',models:['m','m2'],frt_source_
 function report(m={}){return {enabled:true,state:{last_success_at:1700000300,current_group_count:2},groups:[{group:'g',current:true,channels:[{id:1,name:'c1',status:1}],enabled_channels:1},{group:'idle',current:true,channels:[],enabled_channels:0}],realtime:{rule_version:'fixture',status:'ready',generated_at:1700000340,metrics_through_ts:1700000300,config_snapshot_at:1700000300,finalize_delay_seconds:120,adjustment_count:0,pause_count:0,increase_count:0,requests_complete:true,channels:[{...channel,...m}],actions:[]}}}
 const response=data=>({ok:true,status:200,json:async()=>data});
 
+test('governance reuses 402 account ownership and quota meaning',()=>{
+ const h=harness();
+ for(const [code,owner,want] of [['insufficient_user_quota','platform','上游报告我方账号额度不足'],['account_quota_exceeded','platform','上游报告我方账号额度超限'],['account_quota_exceeded','upstream','上游账号额度超限'],['insufficient_balance','upstream','上游账号余额不足']]){
+  assert.equal(h.governanceErrorReason({code,responsibility_code:owner,reason:'上游账号余额不足'}),want);
+ }
+ const rows=[
+  ['insufficient_user_quota','platform','上游报告我方账号额度不足'],
+  ['account_quota_exceeded','platform','上游报告我方账号额度超限'],
+  ['insufficient_balance','upstream','上游账号余额不足']
+ ].map(([code,owner,reason],i)=>({code,responsibility_code:owner,reason,count:1,fault_class:'auth_quota_account',evidence_level:'exact',variant:code==='insufficient_balance'?'balance':code==='account_quota_exceeded'?'quota_exceeded':'quota_insufficient',samples:[{log_id:i+1}]}));
+ const m={...channel,error_reasons:rows};
+ h.state.report=report();h.state.open.add(h.key('basis',m.key));
+ const html=h.channelEvidence(m);for(const [, ,reason] of rows.map(r=>[r.code,r.responsibility_code,h.governanceErrorReason(r)])){assert.ok(html.includes(reason),reason)}
+ assert.ok(html.includes('平台'));assert.ok(html.includes('上游'));
+ const generic=h.channelEvidence({...channel,error_reasons:[
+  {fault_class:'transport_timeout',evidence_level:'exact',responsibility_code:'insufficient_evidence',reason:'传输超时，责任待判',count:1},
+  {fault_class:'rate_limit_capacity',evidence_level:'exact',responsibility_code:'platform',reason:'平台限流',count:1},
+  {fault_class:'auth_quota_account',evidence_level:'exact',responsibility_code:'upstream',reason:'上游账号余额不足',count:1}
+ ]});
+ assert.ok(generic.includes('传输超时'));assert.ok(generic.includes('限流或容量'));assert.ok(generic.includes('账号额度'));
+ assert.ok(!generic.includes('上游响应超时'));assert.ok(!generic.includes('上游限流或容量'));assert.ok(!generic.includes('上游账号余额或额度'));
+});
+
 test('group and channel disclosures retain complete evidence and escape source values',()=>{
  const h=harness();h.state.report=report({models:['<bad>'],channel_name:'<unsafe>'});h.state.open.add(h.key('group','g'));h.state.open.add(h.key('channel','g',1));h.state.open.add(h.key('basis',channel.key));h.renderHeader();h.render();
  const html=h.element('ggRows').innerHTML;
- for(const section of ['调整事项与影响范围','首字耗时','同模型比较与连续评估','渠道汇总与正常基准','请求量','具体错误与排障样本','分钟趋势','数据状态与来源'])assert.ok(html.includes(section),section);
+ for(const section of ['调整事项与影响范围','典型首字（P50）','P95','超过 3 秒','同模型比较与连续评估','渠道汇总与正常基准','请求量','具体错误与排障样本','分钟趋势','数据状态与来源'])assert.ok(html.includes(section),section);
  assert.ok(html.includes('&lt;bad&gt;'));assert.ok(!html.includes('<unsafe>'));assert.equal(h.element('ggTotal').textContent,'2');assert.ok(html.includes('idle'));
 });
 test('unknown metrics and coverage cannot be formatted as zero or normal',()=>{
  const h=harness();h.state.report=report();const html=h.channelDetails({...channel,status:'pending',frt:{},fault_rate_pct:null,errors_complete:false,decision:{label:'暂无法判断',reason:'错误归责尚未完成',frt:'无有效首字耗时样本，暂不能比较速度',gaps:['日志原文尚未补取']}});
- assert.ok(html.includes('0 次 · 不可计算'));assert.ok(html.includes('日志原文尚未补取'));assert.ok(html.includes('错误归责尚未完成'));assert.ok(html.includes('首字耗时</small><b>不可计算'));assert.ok(!html.includes('首字耗时</small><b>0'));
+ assert.ok(html.includes('0 次 · 不可计算'));assert.ok(html.includes('日志原文尚未补取'));assert.ok(html.includes('错误归责尚未完成'));assert.ok(html.includes('典型首字（P50）</small><b>不可计算'));assert.ok(!html.includes('典型首字（P50）</small><b>0'));
 });
 test('status and search filter use channel/model evidence while top counts stay deduplicated',()=>{
  const h=harness();h.state.report=report({status:'pause',actions:['pause:1']});h.state.report.realtime.actions=[{id:'pause:1',kind:'pause',channel_id:1,scope:['g / m']}];h.state.report.realtime.adjustment_count=1;h.state.report.realtime.pause_count=1;
@@ -75,6 +98,27 @@ test('opening a channel presents one set of totals and a single backend recommen
  assert.equal((html.match(/class="gg-core"/g)||[]).length,3);assert.equal((html.match(/请求量增加70%/g)||[]).length,1);assert.ok(!html.includes('gg-model-row'));assert.ok(!html.includes('gg-detail-box'));assert.equal(h.requests.length,0);
 });
 
+test('scope conflict remains pending on each channel and unique in each aligned window',()=>{
+ const h=harness();
+ h.state.report=report();
+ h.state.report.realtime.attempt_conflict_windows=[
+  {window_minutes:15,requests:10,pending_errors:3,unique_scope_conflicts:1},
+  {window_minutes:30,requests:11,pending_errors:3,unique_scope_conflicts:1},
+ ];
+ h.renderHeader();
+ for(const [minutes,requests] of [[15,10],[30,11]]){
+  assert.ok(h.element('ggAlert').textContent.includes(`近 ${minutes} 分钟共 ${requests} 条请求尝试记录，全窗待判 3 次，其中归属冲突 1 次`));
+ }
+ for(const [id,pending] of [[1,3],[2,1]]){
+  const m={...channel,channel_id:id,pending_errors:pending,fault_rate_pct:null,errors_complete:false,decision:{...channel.decision,gaps:['1 次请求尝试的渠道、分组或模型归属冲突，渠道故障率不可计算']}};
+  h.state.open.add(h.key('basis',m.key));
+  const html=h.channelDetails(m);
+  assert.ok(html.includes('归属冲突，渠道故障率不可计算'));
+  assert.ok(html.includes(`待判错误</small><b>${pending} 次`));
+  assert.ok(html.includes('次 · 不可计算'));
+ }
+});
+
 test('merged action shows exact triggering channels and backend numbers without busiest-channel inference',()=>{
  const h=harness();h.state.report=report();const action={id:'increase:g:m',kind:'increase',subtypes:['capacity','backup'],group:'g',model:'m',scope:['g / m'],reason:'补容量并增加独立备用',triggers:[{channel_id:9,channel_name:'真实触发',model:'m',from_ts:model.from_ts,to_ts:model.to_ts,rule:{id:'frt_attention',unit:'ms',actual:3440,comparison:2000,threshold:2600,hits:2,active:true,description:'当前 3.44 秒，参照为 2.00 秒，触发线为 2.60 秒。最近 3 个新分钟中已评估 3 个，2 次满足条件，持续条件已成立。'}}]};
  const html=h.actionHTML(action);for(const s of ['#9','真实触发','3.44 秒','2.60 秒','最近 3 个新分钟中已评估 3 个，2 次满足条件','补充容量','增加独立备用'])assert.ok(html.includes(s),s);assert.ok(!html.includes('3440'));
@@ -88,9 +132,17 @@ test('configuration-triggered backup renders its backend explanation without inv
 
 test('three indicators and one advice keep thresholds and model comparisons collapsed',()=>{
  const h=harness();h.state.report=report();const html=h.channelDetails({...channel,decision:{label:'不用调整',reason:'正常增长无需调整',frt:'当前1秒，比较线1.3秒。',errors:'未发现渠道错误。',traffic:'流量增加但性能正常。',gaps:['正常基准不足']}});
- assert.ok(html.indexOf('首字耗时</small>')<html.indexOf('已确认渠道／上游错误</small>'));assert.ok(html.indexOf('已确认渠道／上游错误</small>')<html.indexOf('请求量</small>'));
+ assert.ok(html.indexOf('典型首字（P50）</small>')>=0&&html.indexOf('典型首字（P50）</small>')<html.indexOf('已确认渠道／上游错误</small>'));assert.ok(html.indexOf('已确认渠道／上游错误</small>')<html.indexOf('请求量</small>'));
  assert.match(html,/查看详细依据/);assert.ok(!html.includes('分钟趋势'));assert.ok(!html.includes('同模型比较与连续评估'));assert.match(html,/正常基准不足/);assert.match(html,/包含失败重试/);
- h.state.open.add(h.key('basis',channel.key));const expanded=h.channelDetails(channel);assert.match(expanded,/单次请求耗时/);assert.match(expanded,/不是渠道平均耗时的分位线/);assert.match(expanded,/分钟趋势/);
+ h.state.open.add(h.key('basis',channel.key));const expanded=h.channelDetails(channel);assert.match(expanded,/可比较渠道每条贡献一个 P50/);assert.match(expanded,/可比渠道首字 P50 的中位数/);assert.match(expanded,/分钟趋势/);
+});
+
+test('channel displays the aligned FRT cutoff, open P50/P95 and unavailable mean',()=>{
+ const h=harness(),html=h.channelDetails({...channel,frt_through_ts:1700000240,frt:{...channel.frt,mean_ms:null,p50_ms:10000,p50_open:true,p95_ms:12000,p95_open:true,over_3s_pct:23.45,coverage_complete:false},decision:{...channel.decision,frt:'开口桶跨越阈值，速度证据不足'}});
+ assert.match(html,/典型首字（P50）<\/small><b>&gt;10 秒/);
+ assert.match(html,/P95 &gt;10 秒 · 超过 3 秒 23\.45% · 有效样本 50/);
+ assert.match(html,/平均首字 不可计算 · 首字数据截至 .*06:17:20.*覆盖未完整/);
+ assert.match(html,/速度证据不足/);
 });
 
 test('priority puts actionable and active groups first with stable ties and retains idle groups',()=>{

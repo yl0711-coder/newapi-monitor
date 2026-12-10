@@ -7,6 +7,9 @@
 #   ./dev/run-local-dev.sh status
 #   ./dev/run-local-dev.sh logs
 #   ./dev/run-local-dev.sh stop
+#
+# 用已核验的两库工作副本时设置 MONITOR_LOCAL_DEV_SNAPSHOT_FACTS=true，
+# 并指定装入副本的数据卷及对应备份卷。
 
 set -euo pipefail
 
@@ -29,12 +32,20 @@ require_docker() {
 }
 
 compose() {
+  local -a compose_files=(
+    -f "$REPO_DIR/docker-compose.local-acceptance.yml"
+    -f "$REPO_DIR/docker-compose.local-snapshot.yml"
+  )
+  if [[ "${MONITOR_LOCAL_DEV_SNAPSHOT_FACTS:-false}" == "true" ]]; then
+    [[ -n "${MONITOR_ACCEPTANCE_VOLUME:-}" && -n "${MONITOR_ACCEPTANCE_BACKUP_VOLUME:-}" ]] ||
+      fail "快照开发请显式指定已准备的数据卷和独立备份卷"
+    compose_files+=(-f "$REPO_DIR/docker-compose.local-snapshot-facts.yml")
+  fi
   MONITOR_ACCEPTANCE_IMAGE="$IMAGE_TAG" \
     MONITOR_ACCEPTANCE_VOLUME="$DATA_VOLUME" \
     MONITOR_ACCEPTANCE_BACKUP_VOLUME="$BACKUP_VOLUME" \
     docker compose \
-      -f "$REPO_DIR/docker-compose.local-acceptance.yml" \
-      -f "$REPO_DIR/docker-compose.local-snapshot.yml" \
+      "${compose_files[@]}" \
       "$@"
 }
 
@@ -62,9 +73,7 @@ show_urls() {
   print -- "管理端地址： http://127.0.0.1:${ADMIN_PORT}"
   print -- "门户地址：   http://127.0.0.1:${PORTAL_PORT}"
   print -- ""
-  print -- "说明：离线模式不连接 NewAPI，因此页面不能登录、也没有真实业务数据；"
-  print -- "它用于确认镜像、SQLite 数据卷、Redis 与健康检查可正常工作。"
-  print -- "需要验证数据同步时，请阅读 docs/local-docker-testing.md 的“隔离合成数据验收”。"
+  print -- "离线模式使用本机工作卷。启用快照事实时，报表按备份的已发布数据和实际截止时间展示。"
 }
 
 main() {
@@ -78,7 +87,7 @@ main() {
       docker volume create "$DATA_VOLUME" >/dev/null
       docker volume create "$BACKUP_VOLUME" >/dev/null
       print -- "正在构建并启动完全离线的本机环境…"
-      compose up -d --build redis monitor
+      compose up -d --build monitor
       if wait_for_ready; then
         show_urls
       else

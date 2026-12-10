@@ -71,34 +71,27 @@ func updateUsageMetricMax(dst *atomic.Int64, value int64) {
 	}
 }
 
-func (m *Monitor) acquireUsageLane(ctx context.Context, once *sync.Once, gate *chan struct{}, metrics *usageQueryLaneMetrics) error {
-	started := time.Now()
-	if err := acquireUsageSemaphore(ctx, once, gate, 1); err != nil {
-		metrics.failed.Add(1)
-		waited := time.Since(started).Nanoseconds()
-		metrics.waitNanos.Add(waited)
-		updateUsageMetricMax(&metrics.maxWaitNanos, waited)
-		return err
-	}
-	if err := acquireUsageSemaphore(ctx, &m.usageSourceBudgetOnce, &m.usageSourceBudget, 2); err != nil {
-		<-*gate
-		metrics.failed.Add(1)
-		waited := time.Since(started).Nanoseconds()
-		metrics.waitNanos.Add(waited)
-		updateUsageMetricMax(&metrics.maxWaitNanos, waited)
-		return err
+func recordUsageLaneAcquired(metrics *usageQueryLaneMetrics, started time.Time) {
+	metrics.acquired.Add(1)
+	if metrics.active.Add(1) == 1 {
+		metrics.holdStartedAt.Store(time.Now().UnixNano())
 	}
 	waited := time.Since(started).Nanoseconds()
 	metrics.waitNanos.Add(waited)
 	updateUsageMetricMax(&metrics.maxWaitNanos, waited)
-	metrics.acquired.Add(1)
-	m.usageSourceInUse.Add(1)
-	metrics.active.Add(1)
-	metrics.holdStartedAt.Store(time.Now().UnixNano())
-	return nil
 }
 
-func (m *Monitor) releaseUsageLane(gate chan struct{}, metrics *usageQueryLaneMetrics) {
+func recordUsageLaneFailed(metrics *usageQueryLaneMetrics, started time.Time) {
+	metrics.failed.Add(1)
+	waited := time.Since(started).Nanoseconds()
+	metrics.waitNanos.Add(waited)
+	updateUsageMetricMax(&metrics.maxWaitNanos, waited)
+}
+
+func recordUsageLaneReleased(metrics *usageQueryLaneMetrics) {
+	if metrics.active.Add(-1) != 0 {
+		return
+	}
 	if started := metrics.holdStartedAt.Swap(0); started > 0 {
 		held := time.Now().UnixNano() - started
 		if held > 0 {
@@ -106,19 +99,72 @@ func (m *Monitor) releaseUsageLane(gate chan struct{}, metrics *usageQueryLaneMe
 			updateUsageMetricMax(&metrics.maxHoldNanos, held)
 		}
 	}
-	metrics.active.Add(-1)
-	m.usageSourceInUse.Add(-1)
-	<-m.usageSourceBudget
+}
+
+func (m *Monitor) acquireUsageLane(ctx context.Context, once *sync.Once, gate *chan struct{}, metrics *usageQueryLaneMetrics) error {
+	started := time.Now()
+	if err := acquireUsageSemaphore(ctx, once, gate, 1); err != nil {
+		recordUsageLaneFailed(metrics, started)
+		return err
+	}
+	// All source readers, including the aggregate/detail/export lanes, use the
+	// same FIFO dispatcher as the interactive log readers.  Keeping a second
+	// direct channel receive here would let a background lane bypass queued
+	// LogChain/usage-log requests and would leave FIFO waiters asleep when this
+	// lane released a slot.
+	if _, err := m.acquireUsageSourceBudget(ctx); err != nil {
+		<-*gate
+		recordUsageLaneFailed(metrics, started)
+		return err
+	}
+	recordUsageLaneAcquired(metrics, started)
+	return nil
+}
+
+// acquireUsageSourceBudget reserves one of the shared read-replica slots for
+// a feature-specific lane. The category lanes remain independent while all
+// raw-source readers obey the same total budget.
+func (m *Monitor) acquireUsageSourceBudget(ctx context.Context) (func(), error) {
+	if err := m.acquireSourceSlots(ctx, sourceUsageSlot, backgroundSourceHigh); err != nil {
+		return nil, err
+	}
+	return m.releaseUsageSourceBudget, nil
+}
+
+func (m *Monitor) releaseUsageSourceBudget() { m.releaseSourceSlots(sourceUsageSlot) }
+
+func (m *Monitor) releaseUsageLane(gate chan struct{}, metrics *usageQueryLaneMetrics) {
+	recordUsageLaneReleased(metrics)
+	// releaseUsageSourceBudget performs the accounting and wakes the next
+	// FIFO waiter before the category lane is made available again.
+	m.releaseUsageSourceBudget()
 	<-gate
 }
 
 // acquireUsageGate 是聚合/后台事实来源查询泳道。保留稳定名称供既有调用和
 // 并发测试使用；日志分页与 CSV 导出分别走独立泳道。
 func (m *Monitor) acquireUsageGate(ctx context.Context) error {
-	return m.acquireUsageLane(ctx, &m.usageGateOnce, &m.usageGate, &m.usageAggregateMetrics)
+	return m.acquireAggregateSourceSlots(ctx, sourceUsageSlot|sourceAggregateSlot, backgroundSourceHigh)
 }
 
-func (m *Monitor) releaseUsageGate() { m.releaseUsageLane(m.usageGate, &m.usageAggregateMetrics) }
+func (m *Monitor) releaseUsageGate() {
+	m.releaseAggregateSourceSlots(sourceUsageSlot | sourceAggregateSlot)
+}
+
+func (m *Monitor) acquireAggregateSourceSlots(ctx context.Context, slots sourceSlots, priority backgroundSourcePriority) error {
+	started := time.Now()
+	if err := m.acquireSourceSlots(ctx, slots, priority); err != nil {
+		recordUsageLaneFailed(&m.usageAggregateMetrics, started)
+		return err
+	}
+	recordUsageLaneAcquired(&m.usageAggregateMetrics, started)
+	return nil
+}
+
+func (m *Monitor) releaseAggregateSourceSlots(slots sourceSlots) {
+	recordUsageLaneReleased(&m.usageAggregateMetrics)
+	m.releaseSourceSlots(slots)
+}
 
 func (m *Monitor) acquireUsageDetailGate(ctx context.Context) error {
 	return m.acquireUsageLane(ctx, &m.usageDetailGateOnce, &m.usageDetailGate, &m.usageDetailMetrics)
@@ -153,6 +199,8 @@ type usageSourceBudgetStats struct {
 	Aggregate          usageQueryLaneStats   `json:"aggregate"`
 	Detail             usageQueryLaneStats   `json:"detail"`
 	Export             usageQueryLaneStats   `json:"export"`
+	UsageLogs          usageQueryLaneStats   `json:"usage_logs"`
+	LogChain           usageQueryLaneStats   `json:"log_chain"`
 	ConnectionPool     *usageSourcePoolStats `json:"connection_pool,omitempty"`
 }
 
@@ -184,6 +232,8 @@ func (m *Monitor) usageSourceStats() usageSourceBudgetStats {
 		Aggregate:          usageLaneStats(&m.usageAggregateMetrics),
 		Detail:             usageLaneStats(&m.usageDetailMetrics),
 		Export:             usageLaneStats(&m.usageExportMetrics),
+		UsageLogs:          usageLaneStats(&m.usageLogsMetrics),
+		LogChain:           usageLaneStats(&m.logChainMetrics),
 	}
 	if m.prodDB != nil {
 		pool := m.prodDB.Stats()
@@ -192,10 +242,14 @@ func (m *Monitor) usageSourceStats() usageSourceBudgetStats {
 	return stats
 }
 
-// acquireInteractiveUsageGate 为页面上的重查询登记一个短暂等待标记。标记只覆盖
-// “等待拿到闸门”的阶段；一旦页面已持有闸门，后台自然无法并发进入。这样后台
-// 事实采集即便正好在前台请求前醒来，也会在查询前检测到用户排队并让路。
+// acquireInteractiveUsageGate records aggregate-page waiters until both the
+// category lane and the shared source slot are available.
 func (m *Monitor) acquireInteractiveUsageGate(ctx context.Context) error {
+	// Only the raw logs aggregate readers use this admission gate. Enforce the
+	// development policy here even if a caller bypasses the HTTP or cache paths.
+	if m.cfg.LogChainOnlySource {
+		return errUsageDevelopmentFactsRequired
+	}
 	m.usageInteractiveWaiters.Add(1)
 	defer m.usageInteractiveWaiters.Add(-1)
 	return m.acquireUsageGate(ctx)
@@ -237,6 +291,8 @@ const (
 	usageRawSelect20s = "SELECT /*+ MAX_EXECUTION_TIME(18000) */ "
 	usageRawSelect15s = "SELECT /*+ MAX_EXECUTION_TIME(13000) */ "
 )
+
+var errUsageDevelopmentFactsRequired = errors.New("本机开发的范围用量需要已发布的两库离线快照")
 
 // usageDayExprMySQL 把 created_at(unix 秒)折算成 CST 日序号(自 epoch 起第几天)。
 // MySQL 整除用 DIV;测试里(sqlite)用 usageDayExpr 字段覆盖为 '/'(sqlite 整型相除即整除)。
@@ -696,6 +752,9 @@ func (m *Monitor) loadUsageAggregateJSON(
 	dst any,
 	fill func() (any, error),
 ) error {
+	if m.cfg.LogChainOnlySource && !m.usageFactsReadRequested() {
+		return errUsageDevelopmentFactsRequired
+	}
 	if forceFresh {
 		return m.usageCache.DoJSONFresh(ctx, key, ttl, dst, fill)
 	}
@@ -714,6 +773,9 @@ func (m *Monitor) loadUsageAggregateJSONStaleIfError(
 	dst any,
 	fill func() (any, error),
 ) (stale bool, err error) {
+	if m.cfg.LogChainOnlySource && !m.usageFactsReadRequested() {
+		return false, errUsageDevelopmentFactsRequired
+	}
 	staleGrace := usageAggregateStaleGrace(toTs, time.Now())
 	if forceFresh {
 		return m.usageCache.DoJSONFreshStaleIfError(ctx, key, ttl, staleGrace, dst, fill)
@@ -770,6 +832,14 @@ func (m *Monitor) usageAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Han
 
 // ---- HTTP 处理器 ----
 
+func (m *Monitor) respondUsageMembershipError(c *gin.Context, err error, feature string) {
+	if m.usageFactsLocalSnapshotReadOnly() && errors.Is(err, errUsageFactsNotReady) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": m.usageFactsUnavailableMessage(err, feature)})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+}
+
 // serveUsageMatrix GET /usage/matrix?from=&to=(管理员):列表页矩阵数据(前端渲染为 行=用户 × 列=日期)。
 // 用户 label 取邮箱(缺则用户名/#id)并按【累计总消耗】降序(稳定,不随日期区间变);零消费用户仍保留。
 func (m *Monitor) serveUsageMatrix(c *gin.Context) {
@@ -779,7 +849,7 @@ func (m *Monitor) serveUsageMatrix(c *gin.Context) {
 	}
 	tracked, memberCoverage, err := m.listTrackedForUsageReadCoverage(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		m.respondUsageMembershipError(c, err, "每日消费明细")
 		return
 	}
 	fromTs, toTs, err := parseUsageRange(c.Query("from"), c.Query("to"), time.Now())
@@ -1373,11 +1443,13 @@ type logOther struct {
 	//
 	// EndError 是自由文本(如 "context canceled"),**只可用于展示,绝不可参与判定**——
 	// 它可能含 "panic" 等词,对整串做匹配会误命中(sampler.go 的注释记录了这个坑)。
-	StreamStatus struct {
-		EndReason  string `json:"end_reason"`
-		EndError   string `json:"end_error"`
-		ErrorCount int    `json:"error_count"`
-	} `json:"stream_status"`
+	StreamStatus logOtherStreamStatus `json:"stream_status"`
+}
+
+type logOtherStreamStatus struct {
+	EndReason  string `json:"end_reason"`
+	EndError   string `json:"end_error"`
+	ErrorCount int    `json:"error_count"`
 }
 
 func parseLogOther(s string) *logOther {
@@ -2069,7 +2141,7 @@ func (m *Monitor) serveUsageStats(c *gin.Context) {
 	}
 	tracked, memberCoverage, err := m.listTrackedForUsageReadCoverage(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		m.respondUsageMembershipError(c, err, "范围统计")
 		return
 	}
 	trackedByID := map[int64]TrackedUser{}

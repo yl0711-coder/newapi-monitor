@@ -219,10 +219,14 @@ func (m *Monitor) buildInvestigationObservability(result logChainInvestigationRe
 }
 
 func (m *Monitor) investigationResponse(result logChainInvestigationResult) logChainInvestigationResult {
-	result.RequestDiagnoses = m.logChainRequestDiagnoses(result.Requests)
+	redact := logChainInvestigationRedactor(result)
+	result.RequestDiagnoses = m.logChainRequestDiagnoses(result.Requests, redact)
 	if result.SchemaVersion != observability.SchemaVersion {
+		result.Evidence = logChainPublicInvestigationEvidence(result.Evidence, redact)
 		return result
 	}
+	result.Summary.Diagnosis = logChainSafeDiagnosis(result.Summary.Diagnosis, redact)
+	result.Summary.Conclusion = redact(result.Summary.Conclusion)
 	result.Observability = m.buildInvestigationObservability(result)
 	result.Summary.EvidenceLevel = string(result.Observability.Summary.EvidenceLevel)
 	result.Summary.Conclusion = result.Observability.Summary.Conclusion
@@ -234,11 +238,16 @@ func (m *Monitor) investigationResponse(result logChainInvestigationResult) logC
 	for i := range result.Timeline {
 		level, candidate := sharedInvestigationLevel(result.Timeline[i].EvidenceLevel)
 		result.Timeline[i].EvidenceLevel, result.Timeline[i].Candidate = string(level), candidate
+		result.Timeline[i].Fact = redact(result.Timeline[i].Fact)
 	}
 	// Explicit v1 consumers must not receive raw SQL rows or source user IDs.
 	// Preserve safe summary/timeline fields for the existing renderer only.
 	result.Requests, result.Evidence = nil, nil
 	result.Scope.UserID, result.Scope.Model, result.Scope.Group = 0, "", ""
-	result.Scope.Path = cwRoute(result.Scope.Path)
+	result.Scope.Path = redact(cwRoute(result.Scope.Path))
+	result.BlindSpots = append([]string(nil), result.BlindSpots...)
+	for i, gap := range result.BlindSpots {
+		result.BlindSpots[i] = redact(gap)
+	}
 	return result
 }

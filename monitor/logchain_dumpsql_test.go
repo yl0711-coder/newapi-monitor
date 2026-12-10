@@ -43,7 +43,7 @@ func TestDumpLogChainSQL(t *testing.T) {
 			" id, created_at, COALESCE(type,0), COALESCE(user_id,0), COALESCE(username,'')," +
 			" COALESCE(`group`,''), COALESCE(token_name,''), COALESCE(channel_id,0)," +
 			" COALESCE(model_name,''), COALESCE(prompt_tokens,0), COALESCE(completion_tokens,0)," +
-			" COALESCE(use_time,0), COALESCE(is_stream,0), COALESCE(quota,0)," +
+			" COALESCE(use_time,0), COALESCE(is_stream,0), quota," +
 			" COALESCE(content,''), COALESCE(other,''), COALESCE(request_id,'')" +
 			" FROM logs WHERE " + where +
 			" " + logChainOrderBySQL(scope.Asc) + " LIMIT " + strconv.Itoa(scope.Limit+1)

@@ -503,10 +503,15 @@ func TestUsageFactHistoryGuardsRangeBatchAndInteractivePriority(t *testing.T) {
 	if _, err := validateUsageFactHistoryRange(day, day+usageFactDaySeconds, ids); err == nil {
 		t.Fatal("member batch larger than limit must be rejected")
 	}
-	m.usageInteractiveWaiters.Store(1)
-	_, err := m.fetchUsageFactHistoryRange(context.Background(), day, day+usageFactDaySeconds, []int64{1})
-	if !errors.Is(err, errUsageFactSourceBusy) {
-		t.Fatalf("interactive waiter must preempt cold history: %v", err)
+	if err := m.acquireInteractiveUsageGate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer m.releaseUsageGate()
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	_, err := m.fetchUsageFactHistoryRange(ctx, day, day+usageFactDaySeconds, []int64{1})
+	if !errors.Is(err, errUsageFactSourceBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cold history did not yield to the active aggregate before its deadline: %v", err)
 	}
 }
 

@@ -34,6 +34,7 @@ func customerHealthDiagnosticRow(r LogChainRow, other string) LogChainRow {
 }
 
 func customerHealthDiagnosticFailure(r LogChainRow) (bool, logChainFault) {
+	r.statisticsClassification = true
 	f := logChainAttributeFaultWithEvidence(r, r.AnomalyTags)
 	// The stability formula still excludes only wholly customer-attributed
 	// errors. Combined, unknown, platform, upstream and network stay counted.
@@ -97,6 +98,10 @@ func classifyCustomerHealthErrors(ctx context.Context, db *sql.DB, from, through
 			count, fault := customerHealthDiagnosticFailure(r)
 			if count {
 				failed[k]++
+			}
+			if len(observers) > 0 {
+				r.DiagnosticFacts = logChainParseDiagnosticAcquisitionFacts(r.Content, other, "logs", r.CreatedAt)
+				fault = logChainAttributeFaultWithEvidence(r, r.AnomalyTags)
 			}
 			for _, observe := range observers {
 				observe(r, fault)

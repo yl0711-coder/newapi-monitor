@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -86,10 +87,48 @@ type ggMemory struct {
 	Frozen       bool
 	FreezeReason string
 }
+
+// Control history stays readable by older binaries. Omitted fields decode to
+// the same zero values, including a nil mean. Keep the timestamp and coverage
+// of every minute, including complete minutes with zero requests.
+type ggStoredControlPoint struct {
+	At       int64         `json:"at"`
+	Requests int64         `json:"requests,omitempty"`
+	Success  int64         `json:"success,omitempty"`
+	MeanMs   *float64      `json:"mean_ms,omitempty"`
+	Observed int64         `json:"observed,omitempty"`
+	SumMs    int64         `json:"sum_ms,omitempty"`
+	Errors   int64         `json:"errors,omitempty"`
+	Pending  int64         `json:"pending,omitempty"`
+	Complete bool          `json:"complete"`
+	Buckets  *ggFRTBuckets `json:"h,omitempty"`
+}
+
+func ggStoredControlPoints(points []ggPoint) []ggStoredControlPoint {
+	if points == nil {
+		return nil
+	}
+	stored := make([]ggStoredControlPoint, len(points))
+	for i, point := range points {
+		stored[i] = ggStoredControlPoint(point)
+	}
+	return stored
+}
+
+func (mem ggMemory) MarshalJSON() ([]byte, error) {
+	type memory ggMemory
+	return json.Marshal(struct {
+		memory
+		Normal   []ggStoredControlPoint
+		Deferred []ggStoredControlPoint
+	}{memory(mem), ggStoredControlPoints(mem.Normal), ggStoredControlPoints(mem.Deferred)})
+}
+
 type ggControl struct {
-	Version  string
-	Metrics  map[string]ggMemory
-	Channels map[string]ggMemory
+	Version      string
+	ErrorVersion int `json:",omitempty"`
+	Metrics      map[string]ggMemory
+	Channels     map[string]ggMemory
 }
 
 // Linear interpolation (R-7) for every cross-channel quantile. A channel is
@@ -125,7 +164,7 @@ func ggHasString(values []string, value string) bool {
 	return false
 }
 func ggEligibleFRT(v *ggMetrics, p ggPolicy) bool {
-	return !v.Stale && v.ChannelStatus == 1 && v.ConfigCurrent && v.FRT.MeanCoverageComplete && v.FRT.MeanMs != nil && v.FRT.Observed != nil && *v.FRT.Observed >= int64(p.MinSamples)
+	return !v.Stale && v.ChannelStatus == 1 && v.ConfigCurrent && v.RequestsComplete && v.FRT.CoverageComplete && v.FRT.Observed != nil && *v.FRT.Observed >= int64(p.MinSamples) && ggP50(v.FRT).lower > 0
 }
 
 func ggUpdateRule(old ggRuleMemory, result ggRuleResult, at int64, p ggPolicy, immediate bool) (ggRuleMemory, ggRuleResult) {
@@ -192,15 +231,21 @@ func ggBaselineView(points []ggPoint, frozen bool, p ggPolicy) ggBaseline {
 		return b
 	}
 	var sum, observed, requests, peak int64
+	meanComplete := true
 	for _, v := range points {
 		sum += v.SumMs
 		observed += v.Observed
 		requests += v.Requests
 		peak = max(peak, v.Requests)
+		if v.Buckets != nil && v.Observed != v.Buckets.observed() {
+			meanComplete = false
+		}
 	}
-	if observed >= int64(p.MinSamples) && sum > 0 {
+	if meanComplete && observed >= int64(p.MinSamples) && sum > 0 {
 		b.MeanMs = ggFloat(float64(sum) / float64(observed))
 	}
+	frt := ggBaselineFRT(points, p)
+	b.P50Ms, b.P50Open, b.frtRange = frt.P50Ms, frt.P50Open, ggP50(frt)
 	b.RPM = ggFloat(float64(requests) / float64(len(points)))
 	b.PeakRPM = ggFloat(float64(peak))
 	return b
@@ -221,23 +266,6 @@ func ggPrepareBaseline(v *ggMetrics, mem *ggMemory, p ggPolicy) {
 		}
 	}
 	mem.Normal = prior
-	// Bootstrap only from the thirty minutes preceding the current window.
-	// Error coverage is required, not merely a zero coarse error count. A robust
-	// median gate prevents an isolated slow minute becoming normal history.
-	if mem.Last == 0 {
-		var means []float64
-		for _, pt := range v.minutes {
-			if pt.At < v.From && pt.At >= v.From-int64(p.BaselineMinutes)*60 && pt.Complete && pt.Errors == 0 && pt.Pending == 0 && pt.MeanMs != nil {
-				means = append(means, *pt.MeanMs)
-			}
-		}
-		med := ggQuantile(means, .5)
-		for _, pt := range v.minutes {
-			if pt.At < v.From && pt.At >= v.From-int64(p.BaselineMinutes)*60 && pt.Complete && pt.Errors == 0 && pt.Pending == 0 && (pt.Requests == 0 || (pt.MeanMs != nil && med != nil && *pt.MeanMs <= *med*p.FRTAttention)) {
-				mem.Normal = append(mem.Normal, pt)
-			}
-		}
-	}
 	if !mem.Frozen {
 		keep := mem.Deferred[:0]
 		for _, pt := range mem.Deferred {
@@ -254,60 +282,39 @@ func ggPrepareBaseline(v *ggMetrics, mem *ggMemory, p ggPolicy) {
 			mem.Normal = mem.Normal[len(mem.Normal)-p.BaselineMinutes:]
 		}
 	}
+	// An already established (including frozen) P50 baseline stays in place.
+	// On upgrade, keep the pressure history until a complete local replacement
+	// with valid buckets is available. Missing old buckets cannot prove speed.
+	if mem.Last == 0 || ggBaselineFRT(mem.Normal, p).P50Ms == nil {
+		normal := ggBootstrapNormalMinutes(v, p)
+		if mem.Last == 0 || ggBaselineFRT(normal, p).P50Ms != nil {
+			mem.Normal = normal
+		}
+	}
 	v.Baseline = ggBaselineView(mem.Normal, mem.Frozen, p)
 	v.Baseline.FreezeReason = mem.FreezeReason
 	v.normal = mem.Normal
-	v.FRTChangePct = ggRatioPct(v.FRT.MeanMs, v.Baseline.MeanMs)
+	v.FRTChangePct = ggRatioPct(ggP50(v.FRT).point(), v.Baseline.frtRange.point())
 	v.GrowthPct = ggRatioPct(&v.RPM, v.Baseline.RPM)
 	if v.Baseline.RPM == nil {
 		v.Missing = append(v.Missing, fmt.Sprintf("近期正常基准 %d/%d 分钟；增长率暂不可计算", v.Baseline.Minutes, p.BaselineMinutes))
 	}
+	if v.Baseline.P50Ms == nil && v.Requests > 0 {
+		v.Missing = append(v.Missing, "正常首字 P50 基准待建立，需完整正常分钟的有效分桶")
+	}
 }
 
 func ggCompare(metrics []*ggMetrics, p ggPolicy) {
-	var means, rates, bases []float64
+	ggCompareFRT(metrics, p)
+	var rates []float64
 	var total int64
 	for _, v := range metrics {
 		total += v.Requests
-		if ggEligibleFRT(v, p) {
-			means = append(means, *v.FRT.MeanMs)
-			if v.Baseline.MeanMs != nil {
-				bases = append(bases, *v.Baseline.MeanMs)
-			}
-		}
 		if !v.Stale && v.ChannelStatus == 1 && v.FaultRate != nil && v.Requests >= int64(p.MinSamples) {
 			rates = append(rates, *v.FaultRate)
 		}
 	}
-	median := ggQuantile(means, .5)
-	baseMedian := ggQuantile(bases, .5)
 	for _, v := range metrics {
-		v.Comparison = ggComparison{Count: len(means)}
-		var peers []float64
-		for _, other := range metrics {
-			if other.ChannelID != v.ChannelID && ggEligibleFRT(other, p) {
-				peers = append(peers, *other.FRT.MeanMs)
-			}
-		}
-		v.Comparison.PeerMedian = ggQuantile(peers, .5)
-		v.Comparison.P50 = median
-		v.Comparison.Method = "少渠道：与其他可比渠道的平均 FRT 中位数比较实际差距，并结合自身正常基准；R-7"
-		if len(means) >= p.PercentileChannels {
-			v.Comparison.P80 = ggQuantile(means, .8)
-			v.Comparison.P90 = ggQuantile(means, .9)
-			v.Comparison.Method = "各可比渠道平均 FRT，每渠道一个值，R-7 线性插值"
-		}
-		if len(means) < 2 {
-			v.Comparison.Method = "同类渠道不足；仅使用自身正常基准"
-		}
-		if v.FRT.MeanMs != nil {
-			for _, n := range means {
-				if n <= *v.FRT.MeanMs {
-					v.Comparison.Position++
-				}
-			}
-			v.Comparison.AboveMedianPct = ggRatioPct(v.FRT.MeanMs, median)
-		}
 		v.FaultPeers = len(rates)
 		v.FaultP90 = nil
 		v.FaultP50 = ggQuantile(rates, .5)
@@ -317,25 +324,6 @@ func ggCompare(metrics []*ggMetrics, p ggPolicy) {
 		if total > 0 {
 			v.SharePct = ggFloat(float64(v.Requests) * 100 / float64(total))
 		}
-		// Compare the same channel population; incomplete baseline populations
-		// cannot claim the entire group has deteriorated.
-		v.GroupSlow = median != nil && baseMedian != nil && len(bases) == len(means) && *median > *baseMedian*p.GroupSlow
-		v.groupMean, v.groupBase = median, nil
-		if len(bases) == len(means) {
-			v.groupBase = baseMedian
-		}
-		slowShare := v.Over5sPct
-		tailReference := median
-		if len(means) < p.PercentileChannels {
-			tailReference = v.Comparison.PeerMedian
-		}
-		if len(means) < 2 {
-			tailReference = v.Baseline.MeanMs
-		}
-		if tailReference != nil && *tailReference >= 5000 {
-			slowShare = v.Over10sPct
-		}
-		v.LongTail = tailReference != nil && v.FRT.P50Ms != nil && *v.FRT.P50Ms <= *tailReference*p.FRTAttention && slowShare != nil && *slowShare < p.MinSlowShare
 		v.SharedFailure = false
 		if v.ErrorsComplete && v.Errors >= int64(p.MinErrors) && v.channel.BaseHost != "" {
 			for _, other := range metrics {
@@ -356,45 +344,8 @@ func ggCompare(metrics []*ggMetrics, p ggPolicy) {
 
 func ggEvaluate(v *ggMetrics, p ggPolicy) []ggRuleResult {
 	v.Unavailable, v.CapacityLimited = false, false
-	base := v.Comparison.P50
-	if v.Comparison.Count >= 2 && v.Comparison.Count < p.PercentileChannels {
-		base = v.Comparison.PeerMedian
-	}
-	if v.Comparison.Count < 2 {
-		base = v.Baseline.MeanMs
-	}
-	eligible := ggEligibleFRT(v, p) && base != nil && *base > 0
-	attention, severe := (*float64)(nil), (*float64)(nil)
-	if base != nil {
-		attention = ggFloat(*base * p.FRTAttention)
-		severe = ggFloat(*base * p.FRTSevere)
-	}
-	if v.Comparison.P80 != nil {
-		attention = ggFloat(math.Max(*attention, *v.Comparison.P80))
-	}
-	if v.Comparison.P90 != nil {
-		severe = ggFloat(math.Max(*severe, *v.Comparison.P90))
-	}
-	reason := "缺少有效 FRT 或同类/自身基准，无法作速度判断"
-	if eligible {
-		reason = fmt.Sprintf("平均首字 %.2f 秒；比较基准 %.2f 秒，相对变化 %+.1f%%", *v.FRT.MeanMs/1000, *base/1000, (*v.FRT.MeanMs / *base - 1)*100)
-		if v.Comparison.P90 != nil {
-			reason += fmt.Sprintf("；同组同模型 P90 %.2f 秒", *v.Comparison.P90/1000)
-		}
-	}
-	recovered := eligible && *v.FRT.MeanMs < *base*p.RecoveryRatio
-	rules := []ggRuleResult{
-		{ID: "frt_attention", Eligible: eligible, Hit: eligible && *v.FRT.MeanMs > *attention, Actual: v.FRT.MeanMs, Threshold: attention, Reason: reason, recovered: recovered},
-		{ID: "frt_severe", Eligible: eligible, Hit: eligible && *v.FRT.MeanMs > *severe, Actual: v.FRT.MeanMs, Threshold: severe, Reason: reason, recovered: recovered},
-	}
-	if v.Comparison.Count > 1 && v.Comparison.Count < p.PercentileChannels && v.Baseline.MeanMs == nil {
-		rules[1].Eligible = false
-		rules[1].Reason += "；少渠道且自身正常基准不足，暂不形成暂停条件"
-	}
-	if v.LongTail {
-		rules[1].Hit = false
-		rules[1].Reason += "；请求 P50 与慢请求占比表明可能为偶发长尾，不凭均值暂停"
-	}
+	attention, severe, group := ggEvaluateFRT(v, p)
+	rules := []ggRuleResult{attention, severe}
 	unavailableDistinct := v.FailureRun.Distinct
 	for _, r := range v.Reasons {
 		if r.Capacity && r.Count > 0 {
@@ -436,9 +387,8 @@ func ggEvaluate(v *ggMetrics, p ggPolicy) []ggRuleResult {
 		unavailableReason += fmt.Sprintf("；尾部连续 %d 次尝试，已核验 %d 个不同 Request ID", v.FailureRun.Attempts, v.FailureRun.Distinct)
 	}
 	rules = append(rules, ggRuleResult{ID: "unavailable", Eligible: !v.Stale && v.ErrorsComplete, Hit: v.Unavailable, Actual: ggFloat(float64(unavailableDistinct)), Threshold: ggFloat(2), Reason: unavailableReason, recovered: !v.Unavailable && v.ErrorsComplete && v.Pending == 0 && v.Errors == 0 && v.Success > 0})
-	rules = append(rules, ggRuleResult{ID: "capacity_limit", Eligible: !v.Stale && v.ErrorsComplete, Hit: v.CapacityLimited, Reason: "排障规则已确认上游账号并发、RPM、TPM 或额度容量限制；客户自身限流不计入", recovered: !v.CapacityLimited && v.ErrorsComplete && v.Pending == 0 && v.Success > 0})
-	groupEligible := !v.Stale && eligible && v.Baseline.MeanMs != nil
-	rules = append(rules, ggRuleResult{ID: "group_slow", Eligible: groupEligible, Hit: v.GroupSlow, Reason: "同组同模型中位首字超过同一渠道集合此前正常基准的 1.5 倍；先排查公共故障或容量", recovered: groupEligible && !v.GroupSlow && recovered})
+	rules = append(rules, ggRuleResult{ID: "capacity_limit", Eligible: !v.Stale && v.ErrorsComplete, Hit: v.CapacityLimited, Reason: "同窗请求日志直接判定，结合可靠诊断，确认上游账号并发、RPM、TPM 或余额限制；客户自身限流不计入", recovered: !v.CapacityLimited && v.ErrorsComplete && v.Pending == 0 && v.Success > 0})
+	rules = append(rules, group)
 	rules = append(rules, ggRuleResult{ID: "shared_failure", Eligible: !v.Stale && v.ErrorsComplete && v.Requests > 0, Hit: v.SharedFailure, Reason: "多个渠道在同一已记录上游主机出现同一明确归责错误；相同依赖不能作为互相替代的证明", recovered: !v.SharedFailure && v.ErrorsComplete && v.Errors == 0 && v.Pending == 0 && v.Success > 0})
 	return rules
 }
@@ -456,10 +406,11 @@ func ggConcern(v *ggMetrics) bool {
 
 func ggRecommend(report *ggRealtimeReport, control *ggControl, configKey string, p ggPolicy) {
 	report.Policy = p
-	if control.Version != p.Version || control.Metrics == nil {
-		*control = ggControl{Version: p.Version, Metrics: map[string]ggMemory{}}
+	if control.Version != p.Version || control.ErrorVersion != p.ErrorVersion || control.Metrics == nil {
+		// Baseline membership, frozen state and rule streaks all depend on the
+		// error policy. Bootstrap them from the bounded current minute window.
+		*control = ggControl{Version: p.Version, ErrorVersion: p.ErrorVersion, Metrics: map[string]ggMemory{}}
 	}
-	control.Version = p.Version
 	groups := map[[2]string][]*ggMetrics{}
 	memories := map[string]ggMemory{}
 	for i := range report.Metrics {
@@ -467,12 +418,16 @@ func ggRecommend(report *ggRealtimeReport, control *ggControl, configKey string,
 		groups[[2]string{v.Group, v.Model}] = append(groups[[2]string{v.Group, v.Model}], v)
 	}
 	report.comparisonMetrics = ggComparisonMetrics(report)
+	report.ConflictWindows = ggScopeConflictWindows(report.comparisonMetrics, p)
 	for _, v := range report.comparisonMetrics {
 		v.Rules = []ggRuleResult{}
 		mem := control.Metrics[ggMemoryKey(v)]
 		config := fmt.Sprintf("%s/%d/%s/%s/%d/%s", configKey, v.ChannelStatus, v.channel.Groups, v.channel.Models, v.channel.DeletedAt, v.channel.BaseHost)
 		if mem.Config != config {
 			mem = ggMemory{Config: config, Rules: map[string]ggRuleMemory{}}
+		}
+		if mem.Rules == nil {
+			mem.Rules = map[string]ggRuleMemory{}
 		}
 		ggPrepareBaseline(v, &mem, p)
 		memories[ggMemoryKey(v)] = mem
@@ -496,9 +451,15 @@ func ggRecommend(report *ggRealtimeReport, control *ggControl, configKey string,
 			continue
 		}
 		for _, evaluation := range ggEvaluate(v, p) {
-			next, result := ggUpdateRule(mem.Rules[evaluation.ID], evaluation, v.To, p, evaluation.ID == "unavailable")
+			key := evaluation.ID
+			if ggSpeedRule(key) {
+				// Older readers see no stale mean-based streak to resume.
+				delete(mem.Rules, key)
+				key += "/" + p.FRTRuleVersion
+			}
+			next, result := ggUpdateRule(mem.Rules[key], evaluation, v.To, p, evaluation.ID == "unavailable")
 			ggDescribeRule(v, &result, p)
-			mem.Rules[evaluation.ID] = next
+			mem.Rules[key] = next
 			v.Rules = append(v.Rules, result)
 		}
 		v.Quality, mem.FreezeReason = ggQuality(v)
@@ -615,7 +576,7 @@ func ggPlanActions(report *ggRealtimeReport, groups map[[2]string][]*ggMetrics, 
 		var anchor *ggMetrics
 		reliableHosts := map[string]bool{}
 		for _, v := range vs {
-			if ggActive(v, "frt_attention") || ggActive(v, "frt_severe") || (ggActive(v, "group_slow") && v.FRTChangePct != nil && *v.FRTChangePct > (p.GroupSlow-1)*100) {
+			if ggActive(v, "frt_attention") || ggActive(v, "frt_severe") || (ggActive(v, "group_slow") && ggOwnP50Slow(v, p)) {
 				slow++
 			}
 			pressure = pressure || ggActive(v, "pressure")
@@ -638,7 +599,7 @@ func ggPlanActions(report *ggRealtimeReport, groups map[[2]string][]*ggMetrics, 
 		if pressure && slow >= 2 {
 			selectedTrigger := false
 			for _, v := range vs {
-				if ggActive(v, "pressure") || ggActive(v, "frt_attention") || ggActive(v, "frt_severe") || (ggActive(v, "group_slow") && v.FRTChangePct != nil && *v.FRTChangePct > (p.GroupSlow-1)*100) {
+				if ggActive(v, "pressure") || ggActive(v, "frt_attention") || ggActive(v, "frt_severe") || (ggActive(v, "group_slow") && ggOwnP50Slow(v, p)) {
 					add(v, "increase", "capacity", "请求压力增长，同时多条渠道持续变慢，需要为该分组和模型补充容量", "pressure", "frt_attention", "frt_severe", "group_slow")
 					selectedTrigger = selectedTrigger || (selected[v] && !v.Stale && v.ConfigCurrent)
 				}
@@ -679,7 +640,7 @@ func ggPlanActions(report *ggRealtimeReport, groups map[[2]string][]*ggMetrics, 
 			if ggActive(v, "shared_failure") {
 				add(v, "increase", "backup", "多条渠道在同一上游主机出现同一明确错误，现有渠道不能证明故障来源独立，建议补独立备用", "shared_failure")
 			}
-			bad := ggActive(v, "unavailable") || (ggActive(v, "frt_severe") && !v.LongTail) || ggActive(v, "fault_attention")
+			bad := ggActive(v, "unavailable") || ggActive(v, "frt_severe") || ggActive(v, "fault_attention")
 			if common && !ggActive(v, "unavailable") {
 				v.Checks = append(v.Checks, "整组共同恶化：先排查公共依赖和容量，不按相对排名逐个暂停")
 				if slow >= 2 && !pressure && !capacity {

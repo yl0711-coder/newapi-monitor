@@ -30,9 +30,11 @@ type logChainInvestigationRunner struct {
 	queries                       int
 	bytes                         uint64
 	cloudFrontCandidateSetQueried bool
+	reused                        map[cloudWatchLogSourceID]bool
+	filterProgress                map[string]logChainFilterProgress
 }
 
-func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, in logChainInvestigationInput) logChainInvestigationResult {
+func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, in logChainInvestigationInput, seeds ...*logChainInvestigationResult) logChainInvestigationResult {
 	result := logChainInvestigationResult{
 		SchemaVersion:   in.SchemaVersion,
 		InvestigationID: id, Status: "running", Scope: m.investigationScopeView(in), StartedAt: time.Now().Unix(),
@@ -55,15 +57,23 @@ func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, i
 		return result
 	}
 	runner := &logChainInvestigationRunner{m: m, parser: parser, statuses: make(map[cloudWatchLogSourceID]logChainCloudWatchSourceStatus), evidence: make(map[cloudWatchLogSourceID][]cloudWatchStructuredEvidence)}
+	if len(seeds) > 0 && seeds[0] != nil {
+		runner.seedCompletedSources(*seeds[0])
+	}
 
 	rows, truncated, candidateErrs := m.investigationCandidates(ctx, in)
 	result.Requests, result.CandidateTruncated = rows, truncated
 	result.CandidatesComplete = !truncated && len(candidateErrs) == 0
 	result.BlindSpots = append(result.BlindSpots, candidateErrs...)
+	if in.SourceLogID > 0 {
+		if err := m.validateInvestigationTarget(in, rows, result.CandidatesComplete); err != nil {
+			result.Status = "partial"
+			result.Summary = logChainInvestigationSummary{Classification: "target_unverified", EvidenceLevel: "unavailable", Conclusion: err.Error(), CustomerImpact: "unknown"}
+			return result
+		}
+	}
 	requestIDs := investigationRequestIDs(in.NewAPIRequestID, rows)
 	paths := investigationPaths(in.Path, rows)
-
-	var cloudFrontIDs []string
 
 	if len(requestIDs) > 0 {
 		queriedNginx, queriedNewAPI := false, false
@@ -78,6 +88,7 @@ func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, i
 			m.associateInvestigationEvidence(&partial, in)
 			m.rediagnoseInvestigationRequests(&partial)
 			rows, result.Requests = partial.Requests, partial.Requests
+			m.publishInvestigationEvidencePrefix(ctx, id, in, result, runner)
 			if logChainDiagnosticNeedsSource(rows, requestID, cwSourceWorkerNginx) {
 				queriedNginx = true
 				runner.filter(ctx, cwSourceWorkerNginx, cwFilterWorkerNginxID, requestID, in.From, in.To, "exact", "按 NewAPI Request ID 补取入口路径、整包长度与分层耗时；关联等级以逐条核验为准。", nil)
@@ -115,26 +126,18 @@ func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, i
 
 	// Spend the existing task budget on exact request gaps before optional CDN
 	// correlation. This does not add per-page lookups or a second scheduler.
-	cloudFrontIDs = runner.queryCloudFront(ctx, in, paths)
-	runner.queryCloudFrontDiagnostic(ctx, in, cloudFrontIDs)
+	if investigationNeedsCloudFront(in, rows) {
+		cloudFrontIDs := runner.queryCloudFront(ctx, in, paths)
+		runner.queryCloudFrontDiagnostic(ctx, in, cloudFrontIDs)
+	} else {
+		runner.skip(cwSourceCloudFrontAccess, "skipped", "当前应用错误的最小补证集合不需要客户入口候选，本次未追加 CloudFront 查询。")
+		runner.skip(cwSourceCloudFrontDiagnostic, "skipped", "当前请求未要求客户网络诊断。")
+	}
 
-	allEvidence := runner.allEvidence()
-	databaseSignal := investigationHasDatabaseSignal(rows, allEvidence)
-	masterSignal := investigationHasMasterSignal(in, allEvidence)
-	if databaseSignal {
-		runner.filter(ctx, cwSourceRDSError, cwFilterRDSErrors, "", in.From, in.To, "inferred", "前序证据指向数据库，按同一时间窗补查 RDS 错误；它不是单请求精确关联。", nil)
-		runner.filter(ctx, cwSourceRDSSlowQuery, cwFilterRDSSlowQueries, "", in.From, in.To, "inferred", "前序证据指向数据库，按同一时间窗补查慢查询；它不是单请求精确关联。", nil)
-	} else {
-		runner.skip(cwSourceRDSError, "skipped", "前序证据未指向数据库，本次未触发 RDS 错误日志查询。")
-		runner.skip(cwSourceRDSSlowQuery, "skipped", "前序证据未指向数据库，本次未触发 RDS 慢查询日志查询。")
-	}
-	if masterSignal {
-		runner.filter(ctx, cwSourceMaster, cwFilterMasterFixedErrors, "", in.From, in.To, "inferred", "排障用途或前序证据指向后台任务，按同一时间窗补查 Master。", nil)
-	} else {
-		runner.skip(cwSourceMaster, "skipped", "普通客户 API 请求不经过 Master，本次未触发查询。")
-	}
+	runner.querySupportingServices(ctx, in, rows)
 
 	result.SourceStatus = runner.orderedStatuses()
+	result.filterProgress = runner.filterProgress
 	result.Evidence = runner.groupedEvidence()
 	result.associationEdgesComplete = runner.cloudFrontCandidateSetQueried
 	m.loadInvestigationAssociationCandidates(ctx, &result, in)
@@ -150,6 +153,69 @@ func (m *Monitor) executeLogChainInvestigation(ctx context.Context, id string, i
 		result.BlindSpots = append(result.BlindSpots, "业务候选超过单任务安全上限，只对本次返回的候选补证据；请缩小时间或筛选条件。")
 	}
 	return result
+}
+
+func (r *logChainInvestigationRunner) querySupportingServices(ctx context.Context, in logChainInvestigationInput, rows []LogChainRow) {
+	evidence := r.allEvidence()
+	if investigationHasDatabaseSignal(rows, evidence) {
+		r.filter(ctx, cwSourceRDSError, cwFilterRDSErrors, "", in.From, in.To, "inferred", "前序证据指向数据库，按同一时间窗补查 RDS 错误；它不是单请求精确关联。", nil)
+		r.filter(ctx, cwSourceRDSSlowQuery, cwFilterRDSSlowQueries, "", in.From, in.To, "inferred", "前序证据指向数据库，按同一时间窗补查慢查询；它不是单请求精确关联。", nil)
+	} else {
+		r.skip(cwSourceRDSError, "skipped", "前序证据未指向数据库，本次未触发 RDS 错误日志查询。")
+		r.skip(cwSourceRDSSlowQuery, "skipped", "前序证据未指向数据库，本次未触发 RDS 慢查询日志查询。")
+	}
+	if investigationHasMasterSignal(in, evidence) {
+		r.filter(ctx, cwSourceMaster, cwFilterMasterFixedErrors, "", in.From, in.To, "inferred", "排障用途或前序证据指向后台任务，按同一时间窗补查 Master。", nil)
+	} else {
+		r.skip(cwSourceMaster, "skipped", "普通客户 API 请求不经过 Master，本次未触发查询。")
+	}
+}
+
+func investigationNeedsCloudFront(in logChainInvestigationInput, rows []LogChainRow) bool {
+	if in.CloudFrontRequestID != "" || in.IncludeSensitiveDiagnostics || len(rows) == 0 {
+		return true
+	}
+	for _, row := range rows {
+		if row.Type != 5 || len(row.AnomalyTags) > 0 || row.EndReason != "" || row.EndError != "" {
+			return true
+		}
+		if row.Diagnosis != nil && (row.Diagnosis.Profile == "network" || row.Diagnosis.Profile == "delivery") {
+			return true
+		}
+	}
+	return false
+}
+
+// Publish a new reliable application diagnosis before spending the remaining
+// budget on another hop. Keep the task running and preserve cancellation and
+// the existing fenced compact publication; a prefix never claims completeness.
+func (m *Monitor) publishInvestigationEvidencePrefix(ctx context.Context, id string, in logChainInvestigationInput, result logChainInvestigationResult, runner *logChainInvestigationRunner) {
+	m.investigationMu.Lock()
+	task := m.investigationTasks[id]
+	if task == nil || task.Status != "running" {
+		m.investigationMu.Unlock()
+		return
+	}
+	evaluatedAt := task.CreatedAt.UnixNano()
+	m.investigationMu.Unlock()
+	result = cloneLogChainInvestigationResult(result)
+	result.Status, result.OK = "running", true
+	result.Evidence, result.SourceStatus = runner.groupedEvidence(), runner.orderedStatuses()
+	m.associateInvestigationEvidence(&result, in)
+	m.rediagnoseInvestigationRequests(&result)
+	saveCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := m.saveLogChainDiagnoses(saveCtx, &result, evaluatedAt); err != nil {
+		result.BlindSpots = append(result.BlindSpots, "已取得阶段证据，本地结论保存待完成。")
+	}
+	result.Summary = summarizeInvestigation(result.Requests, flattenInvestigationEvidence(result.Evidence), in)
+	result.Timeline = m.investigationTimeline(result.Requests, result.Evidence, result.SourceStatus, in)
+	result.Cost = logChainInvestigationCost{Queries: runner.queries, BytesScanned: runner.bytes}
+	m.investigationMu.Lock()
+	defer m.investigationMu.Unlock()
+	if current := m.investigationTasks[id]; current != nil && current.Status == "running" {
+		current.Result = &result
+	}
 }
 
 // recheckPendingCloudFront 只重查投递延迟来源与其有界业务反查，不重复读取
@@ -263,6 +329,11 @@ func (m *Monitor) investigationCandidates(ctx context.Context, in logChainInvest
 		Model: in.Model, Group: in.Group, Endpoint: in.Path, RequestID: in.NewAPIRequestID,
 		Asc: true, Limit: logChainInvestigationCandidateLimit,
 	}
+	// Keep every retry for the root. The selected row is validated below; its
+	// channel/model/path must not filter away competing attempts.
+	if in.SourceLogID > 0 {
+		scope.UserID, scope.Model, scope.Group, scope.Endpoint = 0, "", "", ""
+	}
 	rows, more, err := m.queryLogChain(ctx, scope, nil)
 	if err != nil {
 		return nil, false, []string{"NewAPI 业务候选查询失败；CloudWatch 各来源仍按独立状态返回。"}
@@ -275,17 +346,14 @@ func (m *Monitor) investigationCandidates(ctx context.Context, in logChainInvest
 		blind = append(blind, "旧 Nginx 证据补全失败，不影响 CloudWatch 查询。")
 	}
 	if m.cfg.UpstreamErrorLogSyncEnabled {
-		if matches, err := m.correlateUpstreamErrors(ctx, rows); err == nil {
-			for i := range rows {
-				if match, ok := matches[rows[i].ID]; ok {
-					rows[i].UpstreamMatch = &match
-				}
-			}
-		} else {
+		if err := m.attachLogChainUpstreamMatches(ctx, rows); err != nil {
 			blind = append(blind, "上游错误日志关联失败，业务候选与 CloudWatch 证据仍可用。")
 		}
 	}
 	logChainRefreshFaults(rows)
+	if err := m.attachSavedLogChainDiagnoses(ctx, rows); err != nil {
+		blind = append(blind, "本地已保存补证结论暂不可读，继续使用当前源日志判定。")
+	}
 	return rows, more, blind
 }
 
@@ -386,20 +454,37 @@ func appendUniqueBounded(values []string, value string, maximum int) []string {
 
 func (r *logChainInvestigationRunner) filter(ctx context.Context, source cloudWatchLogSourceID, kind cloudWatchFixedFilterKind, value string,
 	from, to time.Time, linkage, note string, keep func(cloudWatchStructuredEvidence) bool) {
+	if r.reused[source] {
+		return
+	}
+	key := r.m.investigationDigest("investigation-filter-cursor-v1", string(source), string(kind), value, from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano))
+	previous := r.filterProgress[key]
+	if previous.Complete {
+		r.mergeStatus(previous.Status, false)
+		r.addEvidence(source, previous.Evidence)
+		return
+	}
 	if ctx.Err() != nil {
-		r.mergeStatus(r.m.cloudWatchSourceStatus(logChainCloudWatchPlan{Source: source, Linkage: linkage}, "skipped", "任务总预算已用尽，该来源未查询。"), true)
+		status := r.m.cloudWatchSourceStatus(logChainCloudWatchPlan{Source: source, Linkage: linkage}, "skipped", "任务总预算已用尽，该来源未查询。")
+		if previous.Status.Source != "" {
+			status = previous.Status
+			status.Note += " 本次预算已用尽，保留上次已读证据。"
+			r.addEvidence(source, previous.Evidence)
+		}
+		r.mergeStatus(status, true)
 		return
 	}
 	r.mu.Lock()
 	r.queries++
 	r.mu.Unlock()
-	result, err := r.m.cloudWatchLogs.filter(ctx, cloudWatchFilterRequest{Kind: kind, From: from, To: to, Value: value, Limit: logChainCloudWatchLimit})
+	result, err := r.m.cloudWatchLogs.filter(ctx, cloudWatchFilterRequest{Kind: kind, From: from, To: to, Value: value, Limit: logChainCloudWatchLimit, ContinuationToken: previous.Token})
 	plan := logChainCloudWatchPlan{Source: source, Linkage: linkage, Note: note}
-	if err != nil {
+	if err != nil && len(result.Events) == 0 && previous.Status.Source == "" && result.ContinuationToken == "" {
 		r.mergeStatus(r.m.cloudWatchSourceStatus(plan, cloudWatchLookupStatus(err), note), false)
 		return
 	}
 	batch := r.m.cloudWatchLogs.parseFilterEvidence(r.parser, result)
+	parseFailures, failedCount := logChainFilterParseFailures(previous, batch)
 	evidence := batch.Evidence
 	if keep != nil {
 		filtered := evidence[:0]
@@ -411,7 +496,8 @@ func (r *logChainInvestigationRunner) filter(ctx context.Context, source cloudWa
 		evidence = filtered
 	}
 	status := r.m.cloudWatchSourceStatus(plan, "empty", note)
-	status.Events, status.Parsed, status.ParseFailed, status.Truncated = len(result.Events), uint64(len(evidence)), batch.ParseFailed, result.Truncated
+	status.Events, status.Parsed, status.ParseFailed, status.Truncated = len(result.Events), uint64(len(evidence)), failedCount, result.Truncated
+	status.ParseFailures = parseFailures
 	if len(evidence) > 0 {
 		status.Status = "found"
 	}
@@ -419,12 +505,62 @@ func (r *logChainInvestigationRunner) filter(ctx context.Context, source cloudWa
 		status.Status = "unavailable"
 		status.Note = note + " 查询命中事件但格式无法识别，已计入解析失败。"
 	}
+	if err != nil {
+		status.Status, status.Partial = cloudWatchLookupStatus(err), true
+	}
+	if result.ContinuationToken != "" && !result.CursorRejected {
+		status.Partial = true
+		status.Note += " 已保留当前来源的分页位置；手动续查将从未读页开始。"
+	}
+	if previous.Token != "" {
+		status.Events += previous.Status.Events
+	}
+	// A bounded reread after a rejected cursor can return a different first
+	// page. Only continuation counts are additive, but either read's reliable
+	// observations remain available by event reference.
+	evidence = logChainMergeFilterEvidence(previous.Evidence, evidence)
+	status.Events = max(status.Events, len(evidence)+int(status.ParseFailed))
+	remaining := logChainInvestigationCandidateLimit * logChainCloudWatchLimit
+	for progressKey, progress := range r.filterProgress {
+		if progressKey != key {
+			remaining -= len(progress.Evidence)
+		}
+	}
+	remaining = max(0, remaining)
+	if len(evidence) > remaining {
+		evidence = evidence[:remaining]
+		status.Partial, status.Truncated = true, true
+		status.Note += " 已到任务证据保留上限；请缩小窗口后继续查询。"
+	}
+	status.Parsed = uint64(len(evidence))
+	if result.CursorRejected && !previous.CursorReset {
+		// One bounded restart is allowed on the next explicit retry. Do not
+		// silently repeat the first page in this task or bless the prefix as full.
+		result.ContinuationToken = ""
+		previous.CursorReset = true
+		status.Partial = true
+		status.Note += " 来源分页游标已失效；下次重试将有界重读本查询，已有证据保留。"
+	} else if result.CursorRejected {
+		status.Note += " 来源再次拒绝分页游标；请缩小窗口重新查询。"
+	}
+	if err == nil && len(evidence) > 0 {
+		status.Status = "found"
+	}
+	if r.filterProgress == nil {
+		r.filterProgress = map[string]logChainFilterProgress{}
+	}
+	if len(r.filterProgress) < 128 || previous.Status.Source != "" {
+		r.filterProgress[key] = logChainFilterProgress{Token: result.ContinuationToken, CursorReset: previous.CursorReset, Complete: err == nil && logChainCompletedSource(status), Status: status, Evidence: append([]cloudWatchStructuredEvidence(nil), evidence...)}
+	}
 	r.mergeStatus(status, false)
 	r.addEvidence(source, evidence)
 }
 
 func (r *logChainInvestigationRunner) insights(ctx context.Context, source cloudWatchLogSourceID, kind cloudWatchFixedQueryKind, value string,
 	from, to time.Time, linkage, note string, keep func(cloudWatchStructuredEvidence) bool) []map[string]string {
+	if r.reused[source] {
+		return nil
+	}
 	if ctx.Err() != nil {
 		r.mergeStatus(r.m.cloudWatchSourceStatus(logChainCloudWatchPlan{Source: source, Linkage: linkage}, "skipped", "任务总预算已用尽，该来源未查询。"), true)
 		return nil
@@ -432,12 +568,8 @@ func (r *logChainInvestigationRunner) insights(ctx context.Context, source cloud
 	r.mu.Lock()
 	r.queries++
 	r.mu.Unlock()
-	result, err := r.m.cloudWatchLogs.insights(ctx, cloudWatchInsightsRequest{Kind: kind, From: from, To: to, Value: value, Limit: logChainCloudWatchLimit})
+	result, err := r.m.cloudWatchLogs.insights(ctx, cloudWatchInsightsRequest{Kind: kind, From: from, To: to, Value: value, Limit: logChainCloudWatchLimit, ReadRemainingPages: true})
 	plan := logChainCloudWatchPlan{Source: source, Linkage: linkage, Note: note}
-	if err != nil {
-		r.mergeStatus(r.m.cloudWatchSourceStatus(plan, cloudWatchLookupStatus(err), note), false)
-		return nil
-	}
 	r.mu.Lock()
 	r.bytes += result.BytesScanned
 	r.mu.Unlock()
@@ -454,6 +586,7 @@ func (r *logChainInvestigationRunner) insights(ctx context.Context, source cloud
 	}
 	status := r.m.cloudWatchSourceStatus(plan, "empty", note)
 	status.Events, status.Parsed, status.ParseFailed, status.Truncated = len(result.Rows), uint64(len(evidence)), batch.ParseFailed, result.Truncated
+	status.ParseFailures = append(status.ParseFailures, batch.Failures[:min(len(batch.Failures), 16)]...)
 	if len(evidence) > 0 {
 		status.Status = "found"
 	}
@@ -461,12 +594,23 @@ func (r *logChainInvestigationRunner) insights(ctx context.Context, source cloud
 		status.Status = "unavailable"
 		status.Note = note + " 查询命中事件但格式无法识别，已计入解析失败。"
 	}
+	if result.PageLimitHit {
+		status.Note += " 已读 " + strconv.Itoa(len(result.Rows)) + " 条，达到本次查询行数上限；请缩小窗口核对其余候选。"
+	} else if result.Truncated {
+		status.Note += " 本次已读 " + strconv.Itoa(len(result.Rows)) + " 条，结果集未读尽。"
+	}
+	if err != nil {
+		status.Status, status.Partial = cloudWatchLookupStatus(err), true
+	}
 	r.mergeStatus(status, false)
 	r.addEvidence(source, evidence)
 	return result.Rows
 }
 
 func (r *logChainInvestigationRunner) skip(source cloudWatchLogSourceID, linkage, note string) {
+	if r.reused[source] {
+		return
+	}
 	plan := logChainCloudWatchPlan{Source: source, Linkage: linkage, Note: note}
 	r.mergeStatus(r.m.cloudWatchSourceStatus(plan, "skipped", note), false)
 }
@@ -483,6 +627,7 @@ func (r *logChainInvestigationRunner) mergeStatus(next logChainCloudWatchSourceS
 	current.Events += next.Events
 	current.Parsed += next.Parsed
 	current.ParseFailed += next.ParseFailed
+	current.ParseFailures = append(current.ParseFailures, next.ParseFailures[:min(len(next.ParseFailures), max(0, 16-len(current.ParseFailures)))]...)
 	current.Truncated = current.Truncated || next.Truncated
 	current.Partial = current.Partial || next.Partial || forcedPartial || current.Truncated || current.ParseFailed > 0
 	if current.Note != next.Note && next.Note != "" {

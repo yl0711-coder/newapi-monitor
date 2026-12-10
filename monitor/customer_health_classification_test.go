@@ -42,11 +42,11 @@ func TestCustomerHealthDiagnosticPriorityAndAggregate(t *testing.T) {
 		{"status_code=502, request failed", `{"error_code":"array_above_max_length"}`, faultDownstream},
 		{"status_code=502, openai_error", `{"error_code":"upstream_http2_stream_error"}`, faultUpstream},
 		{"status_code=503, system cpu overloaded (current: 95%, threshold: 90%)", `{}`, faultOurs},
-		{"status_code=500, prompt is too long: 120000 tokens > 100000 maximum", `{}`, faultDownstream},
+		{"status_code=500, prompt is too long: 120000 tokens > 100000 maximum", `{}`, faultUpstream},
 	}
 	var included int64
 	for i, c := range cases {
-		r := customerHealthDiagnosticRow(LogChainRow{Type: 5, Content: c.content}, c.other)
+		r := customerHealthDiagnosticRow(LogChainRow{ID: int64(i + 1), Type: 5, ChannelID: 2, UserID: 101, ModelName: "m", Group: "g", CreatedAt: 600 + int64(i), Content: c.content}, c.other)
 		counts, f := customerHealthDiagnosticFailure(r)
 		if f.Fault != c.party {
 			t.Fatalf("case %d: %+v", i, f)
@@ -62,11 +62,11 @@ func TestCustomerHealthDiagnosticPriorityAndAggregate(t *testing.T) {
 	if err := classifyCustomerHealthErrors(context.Background(), db, 600, 660, batch); err != nil {
 		t.Fatal(err)
 	}
-	if batch[0].CustomerHealthFailed != included || batch[0].Quota != 123 || batch[0].TtftObserved != 3 || batch[0].Failed != 4 {
+	if included != 3 || batch[0].CustomerHealthFailed != included || batch[0].Quota != 123 || batch[0].TtftObserved != 3 || batch[0].Failed != 4 {
 		t.Fatal(batch)
 	}
 	rate := customerHealthStability(10, 0, included)
-	if rate == nil || *rate != 80 {
+	if rate == nil || *rate != 70 {
 		t.Fatal(rate, included)
 	}
 	// Late inserts never certify a partial classification or change the input batch.

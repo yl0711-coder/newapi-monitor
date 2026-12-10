@@ -37,11 +37,8 @@ func TestLogChainFaultEvidenceRefinesVerifiedClientDisconnect(t *testing.T) {
 		},
 	}
 	f := logChainAttributeFaultWithEvidence(row, []string{logChainClientGoneEndReason})
-	if f.Fault != faultDownstream || f.Confidence != faultConfHigh {
-		t.Fatalf("已验证 499 应判客户端断开: %+v", f)
-	}
-	if f.Reason != "入口日志确认客户先断开连接，未发现上游返回错误" {
-		t.Fatalf("断连原因不够直白: %q", f.Reason)
+	if f.Fault != faultUnknown || f.Unified.GovernanceEligible || f.Diagnosis.CauseKnown {
+		t.Fatalf("499 verifies disconnection, not its cause: %+v", f)
 	}
 }
 
@@ -111,8 +108,8 @@ func TestLogChainFaultEvidenceKeepsDirectSupplierButNotStreamHeuristic(t *testin
 		t.Fatalf("流错误说明链路失败，但不能在 NewAPI 5xx 下硬判模型供应商: %+v", f)
 	}
 	stream.EdgeEvidenceVerified = false
-	if f := logChainAttributeFaultWithEvidence(stream, stream.AnomalyTags); f.Fault != faultUpstream || f.Confidence != faultConfMid {
-		t.Fatalf("未验证入口日志不应改变原有流错误归因: %+v", f)
+	if f := logChainAttributeFaultWithEvidence(stream, stream.AnomalyTags); f.Fault != faultUnknown || f.Confidence != faultConfNone {
+		t.Fatalf("缺少可验证的入口或上游证据应待判: %+v", f)
 	}
 }
 
@@ -195,18 +192,13 @@ func TestLogChainFaultEvidenceExplicitInvalidKeyIsOurs(t *testing.T) {
 	}
 }
 
-func TestLogChainFaultReasonMatchesUpstreamClientGoneAttribution(t *testing.T) {
-	row := LogChainRow{Type: 2, EndReason: logChainClientGoneEndReason, UseTime: 8}
+func TestLogChainFaultReasonPreservesWaitWithoutAttribution(t *testing.T) {
+	row := LogChainRow{Type: 2, EndReason: logChainClientGoneEndReason, UseTime: 8, UseTimeKnown: true}
 	f := logChainAttributeFaultWithEvidence(row, []string{logChainClientGoneEndReason})
-	if f.Fault != faultUpstream {
-		t.Fatalf("超过 3 秒无输出应判上游侧疑似慢响应: %+v", f)
+	if f.Fault != faultUnknown || f.Unified.GovernanceEligible || !strings.Contains(f.Reason, "8 秒") || strings.Contains(f.Reason, "超时") {
+		t.Fatalf("%+v", f)
 	}
-	if strings.Contains(f.Reason, "客户等待超过 3 秒仍没有收到内容，连接随后断开") {
-		t.Fatalf("原因不能把上游归因写成无责任方的旧文案: %q", f.Reason)
-	}
-	if !strings.Contains(f.Reason, "上游") || !strings.Contains(f.Reason, "3 秒") {
-		t.Fatalf("原因应明确说明上游慢和 3 秒边界: %q", f.Reason)
-	}
+
 }
 
 func TestLogChainFaultEvidenceDoesNotOverclaimNginx502(t *testing.T) {

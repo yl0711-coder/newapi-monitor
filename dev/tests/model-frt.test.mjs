@@ -25,10 +25,20 @@ test('FRT hierarchy has only channel/group expanders and model leaves, escaped l
  const h=harness();h.render({...report('<img src=x onerror=alert(1)>'),actual_through_ts:Date.parse('2026-10-14T08:20:00Z')/1000,timing:{finalize_delay_seconds:120,alignment_seconds:60,collection_poll_seconds:60}});
  const html=h.element('frtTree').innerHTML;
  assert.equal((html.match(/<details /g)||[]).length,2);assert.equal((html.match(/class="frt-model"/g)||[]).length,1);
- assert.match(html,/&lt;img/);assert.match(html,/平均 FRT/);assert.match(html,/0.76 秒/);assert.match(html,/FRT 样本/);assert.match(html,/最大 FRT/);assert.doesNotMatch(html,/10%|&gt; 3 秒|> 3 秒/);assert.doesNotMatch(html,/<img|on(click|mouseover)=|渠道命中|已进入|无可用渠道|排队|并发|high-unavailable/);
+ assert.match(html,/&lt;img/);assert.match(html,/平均 FRT/);assert.match(html,/0.76 秒/);assert.match(html,/有效样本/);assert.match(html,/最大 FRT/);assert.doesNotMatch(html,/<img|on(click|mouseover)=|渠道命中|已进入|无可用渠道|排队|并发|high-unavailable/);
+ assert.equal([...html.matchAll(/典型首字（P50）<\/dt><dd>0\.4 秒<\/dd>.*?平均 FRT<\/dt><dd>0\.76 秒<\/dd>.*?超过 3 秒<\/dt><dd>10%/g)].length,3);
  assert.ok(html.indexOf('channel')<html.indexOf('actual-group'));
  assert.match(h.element('frtCoverage').textContent,/16:20:00.*北京时间，左闭右开/);
  assert.match(h.element('frtCoverage').textContent,/采集积压 180 秒/);
+ assert.match(h.element('frtCoverage').textContent,/分桶估算/);
+});
+test('open percentile buckets render a bound while the mean and observed maximum stay numeric',()=>{
+ const h=harness(),html=h.metrics({...metrics,p50_ms:10000,p50_open:true,p95_ms:14500,p95_open:true,max_ms:15000,mean_ms:11000,over_3s_pct:100});
+ assert.match(html,/典型首字（P50）<\/dt><dd>&gt;10 秒/);
+ assert.match(html,/P95<\/dt><dd>&gt;10 秒/);
+ assert.match(html,/平均 FRT<\/dt><dd>11 秒/);
+ assert.match(html,/最大 FRT<\/dt><dd>15 秒/);
+ assert.match(h.metrics({...metrics,p95_ms:10000,p95_open:false}),/P95<\/dt><dd>10 秒/);
 });
 for(const reason of ['no_valid_samples','historical_unsupported','invalid_histogram'])test(reason+' never formats missing latency as zero',()=>{
  const h=harness(),html=h.metrics({observed:reason==='no_valid_samples'?0:null,p50_ms:null,p95_ms:null,p99_ms:null,max_ms:null,coverage_complete:false,unavailable_reason:reason});

@@ -8,6 +8,7 @@ import {createServer} from 'node:http';
 import {once} from 'node:events';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {assertSafeEvidence} from './evidence-assignments.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const args=process.argv.slice(2),option=name=>args[args.indexOf(name)+1];
 assert.ok(args.includes('--browser')&&args.includes('--out'),'--browser and --out required (put artifacts on a disk with free space)');
@@ -17,9 +18,22 @@ const html=readFileSync(path.join(root,'monitor/page.html'),'utf8');
 const embedSource=readFileSync(path.join(root,'monitor/server.go'),'utf8');
 const embedMap=new Map([...embedSource.matchAll(/\/\/go:embed ([^\r\n]+)\r?\nvar (\w+)/g)].map(m=>[m[2],m[1]]));
 const assets=new Map([...embedSource.matchAll(/r\.GET\("([^"\n]+\.(?:js|css))",[\s\S]*?c\.Data\(http\.StatusOK, "[^"]+", (?:\[\]byte\()?([\w]+)\)?\)/g)].map(m=>[m[1],embedMap.get(m[2])]));
+const replayFile=process.env.LOGCHAIN_PROTOCOL_REPLAY_ROW_FILE;
+let replayRow;
+if(replayFile){
+  const raw=readFileSync(replayFile,'utf8');
+  assertSafeEvidence(raw);
+  replayRow=JSON.parse(raw);
+  assert.ok(Number.isSafeInteger(replayRow.id)&&replayRow.id>0,'expected a row from the synthetic Go replay');
+  assert.equal(replayRow.request_id,'fixture-root');
+  assert.equal(replayRow.protocol_facts?.response_status,'failed');
+  assert.ok(replayRow.diagnostic_facts?.truncated&&replayRow.anomaly_tags?.includes('response_failed'));
+}
 const requests=[],checks=[],exceptions=[],external=[],consoleErrors=[];
 let scenario='complete',taskSeq=0;
+let refreshGate,refreshCount=0;
 const tasks=new Map();
+const replayQueries=[];
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))}
 function result(task,status){return {investigation_id:task.id,status,source_status:status==='partial'
   ?[{source:'cloudfront',status:'disabled'},{source:'nginx',status:'unavailable'},{source:'newapi_database',status:'empty'}]:[],
@@ -39,7 +53,35 @@ const server=createServer(async(req,res)=>{
   if(url.pathname==='/me'){json(res,200,{name:'Local browser fixture',is_root:false});return}
   if(url.pathname==='/api/brand'){json(res,200,{name:'离线交互验证'});return}
   if(url.pathname==='/data'){json(res,200,{enabled:false});return}
-  if(url.pathname==='/logchain/requests'){json(res,200,{rows:[],has_more:false,cloudwatch_enabled:false,scope:{}});return}
+  if(url.pathname==='/logchain/requests'){
+    const tag=url.searchParams.get('anomaly'), rows=[];
+    if(scenario==='same-query'){
+      const generation=++refreshCount;
+      if(refreshGate)await refreshGate;
+      for(let id=generation===1?34:35;id>=1;id--){
+        const observed=id===17?{anomaly_tags:['response_failed'],use_time:2,completion_tokens:17,end_reason:'client_gone',protocol_facts:{response_status:'failed'},
+          diagnosis:{cause_known:false,reason:'协议已失败，错误来源待查',responsibility:'待查',evidence_level:'unavailable',missing:[{field:'failure_stage',status:'source_parse_incomplete'}]}}:
+          id===18?{anomaly_tags:['client_gone'],use_time:20,completion_tokens:0,end_reason:'client_gone'}:
+          {anomaly_tags:['stream'],use_time:21,completion_tokens:4,end_reason:'timeout',protocol_facts:{failure_stage:'after_first_content',transport_error:'stream_idle_timeout',cancel_source:'platform'}};
+        rows.push({id,request_id:'fixture-row-'+id,created_at:1794000000+id,user_id:7,channel_id:5,type:2,is_stream:true,use_time_known:true,...observed});
+      }
+      json(res,200,{rows,cloudwatch_enabled:true,has_more:false,scope:{}});return;
+    }
+    if(scenario==='query-replay'){
+      replayQueries.push(tag);
+      json(res,200,{rows:['err_anom','response_failed'].includes(tag)?[replayRow]:[],has_more:false,scope:{}});
+      return;
+    }
+    if(['response_failed','response_incomplete','refusal'].includes(tag)){
+      const protocol={response_failed:{response_status:'failed',terminal_event_type:'response.failed',upstream_error_recorded:true,upstream_error_code:'response_reset',upstream_error_type:'transport',upstream_error_status:502,upstream_http_status:'200',first_event_ms:0,first_content_ms:58},response_incomplete:{response_status:'incomplete'},refusal:{reject_reason:'claude_stop_reason=refusal'}};
+      const at=Date.parse(url.searchParams.get('from')+'T'+url.searchParams.get('from_time')+':15+08:00')/1000;
+      rows.push({id:10,created_at:at,request_id:'fixture-root',user_id:7,username:'fixture-customer',model_name:'fixture-model',group:'fixture-group',type:2,channel_id:5,is_stream:true,frt_ms:407,completion_tokens:3,cost_usd:.02,
+        anomaly_tags:[tag],end_reason:'eof',protocol_facts:{...protocol[tag],root_edge_http_status:'200',stream_end_reason:'eof'}});
+      const radiusReason={response_failed:'response_failed',response_incomplete:'protocol_incomplete',refusal:'model_refusal'}[tag];
+      json(res,200,{rows,has_more:false,cloudwatch_enabled:false,scope:{},blast_radius:{shape:'single_channel',rows:1,page_has_more:false,shape_why:'本地合成影响面',reasons:{items:[{reason:radiusReason,count:1,customers:1,channels:1}],other_items:0,other_count:0},faults:[{fault:'unknown',count:1}]}});return;
+    }
+    json(res,200,{rows,has_more:false,cloudwatch_enabled:false,scope:{}});return;
+  }
   if(url.pathname==='/logchain/filters'){json(res,200,{groups:[],channels:[],domains:[]});return}
   if(url.pathname==='/logchain/investigations'&&req.method==='POST'){
     if(scenario==='create-network'){req.socket.destroy();return}
@@ -95,7 +137,12 @@ function call(method,params={},session=sessionId){return new Promise((resolve,re
 async function evaluate(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw new Error(JSON.stringify(r.exceptionDetails));return r.result.value}
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 async function waitFor(expression){const until=Date.now()+7000;do{if(await evaluate(expression))return;await pause(50)}while(Date.now()<until);throw new Error('waitFor '+expression)}
-async function screenshot(name){const r=await call('Page.captureScreenshot',{format:'png'});writeFileSync(path.join(out,name+'.png'),Buffer.from(r.data,'base64'))}
+async function screenshot(name){
+  const visible=await evaluate("document.body.innerText+'\\n'+Array.from(document.querySelectorAll('input,textarea')).filter(e=>e.getClientRects().length&&e.value).map(e=>(e.name||e.id)+'='+e.value).join('\\n')");
+  assertSafeEvidence(visible);
+  const r=await call('Page.captureScreenshot',{format:'png'});
+  writeFileSync(path.join(out,name+'.png'),Buffer.from(r.data,'base64'));
+}
 async function click(selector){
   const p=await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing click target');e.scrollIntoView({block:'center',inline:'nearest'});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;const hit=document.elementFromPoint(x,y);return {x,y,width:r.width,height:r.height,hit:hit===e||e.contains(hit),disabled:e.matches(':disabled')};})()`);
   assert.ok(p.width&&p.height&&p.hit&&!p.disabled,'clickable '+selector+JSON.stringify(p));
@@ -136,6 +183,103 @@ try{
   await call('Emulation.setTimezoneOverride',{timezoneId:'Asia/Shanghai'});
   await call('Page.navigate',{url:origin+'/#tab=logchain'});
   await waitFor("!document.getElementById('tab-logchain')?.hidden && !!document.getElementById('lcInvestigationOpen')");
+  await check('protocol filters, expansion, copied facts and refresh preserve one visible attempt',async()=>{
+    await call('Browser.grantPermissions',{origin,permissions:['clipboardReadWrite','clipboardSanitizedWrite']},null);
+    for(const tag of ['response_failed','response_incomplete','refusal']){
+      await click('[data-lc-scope="'+tag+'"]');
+      const label={response_failed:'流内失败',response_incomplete:'响应未完成',refusal:'模型拒绝'}[tag];
+      // All three synthetic responses use row 10. Wait for the selected response
+      // before clicking so a late repaint cannot replace the mouse-down target.
+      await waitFor(`document.querySelector('tr[data-lc-id="10"] .lc-tag')?.textContent===${JSON.stringify(label)}&&!document.getElementById('lcStatus').textContent.includes('加载中')`);
+      const radiusText=await evaluate("document.querySelector('.lc-radius-reasons')?.textContent||''");
+      assert.ok(radiusText.includes(label),`影响面原因表缺少 ${label}: ${radiusText}`);
+      await click('tr[data-lc-id="10"]');
+      await waitFor("!!document.querySelector('.lc-detail [data-lc-copy]')");
+      const detail=await evaluate("document.querySelector('.lc-detail').innerText");
+      assert.ok(detail.includes('入口 HTTP')&&detail.includes('未记录')&&detail.includes('eof'));
+      if(tag==='response_failed'){
+        assert.ok(detail.includes('同次尝试的上游错误')&&detail.includes('response_reset'));
+        await screenshot('09-protocol-attempt');
+      }
+      if(tag==='response_incomplete')assert.ok(detail.includes('原因未记录'));
+      if(tag==='refusal')assert.ok(detail.includes('claude_stop_reason=refusal'));
+      await click('.lc-detail [data-lc-copy]');
+      await waitFor("(async()=> (await navigator.clipboard.readText()).includes('本站 Request ID：fixture-root'))()");
+      const copied=await evaluate("navigator.clipboard.readText()");
+      assert.ok(copied.includes('上游 Request ID：未记录')&&copied.includes('根请求入口 HTTP（Nginx）：200')&&copied.includes('入口 HTTP：未记录'));
+      if(tag==='response_failed'){
+        for(const expected of ['上游 HTTP：200','错误对象状态：502','协议结果：failed','首字耗时（NewAPI FRT）：407 ms','首字节耗时：未记录','首个可用事件耗时：0 ms','首个可用内容耗时：58 ms']){
+          assert.ok(copied.includes(expected),expected);
+        }
+      }
+      const count=requests.filter(r=>r.path==='/logchain/requests').length;
+      await evaluate("window.dispatchEvent(new Event('focus'))");
+      await waitFor("!!document.querySelector('.lc-detail [data-lc-copy]')");
+      assert.equal(requests.filter(r=>r.path==='/logchain/requests').length,count,'reading an expanded row pauses automatic refresh');
+      await click('tr[data-lc-id="10"]');
+      await evaluate("window.dispatchEvent(new Event('focus'))");
+      const until=Date.now()+8000;
+      while(requests.filter(r=>r.path==='/logchain/requests').length===count && Date.now()<until)await pause(80);
+      assert.ok(requests.filter(r=>r.path==='/logchain/requests').length>count);
+      await waitFor("!!document.querySelector('tr[data-lc-id=\"10\"]')&&!document.querySelector('.lc-detail')");
+    }
+  });
+  if(replayRow)await check('Go query 588-byte replay retains protocol failure and incomplete attribution in list, details and clipboard',async()=>{
+    scenario='query-replay';
+    const rowSelector='tr[data-lc-id="'+replayRow.id+'"]';
+    for(const tag of ['err_anom','response_failed']){
+      await click('[data-lc-scope="'+tag+'"]');
+      await waitFor(`!document.querySelector('.lc-detail')&&document.querySelector(${JSON.stringify(rowSelector)})?.textContent.includes('流内失败')`);
+      assert.equal(replayQueries.at(-1),tag);
+      assert.equal(await evaluate("document.querySelectorAll('#lcTableBody tr[data-lc-id]').length"),1);
+      await click(rowSelector);
+      await waitFor("!!document.querySelector('.lc-detail [data-lc-copy]')");
+      const fields=await evaluate("Object.fromEntries(Array.from(document.querySelectorAll('.lc-detail .lc-kv'),e=>[e.querySelector('span')?.textContent,e.querySelector('b')?.textContent]))");
+      assert.equal(fields['协议结果'],'failed');
+      assert.equal(fields['归因证据截断'],'是');
+      await evaluate("navigator.clipboard.writeText('')");
+      await click('.lc-detail [data-lc-copy]');
+      await waitFor("(async()=> (await navigator.clipboard.readText()).includes('协议结果：failed'))()");
+      const copied=await evaluate("navigator.clipboard.readText()");
+      assert.ok(copied.includes('归因证据截断：是'));
+      if(tag==='response_failed')await screenshot('09-query-protocol-truncation');
+    }
+    scenario='complete';
+    return {filters:['err_anom','response_failed'],visibleRows:1,protocol:'failed',attributionTruncated:true,clipboardVerified:true};
+  });
+  await check('same-condition refresh keeps the expanded source row and scroll anchor through a reordered page without a cloud query',async()=>{
+    scenario='same-query';
+    await click('[data-lc-scope="err_anom"]');
+    await waitFor("!!document.querySelector('tr[data-lc-id=\"17\"]')");
+    const row=id=>'tr[data-lc-id="'+id+'"]';
+    for(const [id,checks] of [[17,['总耗时：2s','输出 tokens：17','协议结果：failed','取消来源：未记录']],[18,['总耗时：20s','输出 tokens：0','协议结果：未记录']],[19,['失败阶段：after_first_content','传输错误：stream_idle_timeout','取消来源：platform']]]){
+      const visible=await evaluate(`document.querySelector(${JSON.stringify(row(id))}).innerText`);
+      for(const fact of checks)assert.ok(visible.includes(fact),fact);
+    }
+    await click(row(17));
+    let release;
+    refreshGate=new Promise(resolve=>{release=resolve});
+    const creates=()=>requests.filter(r=>r.method==='POST'&&r.path==='/logchain/investigations').length;
+    const initial=creates(),position="document.querySelector('#lc-detail-17 [data-lc-copy]').getBoundingClientRect().top";
+    try{
+      await click('#lcApply');
+      await waitFor("document.getElementById('lcStatus').textContent.includes('加载中')");
+      await evaluate("(()=>{const copy=document.querySelector('#lc-detail-17 [data-lc-copy]');copy.scrollIntoView({block:'center'});copy.focus({preventScroll:true})})()");
+      const before=await evaluate(position);
+      release();
+      await waitFor("!!document.querySelector('tr[data-lc-id=\"35\"]')&&!document.getElementById('lcStatus').textContent.includes('加载中')");
+      const after=await evaluate(position);
+      assert.ok(Math.abs(before-after)<=2,JSON.stringify({before,after}));
+      assert.equal(await evaluate("document.activeElement.matches('#lc-detail-17 [data-lc-copy]')"),true);
+      assert.equal(creates(),initial);
+      await click('#lc-detail-17 [data-lc-copy]');
+      await waitFor("(async()=> (await navigator.clipboard.readText()).includes('待补：failure_stage：命中日志尚有解析失败'))()");
+      const copied=await evaluate("navigator.clipboard.readText()");
+      for(const fact of ['总耗时：2s','输出 tokens：17','当条日志原因：协议已失败，错误来源待查','统一证据等级：证据不足','原因状态：原因待补证'])assert.ok(copied.includes(fact),fact);
+      await screenshot('same-query-expanded');
+      return {rowsBefore:34,rowsAfter:35,anchorTopBefore:before,anchorTopAfter:after,cloudCreates:creates()-initial,copySourceGapVerified:true};
+    }finally{release();refreshGate=null;scenario='complete'}
+  });
   await check('first open, visible time buttons, no enabled source required',async()=>{await open();await screenshot('10-first-open');const s=await state();assert.ok(s.inputs.every(i=>!i.value&&i.buttonHeight>=40));return s});
   await check('mouse selects and modifies complete start/end dates, hours and minutes',async()=>{
     await choose('From','2025-12-31',23,30);
@@ -224,10 +368,15 @@ try{
     await click('#lcInvestigationClose');await open();await click('#lcInvestigationSubmit');assert.match((await unlocked()).result,/填写完整/);assert.equal(count(),start+1);
   });
   assert.equal(external.length,0,'no external network attempted');assert.equal(exceptions.length,0,JSON.stringify(exceptions));
-}catch(e){failure=e;try{await screenshot('99-failure')}catch{}console.error(e.stack);process.exitCode=1}
+}catch(e){failure=e;try{await screenshot('99-failure')}catch{}process.exitCode=1}
 finally{
   clearTimeout(watchdog);
-  writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({scope:'Complete repository HTML and production JS/CSS, real headless Chrome mouse/keyboard events; all APIs synthetic on loopback; no production/8204 or live data.',browser:version?.product,profile,checks,requests,exceptions,external,consoleErrors,failure:failure?.stack},null,2));
+  const report=JSON.stringify({scope:'Complete repository HTML and production JS/CSS, real headless Chrome mouse/keyboard events; all APIs synthetic on loopback; no production/8204 or live data.',browser:version?.product,profile,checks,requests,exceptions,external,consoleErrors,failure:failure?.stack},null,2);
+  try {
+    assertSafeEvidence(report);
+    writeFileSync(path.join(out,'browser-results.json'),report);
+    if(failure)console.error(failure.stack);
+  }catch(e){console.error(e.message);process.exitCode=1}
   try{await call('Browser.close',{},null)}catch{browser.kill()}
   for(const p of pending.values())clearTimeout(p.timer);
   server.closeAllConnections();server.close();

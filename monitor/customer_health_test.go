@@ -77,6 +77,9 @@ func chSeedCompleteTodaySource(t *testing.T, m *Monitor, now time.Time) {
 	m.cfg.CapacityEnabled = true
 	m.sourceWorkerRunning.Store(true)
 	from, target := customerHealthSourceRange(now)
+	if err := publishCustomerMoneyMinutes(m.storeDB, from, target); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.storeDB.Save(&CustomerHealthSourceCursor{
 		ID: 1, DayTs: from, ThroughTs: target,
 		SemanticsVersion: customerHealthStabilityPolicyVersion,
@@ -882,6 +885,9 @@ func TestCustomerHealthIndependentSpendZeroRequiresCoverage(t *testing.T) {
 	from, to, _ := customerHealthDayRange(chTestNow())
 	groupID := chSeedCompany(t, m, "零消费公司", 101)
 	finalizedThrough := from + usageFactHourSeconds
+	if err := publishCustomerMoneyMinutes(m.storeDB, from, finalizedThrough); err != nil {
+		t.Fatal(err)
+	}
 	seedPublishedUsageFactsForTest(t, m, []int64{101}, from, finalizedThrough)
 	m.setUsageFactsReadiness(true, finalizedThrough)
 	m.cfg.CapacityEnabled = true
@@ -1321,8 +1327,8 @@ func TestCustomerHealthMissingDataIsNotZero(t *testing.T) {
 	if row.StabilityPct != nil {
 		t.Fatalf("无请求时稳定率必须为 nil，不得为 0: %v", *row.StabilityPct)
 	}
-	if row.Total != 0 || !strings.Contains(row.Reason, "还没有") {
-		t.Fatalf("无请求的说明不明确: %+v", row)
+	if row.Total != 0 || row.Reason != "统计窗口内没有已进入渠道的请求" {
+		t.Fatalf("无请求的说明不明确: total=%d reason=%q", row.Total, row.Reason)
 	}
 	if stability := customerHealthStability(0, 0, 0); stability != nil {
 		t.Fatalf("零请求必须返回 nil: %v", *stability)
@@ -1734,6 +1740,9 @@ func TestCustomerHealthSpendBatchKeepsCompaniesIndependent(t *testing.T) {
 	readyGroup := chSeedCompany(t, m, "已就绪公司", 101)
 	pendingGroup := chSeedCompany(t, m, "待发布公司", 201)
 	finalizedThrough := from + usageFactHourSeconds
+	if err := publishCustomerMoneyMinutes(m.storeDB, from, finalizedThrough); err != nil {
+		t.Fatal(err)
+	}
 	seedPublishedUsageFactsForTest(t, m, []int64{101}, from, finalizedThrough)
 	m.setUsageFactsReadiness(true, finalizedThrough)
 	m.cfg.CapacityEnabled = true

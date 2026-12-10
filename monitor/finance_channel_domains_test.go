@@ -210,7 +210,7 @@ func TestFinanceChannelDomainSQLAndIndexedActivityMatchReader(t *testing.T) {
 func TestFinanceChannelDomainWriterRejectsInvalidTimeAtomically(t *testing.T) {
 	m, _ := financeRetargetFixture(t)
 	err := m.storeDB.Transaction(func(tx *gorm.DB) error {
-		return recordFinanceChannelDomains(tx, []ChannelSnap{{ID: 59, BaseDomain: "new.example"}}, 0)
+		return recordFinanceChannelDomains(tx, []ChannelSnap{{ID: 59, BaseDomain: "new.example"}}, 0, false)
 	})
 	if err == nil {
 		t.Fatal("invalid observation timestamp became a historical fact")

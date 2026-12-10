@@ -49,6 +49,236 @@ func newUsageLogsFakeProd(t *testing.T) *sql.DB {
 	return db
 }
 
+func TestUsageLogsAndLogChainUseIndependentLanesWithSharedSourceBudget(t *testing.T) {
+	var m Monitor
+	usageRelease, err := m.acquireUsageLogsGate(context.Background())
+	if err != nil {
+		t.Fatalf("acquire usage logs lane: %v", err)
+	}
+	defer usageRelease()
+
+	// The category lanes are independent, so troubleshooting can enter while
+	// one usage-log request is active. Both reservations consume the shared
+	// two-slot source budget.
+	logRelease, err := m.acquireLogChainGate(context.Background())
+	if err != nil {
+		t.Fatalf("acquire logchain lane while usage logs active: %v", err)
+	}
+	defer logRelease()
+	if len(m.usageLogsGate) != 1 || len(m.logChainGate) != 1 {
+		t.Fatalf("unexpected lane occupancy usage=%d logchain=%d", len(m.usageLogsGate), len(m.logChainGate))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := m.acquireUsageLogsGate(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("third source reader should wait for shared budget, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("shared-budget wait exceeded bound: %s", elapsed)
+	}
+	if len(m.usageLogsGate) != 1 || len(m.logChainGate) != 1 {
+		t.Fatalf("failed acquisition leaked a lane usage=%d logchain=%d", len(m.usageLogsGate), len(m.logChainGate))
+	}
+}
+
+func TestUsageLogsLongQueriesYieldSharedBudgetToLogChain(t *testing.T) {
+	var m Monitor
+	firstRelease, err := m.acquireUsageLogsGate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRelease, err := m.acquireUsageLogsGate(context.Background())
+	if err != nil {
+		firstRelease()
+		t.Fatal(err)
+	}
+	defer secondRelease()
+
+	entered := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		release, acquireErr := m.acquireLogChainGate(context.Background())
+		if acquireErr == nil {
+			close(entered)
+			release()
+		}
+		result <- acquireErr
+	}()
+	select {
+	case <-entered:
+		t.Fatal("logchain entered while both usage-log queries were still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	firstRelease()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("logchain starved after a usage slot was released: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("logchain did not receive the next shared source slot")
+	}
+	if got := m.usageSourceStats().InUse; got != 1 {
+		t.Fatalf("expected one long usage query after handoff, got %d", got)
+	}
+}
+
+func TestSharedSourceBudgetFIFOMixesGenericAndInteractiveLanes(t *testing.T) {
+	var m Monitor
+	if err := m.acquireUsageGate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	aggregateRelease := m.releaseUsageGate
+	if err := m.acquireUsageDetailGate(context.Background()); err != nil {
+		aggregateRelease()
+		t.Fatal(err)
+	}
+	detailRelease := m.releaseUsageDetailGate
+
+	logEntered := make(chan struct{})
+	logRelease := make(chan func(), 1)
+	logDone := make(chan error, 1)
+	go func() {
+		release, acquireErr := m.acquireLogChainGate(context.Background())
+		if acquireErr == nil {
+			close(logEntered)
+			logRelease <- release
+		}
+		logDone <- acquireErr
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m.backgroundSourceScheduleMu.Lock()
+		waiters := len(m.sourceAdmissionWaiters)
+		m.backgroundSourceScheduleMu.Unlock()
+		if waiters == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.backgroundSourceScheduleMu.Lock()
+	logWaiters := len(m.sourceAdmissionWaiters)
+	m.backgroundSourceScheduleMu.Unlock()
+	if logWaiters != 1 {
+		aggregateRelease()
+		detailRelease()
+		t.Fatal("LogChain did not enter the FIFO queue before the generic waiter")
+	}
+
+	exportEntered := make(chan struct{})
+	exportRelease := make(chan func(), 1)
+	exportDone := make(chan error, 1)
+	go func() {
+		acquireErr := m.acquireUsageExportGate(context.Background())
+		if acquireErr == nil {
+			close(exportEntered)
+			exportRelease <- m.releaseUsageExportGate
+		}
+		exportDone <- acquireErr
+	}()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m.backgroundSourceScheduleMu.Lock()
+		waiters := len(m.sourceAdmissionWaiters)
+		m.backgroundSourceScheduleMu.Unlock()
+		if waiters == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.backgroundSourceScheduleMu.Lock()
+	waiters := len(m.sourceAdmissionWaiters)
+	m.backgroundSourceScheduleMu.Unlock()
+	if waiters != 2 {
+		aggregateRelease()
+		detailRelease()
+		t.Fatal("generic and interactive waiters did not queue behind both owners")
+	}
+
+	// Releasing a generic owner must wake the older LogChain waiter first.
+	aggregateRelease()
+	select {
+	case <-logEntered:
+	case <-time.After(time.Second):
+		detailRelease()
+		t.Fatal("LogChain did not receive the released source slot")
+	}
+	select {
+	case <-exportEntered:
+		detailRelease()
+		select {
+		case release := <-logRelease:
+			release()
+		default:
+		}
+		t.Fatal("new generic lane bypassed the older interactive waiter")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	select {
+	case release := <-logRelease:
+		release()
+	case <-time.After(time.Second):
+		detailRelease()
+		t.Fatal("LogChain release was not published")
+	}
+	select {
+	case <-exportEntered:
+	case <-time.After(time.Second):
+		detailRelease()
+		t.Fatal("generic lane did not receive the next FIFO source slot")
+	}
+	if err := <-logDone; err != nil {
+		detailRelease()
+		t.Fatal(err)
+	}
+	(<-exportRelease)()
+	if err := <-exportDone; err != nil {
+		t.Fatal(err)
+	}
+	detailRelease()
+	if got := m.usageSourceStats().InUse; got != 0 {
+		t.Fatalf("mixed-lane release leaked source budget: %d", got)
+	}
+}
+
+func TestUsageLogsSharedBudgetCancellationFailureAndRelease(t *testing.T) {
+	var m Monitor
+	releases := make([]func(), 0, 2)
+	for i := 0; i < 2; i++ {
+		release, err := m.acquireUsageLogsGate(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, release)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := m.acquireLogChainGate(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled logchain waiter returned %v", err)
+	}
+	if len(m.logChainGate) != 0 || m.usageSourceStats().InUse != 2 {
+		t.Fatalf("cancelled waiter leaked lane or budget gate=%d stats=%+v", len(m.logChainGate), m.usageSourceStats())
+	}
+	deadline, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer stop()
+	if _, err := m.acquireUsageLogsGate(deadline); !errors.Is(err, errUsageLogsBusy) {
+		t.Fatalf("failed usage-log waiter returned %v", err)
+	}
+	if len(m.usageLogsGate) != 2 || m.usageSourceStats().InUse != 2 {
+		t.Fatalf("failed waiter leaked a slot gate=%d stats=%+v", len(m.usageLogsGate), m.usageSourceStats())
+	}
+	for _, release := range releases {
+		release()
+	}
+	if len(m.usageLogsGate) != 0 || len(m.logChainGate) != 0 || m.usageSourceStats().InUse != 0 {
+		t.Fatalf("shared source slots were not fully released gate=%d logchain=%d stats=%+v", len(m.usageLogsGate), len(m.logChainGate), m.usageSourceStats())
+	}
+}
+
 type usageLogRow struct {
 	id                      int64
 	userID                  int64
@@ -785,6 +1015,71 @@ func TestUsageLogsCountCancellationReleasesAdmission(t *testing.T) {
 	m.serveUsageLogsCount(c)
 	if time.Since(started) > time.Second || !strings.Contains(w.Body.String(), "查询超时") || len(m.usageLogsGate) != 0 || len(m.usageLogsBackgroundGate) != 0 {
 		t.Fatalf("cancelled pool waiter leaked capacity or failed to finish: %s", w.Body.String())
+	}
+}
+
+func TestUsageLogsExactConsumption(t *testing.T) {
+	m := newChannelUpstreamTestMonitor(t)
+	m.cfg.UsageFactsHistorySourceEpoch = "fixture"
+	m.prodDB = newUsageLogsFakeProd(t)
+	_, err := m.prodDB.Exec(`INSERT INTO logs(id,user_id,created_at,type,model_name,channel_id,quota,request_id)
+		VALUES (9007199254740992,31,100,2,'same-model',7,20,'first'),
+		       (9007199254740993,31,100,2,'same-model',7,30,'second'),
+		       (73,31,80,2,'old-model',7,40,NULL),(74,31,80,5,'old-model',7,0,NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	m.RegisterRoutes(r)
+	get := func(epoch, id string, role, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		params := url.Values{"source_epoch": {epoch}, "log_id": {id}}
+		req := httptest.NewRequest(http.MethodGet, "/usage-logs/detail?"+params.Encode(), nil)
+		req.Header.Set("Accept", "application/json")
+		if role > 0 {
+			req.AddCookie(&http.Cookie{Name: sessionCookie, Value: m.signSession("fixture", role, time.Now().Unix())})
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != want || !strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("log %s: got HTTP %d, want %d with no-store", id, w.Code, want)
+		}
+		return w
+	}
+	for _, row := range []struct {
+		id, request string
+		quota       int
+	}{{"9007199254740992", "first", 20}, {"9007199254740993", "second", 30}, {"73", "", 40}} {
+		w := get("fixture", row.id, roleRoot, 200)
+		var reply struct {
+			Success bool
+			Data    struct {
+				ID          string
+				Type, Quota int
+				SourceEpoch string `json:"source_epoch"`
+				RequestID   string `json:"request_id"`
+				ChannelName string `json:"channel_name"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		d := reply.Data
+		if !reply.Success || d.ID != row.id || d.SourceEpoch != "fixture" || d.Type != 2 || d.Quota != row.quota || d.RequestID != row.request || d.ChannelName != "gateai-codex" {
+			t.Fatalf("wrong consumption for %s: %+v", row.id, d)
+		}
+	}
+	get("fixture", "73", 0, 401)
+	get("fixture", "73", roleAdmin, 403)
+	get("fixture", "74", roleRoot, 404) // A matching refund/error ID is not a consumption.
+	get("fixture", "75", roleRoot, 404)
+	get("fixture", "9223372036854775808", roleRoot, 400)
+	m.prodDB = nil
+	get("other", "73", roleRoot, 409) // Source validation precedes opening the replica.
+	get("", "73", roleRoot, 400)
+	get("fixture", "73", roleRoot, 503)
+	if len(m.usageLogsGate) != 0 || m.usageSourceStats().InUse != 0 {
+		t.Fatal("lookup leaked a read slot")
 	}
 }
 

@@ -160,7 +160,7 @@ func TestSourceReadLivenessRequiresCompletedUncancelledRead(t *testing.T) {
 				case "query_failure":
 					return errors.New("source query failed")
 				case "warmup":
-					return errTokenMeteringConnectionWarm
+					return errors.New("connection warming up")
 				case "cancelled":
 					cancel()
 					return nil

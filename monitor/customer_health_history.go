@@ -63,6 +63,24 @@ func customerHealthDayStart(ts int64) int64 {
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, cstLocation).Unix()
 }
 
+// customerHealthSnapshotDayCoverage selects a saved prefix without running
+// cursor initialization or repair. A same-day live cursor supersedes the
+// ledger even when that cursor no longer certifies the day.
+func customerHealthSnapshotDayCoverage(db *gorm.DB, firstDay, lastDay int64) (CustomerHealthDayCoverage, error) {
+	var proof CustomerHealthDayCoverage
+	err := db.Raw(`SELECT day_ts, through_ts, updated_at FROM (
+	SELECT day_ts, through_ts, updated_at, semantics_version FROM customer_health_source_cursors WHERE id = 1
+	UNION ALL
+	SELECT h.day_ts, h.through_ts, h.updated_at, h.semantics_version FROM customer_health_day_coverages h
+	WHERE NOT EXISTS (SELECT 1 FROM customer_health_source_cursors c WHERE c.id = 1 AND c.day_ts = h.day_ts)
+) AS saved
+WHERE day_ts > 0 AND day_ts BETWEEN ? AND ? AND semantics_version = ?
+	AND day_ts % 86400 = ? AND through_ts % 60 = 0
+	AND through_ts > day_ts AND through_ts <= day_ts + 86400
+ORDER BY day_ts DESC LIMIT 1`, firstDay, lastDay, customerHealthStabilityPolicyVersion, lastDay%86400).Scan(&proof).Error
+	return proof, err
+}
+
 // customerHealthHistoricalCoverage stitches consecutive certified day prefixes.
 // The live cursor takes precedence over a same-day ledger row so a just-reset
 // FRT replay cannot be masked by a stale high certificate in the ledger.
@@ -249,6 +267,9 @@ func (m *Monitor) pruneCustomerHealthHistoryBefore(oldestDay int64) error {
 	defer m.customerHealthCursorMu.Unlock()
 	return m.storeDB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("bucket_ts < ?", oldestDay).Delete(&CapacityUserMinuteSample{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("bucket_ts < ?", oldestDay).Delete(&CustomerHealthMoneyMinuteCoverage{}).Error; err != nil {
 			return err
 		}
 		return tx.Where("day_ts < ?", oldestDay).Delete(&CustomerHealthDayCoverage{}).Error

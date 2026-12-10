@@ -39,13 +39,13 @@ func TestCloudWatchQuotedModelWindowRecoveryAndReplay(t *testing.T) {
 	m := newTestMonitor(t)
 	defer m.Close()
 	from := time.Date(2026, 9, 28, 11, 59, 0, 0, time.UTC).Unix()
-	message := "Model not found: 'gpt-example'"
+	results := [][]cwlogtypes.ResultField{{
+		{Field: aws.String("@timestamp"), Value: aws.String("2026-09-28 11:59:05.805")},
+		{Field: aws.String("@ptr"), Value: aws.String("quoted-event")},
+		{Field: aws.String("@message"), Value: aws.String("Model not found: 'gpt-example'")},
+	}}
 	client := &fakeCloudWatchLogsClient{getFn: func(context.Context, *cloudwatchlogs.GetQueryResultsInput) (*cloudwatchlogs.GetQueryResultsOutput, error) {
-		return &cloudwatchlogs.GetQueryResultsOutput{Status: cwlogtypes.QueryStatusComplete, Results: [][]cwlogtypes.ResultField{{
-			{Field: aws.String("@timestamp"), Value: aws.String("2026-09-28 11:59:05.805")},
-			{Field: aws.String("@ptr"), Value: aws.String("quoted-event")},
-			{Field: aws.String("@message"), Value: aws.String(message)},
-		}}}, nil
+		return &cloudwatchlogs.GetQueryResultsOutput{Status: cwlogtypes.QueryStatusComplete, Results: results}, nil
 	}}
 	m.cloudWatchLogs = newCloudWatchLogsRuntime(true, func(context.Context, string) (cloudWatchLogsAPI, error) { return client, nil })
 	m.cloudWatchLogs.poll = func(context.Context) error { return nil }
@@ -70,21 +70,34 @@ func TestCloudWatchQuotedModelWindowRecoveryAndReplay(t *testing.T) {
 	}
 	// An unsafe model label is counted with an unknown model: the window is
 	// published, coverage advances, and the label itself is never stored.
-	message = "Model not found: 'sk-sensitive'"
-	if _, err := m.runCloudWatchPreRouteWindow(context.Background(), &state, from, from+120, from+120); err != nil {
-		t.Fatalf("unsafe label stalled the window: %v", err)
+	results = append(results, []cwlogtypes.ResultField{
+		{Field: aws.String("@timestamp"), Value: aws.String("2026-09-28 12:00:05.805")},
+		{Field: aws.String("@ptr"), Value: aws.String("unknown-model-event")},
+		{Field: aws.String("@message"), Value: aws.String("Model not found: 'sk-sensitive'")},
+		{Field: aws.String("group"), Value: aws.String("paid")},
+		{Field: aws.String("user_id"), Value: aws.String("7")},
+	})
+	for range 2 {
+		if _, err := m.runCloudWatchPreRouteWindow(context.Background(), &state, from, from+120, from+120); err != nil {
+			t.Fatalf("unsafe label stalled the window: %v", err)
+		}
 	}
 	var persisted CloudWatchPreRouteCursor
 	if err := m.storeDB.First(&persisted, "id = ?", state.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if persisted.ThroughTs != from+120 {
+	if persisted.ThroughTs != from+120 || persisted.NextTs != from+120 || persisted.Status != "caught_up" || persisted.LastError != "" {
 		t.Fatal("unsafe label did not advance coverage")
 	}
-	var leaked int64
-	m.storeDB.Model(&RejectionSample{}).Where("model LIKE ?", "%sensitive%").Count(&leaked)
-	if leaked != 0 {
-		t.Fatal("unsafe label was stored")
+	if err := m.storeDB.Order("bucket_ts").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Model != "gpt-example" || rows[0].Count != 1 {
+		t.Fatalf("expected one known and one unknown rejection after replay: %+v", rows)
+	}
+	unknown := rows[1]
+	if unknown.Model != "" || unknown.Reason != "model_not_found" || unknown.Count != 1 || unknown.Grp != "paid" || unknown.UserID != 7 {
+		t.Fatalf("wrong unknown-model rejection after replay: %+v", unknown)
 	}
 }
 

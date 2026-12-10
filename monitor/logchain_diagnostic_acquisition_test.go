@@ -61,13 +61,10 @@ func TestCustomerDiagnosticAcquisitionCapturedRequests(t *testing.T) {
 			}
 			if row.Type == 2 {
 				f := row.DiagnosticFacts
-				if f.value("request_length") != "889673" || f.value("connect_ms") != "0" || f.value("first_byte_ms") != "6486" || f.value("nginx_first_byte_ms") != "6533" || !row.EdgeEvidenceVerified {
-					t.Fatal("exact entry was not used", row.ID, f)
-				}
-				for _, gap := range row.Diagnosis.Missing {
-					if gap.Field == "connect_ms" || gap.Field == "first_byte_ms" || gap.Field == "layer_statuses" {
-						t.Fatal("resolved field still missing", gap)
-					}
+				root := row.RootEdgeEvidence
+				if root == nil || root.RequestLength == nil || *root.RequestLength != 889673 || root.ConnectMS != 0 || root.HeaderMS != 6533 ||
+					f.value("first_byte_ms") != "" || row.EdgeEvidence != nil || row.EdgeEvidenceVerified || f.value("root_edge_http_status") == "" {
+					t.Fatal("root ingress measurements crossed into attempt evidence", row.ID)
 				}
 			} else if row.Diagnosis.CauseKnown {
 				t.Fatal("generic repeated attempts became a fabricated diagnosis", row.Diagnosis)
@@ -127,7 +124,7 @@ func TestCustomerDiagnosticAcquisitionFailurePreservesKnownCause(t *testing.T) {
 	r := LogChainRow{Type: 5, RequestID: "req", Content: "status_code=503, system cpu overloaded (current 99%, threshold 90%)"}
 	logChainApplyFault(&r, logChainAttributeFaultWithEvidence(r, nil))
 	before := r.FaultReason
-	logChainDiagnosticAcquisitionResult(&r, nil, []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNewAPI, Status: "timeout"}}, "ref")
+	logChainDiagnosticAcquisitionResult(&r, nil, []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNewAPI, Status: "timeout"}}, "ref", "", 1)
 	if r.FaultReason != before || r.Fault != faultOurs || !r.Diagnosis.CauseKnown {
 		t.Fatal("failed supplement erased cause")
 	}
@@ -153,7 +150,7 @@ func TestCustomerDiagnosticAcquisitionSnapshotIsolation(t *testing.T) {
 	diagnosis := &LogChainDiagnosis{Missing: []LogChainDiagnosticMissing{{Field: "connect_ms", Status: "retained_snapshot", SourceResults: map[cloudWatchLogSourceID]string{cwSourceWorkerNginx: "old"}}}}
 	r := LogChainRow{}
 	logChainApplyFault(&r, logChainFault{Diagnosis: diagnosis})
-	logChainDiagnosticAcquisitionResult(&r, nil, []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNginx, Status: "found"}, {Source: cwSourceWorkerNewAPI, Status: "timeout"}}, "ref")
+	logChainDiagnosticAcquisitionResult(&r, nil, []logChainCloudWatchSourceStatus{{Source: cwSourceWorkerNginx, Status: "found"}, {Source: cwSourceWorkerNewAPI, Status: "timeout"}}, "ref", "", 1)
 	gap := r.Diagnosis.Missing[0]
 	if gap.Status != "source_query_timeout" || gap.SourceResults[cwSourceWorkerNginx] != "no_exact_request_evidence" || gap.SourceResults[cwSourceWorkerNewAPI] != "source_query_timeout" {
 		t.Fatal("one source hid another source failure", gap)

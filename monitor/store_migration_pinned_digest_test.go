@@ -149,6 +149,11 @@ func TestPinnedSnapshotDigestRejectsDataBearingWALIncludingSameRowCount(t *testi
 				t.Fatalf("data-bearing WAL accepted (pinned=%v): %v", pinned, err)
 			}
 		}
+		// The live store includes its committed WAL. Verify that view before
+		// startup consumes the offline proof for these exact bytes.
+		if err := VerifyStoreIntegrityForMaintenance(t.Context(), path); err != nil {
+			t.Fatalf("verify live WAL store: %v", err)
+		}
 		checked, err := preflightStartupStoreIntegrity(t.Context(), path)
 		if err != nil || !checked {
 			t.Fatalf("unexpected rejection on the same file when checked as a live WAL store: %v", err)

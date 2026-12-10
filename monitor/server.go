@@ -418,6 +418,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	// 四个业务报表的 HTTP 响应禁止缓存，且覆盖鉴权提前返回。
 	// 不关闭服务端计算缓存/SQLite 快照，不改变其他模块的路由和鉴权。
 	reports := r.Group("/", noStoreSensitive, m.requireRole(roleAdmin))
+	m.registerTokenMeterRoutes(r)
 	{
 		view.GET("/", m.servePage)
 		view.GET("/monitor", m.servePage)
@@ -432,15 +433,6 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		reports.GET("/incidents", m.serveIncidentList)
 		reports.GET("/incidents/detail", m.serveIncidentDetail)
 		reports.GET("/incidents/health", m.serveIncidentIngestHealth)
-		reports.GET("/anomalies/token/health", m.serveTokenMeteringHealth)
-		reports.GET("/anomalies/token/detection/health", m.serveTokenDetectionHealth)
-		reports.POST("/anomalies/token/detection/query", m.serveTokenDetectionQuery)
-		reports.POST("/anomalies/token/detection/detail", m.serveTokenDetectionDetail)
-		reports.GET("/anomalies/token/access", m.serveTokenDeliveryAccess)
-		reports.GET("/anomalies/token/notifications/health", m.serveTokenDeliveryHealth)
-		reports.POST("/anomalies/token/exports", m.requireRole(roleRoot), m.serveTokenExportCreate)
-		reports.GET("/anomalies/token/exports/:id", m.requireRole(roleRoot), m.serveTokenExportStatus)
-		reports.POST("/anomalies/token/exports/:id/download", m.requireRole(roleRoot), m.serveTokenExportDownload)
 		view.GET("/alerts/rejections", noStoreSensitive, m.getRejectAlertsHandler)
 		view.GET("/stability/health", m.serveStabilityHealth)                             // 采集新鲜度/覆盖/积压:不查生产库
 		view.GET("/stability/edge", m.serveNginxEdge)                                     // Nginx 入口层:只读本地脱敏分钟汇总
@@ -459,6 +451,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		// 使用日志（通用日志）：复刻 new-api 管理员视图，只读查询 new-api 从库。
 		view.GET("/usage-logs/meta", noStoreSensitive, m.serveUsageLogsMeta)
 		view.GET("/usage-logs/list", noStoreSensitive, m.serveUsageLogsList)
+		r.GET("/usage-logs/detail", noStoreSensitive, m.requireRole(roleRoot), m.serveUsageLogDetail)
 		view.GET("/usage-logs/count", noStoreSensitive, m.serveUsageLogsCount)
 		view.GET("/usage-logs/stat", noStoreSensitive, m.serveUsageLogsStat)
 		view.GET("/usage-logs/user/:id", noStoreSensitive, m.serveUsageLogsUser)
@@ -1069,12 +1062,15 @@ func (m *Monitor) saveAlertConfigHandler(c *gin.Context) {
 // backfillHandler 启动低优先级后台回填。任务不绑定浏览器/ALB 请求生命周期，
 // 会在实时采样等高优先级来源请求前主动让路。GET 同路径可查运行结果。
 func (m *Monitor) backfillHandler(c *gin.Context) {
-	hours, _ := strconv.Atoi(c.Query("hours"))
-	if hours <= 0 {
-		hours = 30 * 24
-		if maxHours := m.cfg.HourRetentionDays * 24; maxHours > 0 && hours > maxHours {
-			hours = maxHours
-		}
+	rawHours, supplied := c.GetQuery("hours")
+	if !supplied || strings.TrimSpace(rawHours) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "hours must be explicitly specified; refusing an unbounded historical backfill"})
+		return
+	}
+	hours, parseErr := strconv.Atoi(rawHours)
+	if parseErr != nil || hours <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "hours must be a positive integer"})
+		return
 	}
 	if err := m.validateMetricBackfill(hours); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1130,7 +1126,12 @@ func (m *Monitor) testAlertHandler(c *gin.Context) {
 }
 
 func (m *Monitor) servePage(c *gin.Context) {
-	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(pageHTML))
+	page := pageHTML
+	if m.cfg.LogChainOnDemandOnly {
+		page = strings.Replace(page, `data-logchain-on-demand-minutes="0"`,
+			`data-logchain-on-demand-minutes="`+strconv.Itoa(logChainOnDemandMaxMinutes)+`"`, 1)
+	}
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
 }
 
 // RegisterPublicBoard 挂载对外公开看板(无鉴权:/status 页面 + /public/status JSON)。

@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -75,7 +76,8 @@ type CustomerHealthMember struct {
 
 	// TodaySpendUSD 该成员今日消耗（美元，已扣退款）。
 	// ★ nil = 取不到，不是 0 ★ 见 CustomerHealthRow.TodaySpendUSD 的说明。
-	TodaySpendUSD *float64 `gorm:"-" json:"today_spend_usd"`
+	TodaySpendUSD *float64                    `gorm:"-" json:"today_spend_usd"`
+	Balance       CustomerHealthMemberBalance `gorm:"-" json:"balance"`
 }
 
 // CustomerHealthGroup is the customer-maintenance company list.  It is
@@ -108,9 +110,11 @@ type CustomerHealthPrimaryModel struct {
 
 // CustomerHealthRow 一个公司今天的稳定性。
 type CustomerHealthRow struct {
-	GroupID int64                  `json:"group_id"`
-	Company string                 `json:"company"`
-	Members []CustomerHealthMember `json:"members"`
+	CompanyBalance CustomerHealthCompanyBalance `json:"company_balance"`
+	SpendPattern   CustomerHealthSpendPattern   `json:"spend_pattern"`
+	GroupID        int64                        `json:"group_id"`
+	Company        string                       `json:"company"`
+	Members        []CustomerHealthMember       `json:"members"`
 	// MetricsReady 表示日志记录数/记录稳定率已建立可信的连续来源覆盖。
 	// false 时数值字段只是 Go 零值，前端必须显示“—”，不得解释为真实零。
 	MetricsReady bool   `json:"metrics_ready"`
@@ -203,6 +207,8 @@ type CustomerHealthCollectionStatus struct {
 	State            string `json:"state"`
 	FromTs           int64  `json:"from_ts"`
 	ThroughTs        int64  `json:"through_ts"`
+	SampleFromTs     int64  `json:"sample_from_ts,omitempty"`
+	SampleThroughTs  int64  `json:"sample_through_ts,omitempty"`
 	LastSuccessAt    int64  `json:"last_success_at"`
 	LastFailureAt    int64  `json:"last_failure_at"`
 	Note             string `json:"note"`
@@ -268,10 +274,12 @@ func normalizeCustomerHealthCompanyName(name string) string {
 func customerHealthMemberIDs(members []CustomerHealthMember) []int64 {
 	ids := make([]int64, 0, len(members))
 	for _, member := range members {
-		ids = append(ids, member.UserID)
+		if member.UserID > 0 {
+			ids = append(ids, member.UserID)
+		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
+	return slices.Compact(ids)
 }
 
 // 当前公司相对同渠道其他账号是否明显更差。四态分离，不合并成布尔——
@@ -348,15 +356,30 @@ func customerHealthStability(total, stabilityAnomaly, stabilityFailed int64) *fl
 func (m *Monitor) buildCustomerHealthReport(ctx context.Context, now time.Time) (CustomerHealthReport, error) {
 	fromTs, toTs, day := customerHealthDayRange(now)
 	_, collectionTarget := customerHealthSourceRange(now)
+	collection := m.customerHealthCollectionStatusWithContext(ctx, fromTs, collectionTarget)
+	if m.cfg.LocalSnapshotOnly {
+		fromTs, toTs, day = 0, 0, ""
+		if collection.MetricsAvailable {
+			fromTs, toTs, day = customerHealthDayRange(time.Unix(collection.FromTs, 0))
+		} else {
+			var moneyDay int64
+			if err := m.storeDB.WithContext(ctx).Raw(`SELECT COALESCE(MAX(d.day_ts),0) FROM customer_health_money_days d
+JOIN customer_health_members m ON m.user_id=d.user_id
+WHERE d.version=? AND d.day_ts<=? AND d.through_ts>d.day_ts AND d.through_ts<=d.day_ts+86400`,
+				customerMoneyVersion, customerHealthDayStart(now.Unix())).Scan(&moneyDay).Error; err == nil && moneyDay > 0 {
+				fromTs, toTs, day = customerHealthDayRange(time.Unix(moneyDay, 0))
+			}
+		}
+	}
 	report := CustomerHealthReport{
 		Day: day, FromTs: fromTs, ToTs: toTs,
 		GeneratedAt: now.Unix(), TimeZone: "Asia/Shanghai",
 		RedThreshold: customerHealthRedThreshold,
-		Collection:   m.customerHealthCollectionStatus(fromTs, collectionTarget),
+		Collection:   collection,
 		Rows:         []CustomerHealthRow{},
 		Notes:        customerHealthNotes(),
 	}
-	if report.Collection.ThroughTs > fromTs {
+	if !m.cfg.LocalSnapshotOnly && report.Collection.ThroughTs > fromTs {
 		lag := max(int64(0), report.Collection.TargetTs-report.Collection.ThroughTs)
 		report.Collection.LagSeconds = &lag
 	}
@@ -380,7 +403,7 @@ func (m *Monitor) buildCustomerHealthReport(ctx context.Context, now time.Time) 
 	usageToTs := fromTs
 	metricsReady := report.Collection.MetricsAvailable
 	if metricsReady {
-		usageToTs = min(report.Collection.ThroughTs, collectionTarget, toTs)
+		usageToTs = min(report.Collection.ThroughTs, collection.TargetTs, toTs)
 	}
 	report.ToTs = usageToTs
 	if len(companies) == 0 {
@@ -427,6 +450,11 @@ func (m *Monitor) buildCustomerHealthReport(ctx context.Context, now time.Time) 
 	// 金额事实一次批量读取，再按公司独立做完整性判定。一家公司缺成员不会
 	// 传染其它公司，同时消除“每家公司一组 SQLite 查询”的 N+1。
 	m.attachCustomerHealthSpendBatch(ctx, report.Rows, fromTs, toTs, now)
+	moneyTarget := min(customerHealthSourceFinalizedThrough(now), toTs)
+	if m.cfg.LocalSnapshotOnly && metricsReady {
+		moneyTarget = min(moneyTarget, usageToTs)
+	}
+	m.attachCustomerHealthMoney(ctx, report.Rows, fromTs, moneyTarget, now)
 	sortCustomerHealthRows(report.Rows)
 	return report, nil
 }

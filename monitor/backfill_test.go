@@ -38,6 +38,33 @@ func TestBackfillNoReentry(t *testing.T) {
 	_ = m
 }
 
+func TestBackfillStopsBetweenSlicesWhenContextIsCanceled(t *testing.T) {
+	m := newTestMonitor(t)
+	m.prodDB, _ = m.storeDB.DB()
+	m.cfg.RetentionDays = 7
+	m.cfg.HourRetentionDays = 7
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	metricCalls := 0
+	result, err := m.backfillHoursWith(ctx, 2,
+		func(context.Context, int64, int64) (int, error) {
+			metricCalls++
+			if metricCalls == 1 {
+				cancel()
+			}
+			return 0, nil
+		},
+		func(context.Context, int64, int64) (int, error) { return 0, nil },
+		func(context.Context, int64, int64) error { return nil },
+		func(int64, int64) error { return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled backfill returned err=%v result=%+v", err, result)
+	}
+	if metricCalls != 1 {
+		t.Fatalf("canceled backfill continued to the next slice: metric_calls=%d result=%+v", metricCalls, result)
+	}
+}
+
 func TestBackfillDoesNotPublishCoverageWhenTokenProjectionFails(t *testing.T) {
 	m := newTestMonitor(t)
 	m.prodDB, _ = m.storeDB.DB()

@@ -156,7 +156,7 @@ func customerHealthPickFault(problems []customerHealthProblem) customerHealthFau
 func customerHealthChannelScope(channelID int, usage *customerHealthUsageIndex, memberIDs map[int64]struct{}) (string, string) {
 	users := usage.channelUsers[channelID]
 	if len(users) == 0 {
-		return customerHealthScopeUnknown, "本地事实里没有该渠道今天的用量，无法比对"
+		return customerHealthScopeUnknown, "统计窗口内没有该渠道的本地用量，无法比对"
 	}
 	var mineFailed, mineTotal, others, othersFailed, othersTotal int64
 	for userID := range users {
@@ -178,10 +178,10 @@ func customerHealthChannelScope(channelID int, usage *customerHealthUsageIndex, 
 		return customerHealthScopeUnknown, "当前公司在该渠道没有可比的日志记录"
 	}
 	if others == 0 {
-		return customerHealthScopeSoleUser, "该渠道今天只有这家公司在用，无法判断是渠道问题还是客户问题"
+		return customerHealthScopeSoleUser, "统计窗口内该渠道只有这家公司在用，无法判断是渠道问题还是客户问题"
 	}
 	if othersTotal == 0 {
-		return customerHealthScopeUnknown, "同渠道其他账号今天没有可比的日志记录"
+		return customerHealthScopeUnknown, "统计窗口内同渠道其他账号没有可比的日志记录"
 	}
 	mineRate := float64(mineFailed) * 100 / float64(mineTotal)
 	othersRate := float64(othersFailed) * 100 / float64(othersTotal)
@@ -247,14 +247,14 @@ func buildCustomerHealthRow(company customerHealthCompany, usage *customerHealth
 	// 这一档必须与"有请求且全部成功"区分开——前者是没数据，后者是真健康。
 	if row.Total == 0 {
 		row.Fault, row.FaultConfidence = "", ""
-		row.Reason = "今天还没有已进入渠道的请求"
+		row.Reason = "统计窗口内没有已进入渠道的请求"
 		row.ChannelScope, row.ScopeNote = customerHealthScopeUnknown, "无请求，无可比对"
 		return row
 	}
 	if worstBad == 0 {
 		row.Fault, row.FaultConfidence = "", ""
-		row.Reason = "今天没有计入稳定性的异常或错误"
-		row.ChannelScope, row.ScopeNote = customerHealthScopeHealthy, "该公司今天没有影响稳定性的责任问题，无需比对"
+		row.Reason = "统计窗口内没有计入稳定性的异常或错误"
+		row.ChannelScope, row.ScopeNote = customerHealthScopeHealthy, "统计窗口内该公司没有影响稳定性的责任问题，无需比对"
 		return row
 	}
 	for _, member := range company.members {

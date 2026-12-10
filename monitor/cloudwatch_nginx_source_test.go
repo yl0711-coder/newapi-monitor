@@ -518,11 +518,11 @@ func TestAttachNginxEvidenceRejectsMultipleAttemptsWithoutGlobalTruncation(t *te
 	if err := m.attachNginxEvidence(context.Background(), logs); err != nil {
 		t.Fatal(err)
 	}
-	if logs[0].EdgeEvidence != nil {
+	if logs[0].EdgeEvidence != nil || logs[0].RootEdgeEvidence != nil {
 		t.Fatalf("different attempts must not select the newest event as proof: %+v", logs[0].EdgeEvidence)
 	}
-	if logs[1].EdgeEvidence == nil || logs[1].EdgeEvidence.Status != 503 {
-		t.Fatalf("later request evidence was truncated: %+v", logs[1].EdgeEvidence)
+	if logs[1].EdgeEvidence != nil || logs[1].RootEdgeEvidence == nil || logs[1].RootEdgeEvidence.Status != 503 {
+		t.Fatalf("unique access event must remain root scoped: %+v", logs[1].RootEdgeEvidence)
 	}
 }
 

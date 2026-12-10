@@ -110,13 +110,13 @@ func frtRecomputeWindowSQL() string {
 	q := `
 SELECT /*+ MAX_EXECUTION_TIME(8000) */
   (created_at DIV 60)*60 AS bucket,
-  user_id, channel_id, model_name, ` + "`group`" + ` AS grp,
+  user_id, channel_id, ` + userMinuteModelGroupSQL + `,
   CAST(COALESCE(SUM(CASE WHEN type=2 AND COALESCE(is_stream,0)=1 AND FRT>0 THEN FRT END),0) AS SIGNED) AS frt_sum_ms,
   CAST(COALESCE(SUM(type=2 AND COALESCE(is_stream,0)=1 AND FRT>0),0) AS SIGNED) AS frt_sum_observed
 FROM logs
 WHERE created_at >= ? AND created_at < ? AND type = 2
   AND NOT (` + channelTestLogPredicateSQL() + `)
-GROUP BY bucket, user_id, channel_id, model_name, grp
+GROUP BY bucket, user_id, channel_id, ` + userMinuteModelExpr + `, grp
 HAVING frt_sum_observed > 0`
 	return strings.ReplaceAll(q, "FRT", frtSourceExpr)
 }

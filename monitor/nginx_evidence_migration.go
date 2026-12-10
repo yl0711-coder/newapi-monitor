@@ -22,7 +22,7 @@ func backupNginxLengthMigration(path string) error {
 		return err
 	}
 	var columns int
-	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('nginx_request_evidences') WHERE name IN ('request_length','request_length_state','request_length_version')").Scan(&columns)
+	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('nginx_request_evidences') WHERE name IN ('request_length','request_length_state','request_length_version','content_length','content_length_state','content_encoding')").Scan(&columns)
 	var tables int
 	if err == nil {
 		err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='nginx_request_evidences'").Scan(&tables)
@@ -34,12 +34,12 @@ func backupNginxLengthMigration(path string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if tables == 0 || columns == 3 {
+	if tables == 0 || columns == 6 {
 		return nil
 	}
 	backup := &Monitor{cfg: Settings{StorePath: path, StoreBackupDir: filepath.Join(filepath.Dir(path), "nginx-evidence-migration-backups")}}
 	if _, err := backup.createPreMigrationSnapshot(ctx, path, "", time.Now()); err != nil {
-		return fmt.Errorf("backup evidence before request_length migration: %w", err)
+		return fmt.Errorf("backup evidence before request length migration: %w", err)
 	}
 	return nil
 }

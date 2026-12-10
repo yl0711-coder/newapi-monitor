@@ -33,11 +33,10 @@ const lc={
   //   stream       流真的出故障：timeout / scanner_error / panic / ping_fail 及未见过的新取值
   //   client_gone  零输出且等待超过 3 秒后断连，**独立一档**
   //   billing      扣费未交付、未交付未扣费，或交付未扣费
-  //   anomaly_all  流故障 + 客户断连 + 消费异常
+  //   anomaly_all  流故障、异常协议终态、拒绝、需核查的断连及消费异常
   //   err_anom     错误 + 全部异常（本页能查到的全部问题）
   //
-  // 已经产生输出，或零输出但在 3 秒内取消，均按正常请求处理；这里只保留
-  // 零输出且等待超过 3 秒的断连，避免正常取消淹没真正需要排查的请求。
+  // 纯断连单独筛选；同一行的协议失败、流错误与消费异常独立判定。
   //
   // 没有"全部请求"这一档：本页定位是问题清单，正常请求不看。
   // 要看全量流水去「用户用量」，那才是它的职责。
@@ -64,28 +63,36 @@ const lc={
   diagnosisContext:null,
   opts:null,optsLoadedAt:0,optsLoading:false, // /logchain/filters 短缓存；重新进页会按 TTL 刷新
   loading:false,abort:null,generation:0,refreshTimer:null,generatedAt:0,throughTs:0,lagSeconds:0,targetTs:0,requestedThroughTs:0,coverageComplete:null,coverageStatus:'',coverageNote:'',
-  active:false,requiresManualQuery:false,navigationSignature:null,paged:false,querySnapshot:null,
+  active:false,requiresManualQuery:false,navigationSignature:null,paged:false,querySnapshot:null,displayedQuery:'',
   expanded:new Set()
 };
 
 // 查看范围的合法取值。跨页传入时按此校验，拼错的值不接受（否则会静默落到默认，
 // 而人以为自己筛的是别的东西）。前四项映射到后端 anomaly 参数，见 scopeQuery。
-const SCOPES=['error','stream','client_gone','billing','anomaly_all','err_anom'];
+const SCOPES=['error','stream','response_failed','response_incomplete','refusal','client_gone','billing','anomaly_all','err_anom'];
 
 const $=id=>document.getElementById(id);
+const onDemandMinutes=Number($('tab-logchain')?.dataset?.logchainOnDemandMinutes)||0;
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const nfmt=n=>(+n||0).toLocaleString('zh-CN');
+const nfmt=n=>{
+  // Quota is serialized as a decimal string so large int64 source values do
+  // not lose precision when they cross the browser JSON boundary.
+  if(typeof n==='string'&&/^-?\d+$/.test(n))return n.replace(/\B(?=(\d{3})+(?!\d))/g,',');
+  return (+n||0).toLocaleString('zh-CN');
+};
 const usd=n=>{n=+n||0;return '$'+(n===0||Math.abs(n)>=.01?n.toFixed(2):n.toFixed(4))};
 
 // 时间一律按 Asia/Shanghai 呈现，与后端 CST 自然日口径一致，避免跨时区误读。
 const hhmm=ts=>ts?new Date(ts*1000).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'}):'—';
 const hhmmss=ts=>ts?new Date(ts*1000).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
 const fullTime=ts=>ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'—';
-const cstToday=()=>{
-  const p=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+const cstMinuteFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+const cstMinute=date=>{
+  const p=cstMinuteFormat.formatToParts(date);
   const v=t=>p.find(x=>x.type===t)?.value||'';
-  return `${v('year')}-${v('month')}-${v('day')}`;
+  return {date:`${v('year')}-${v('month')}-${v('day')}`,time:`${v('hour')}:${v('minute')}`};
 };
+const cstToday=()=>cstMinute(new Date()).date;
 const shiftDate=(d,delta)=>{
   // 用 UTC 正午做基准做日期加减，避开夏令时/时区把日期推错一天。
   const [y,m,dd]=d.split('-').map(Number);
@@ -108,11 +115,16 @@ window.logChainActivate=function(){
   const navigationChanged=Object.keys(context).length>0&&signature!==lc.navigationSignature;
   if(navigationChanged){
     lc.navigationSignature=signature;
+    lc.meterReview=null;
     applyNavigationContext();
     lc.requiresManualQuery=context.preset==='token_local_review'||context.preset==='group_governance';
   }
   if(lc.requiresManualQuery){
     ++lc.generation;lc.abort?.abort();lc.abort=null;lc.loading=false;lc.rows=[];lc.scopeEcho=null;lc.note='跨页证据入口仅预填筛选，未查询生产日志。核对范围后可手动使用现有排障。';render();renderStatus(lc.note);return;
+  }
+  if(onDemandMinutes){
+    if(navigationChanged)queryAfterFilterChange();else renderStatus();
+    return;
   }
   if(navigationChanged&&Object.keys(context).length)load();else refreshList();
   scheduleRefresh();
@@ -135,7 +147,7 @@ window.logChainDeactivate=function(){
 function scheduleRefresh(){
   if(lc.refreshTimer)clearTimeout(lc.refreshTimer);
   lc.refreshTimer=null;
-  if(!lc.active||lc.requiresManualQuery||document.hidden||$('tab-logchain')?.hidden)return;
+  if(onDemandMinutes||!lc.active||lc.requiresManualQuery||document.hidden||$('tab-logchain')?.hidden)return;
   lc.refreshTimer=setTimeout(()=>{
     lc.refreshTimer=null;
     refreshList();
@@ -144,6 +156,7 @@ function scheduleRefresh(){
 }
 
 function refreshPauseReason(){
+  if(onDemandMinutes)return '纯按需模式，点击查询更新列表';
   if(lc.requiresManualQuery)return '仅预填，点击查询后才会自动更新';
   if([...lc.cwState.values()].some(s=>s.loading))return '排障任务执行中，列表自动刷新暂停';
   if(lc.expanded.size)return '正在查看详情，列表自动刷新暂停';
@@ -151,7 +164,7 @@ function refreshPauseReason(){
   return '';
 }
 function refreshList(){
-  if(!lc.active||lc.requiresManualQuery||document.hidden||$('tab-logchain')?.hidden)return;
+  if(onDemandMinutes||!lc.active||lc.requiresManualQuery||document.hidden||$('tab-logchain')?.hidden)return;
   if(refreshPauseReason()){renderStatus();return}
   // Focus and visibility often fire together. A request already using the
   // shared Portal detail lane satisfies that activation; do not churn it.
@@ -178,7 +191,9 @@ function applyNavigationContext(){
   let changed=false;
   if(c.preset==='group_governance'){lc.filters=emptyNavigationFilters();lc.scope='err_anom';lc.diagnosisContext=null;changed=true}
   if(c.preset==='token_local_review'&&/^[1-9]\d*$/.test(String(c.user_id||''))){
-    lc.filters=emptyNavigationFilters({user_id:String(c.user_id),channel_id:/^[1-9]\d*$/.test(String(c.channel_id||''))?String(c.channel_id):'',model:String(c.model||'')});lc.scope='all';lc.date=/^\d{4}-\d\d-\d\d$/.test(c.date||'')?c.date:cstToday();lc.toDate=lc.date;lc.fromTime='00:00';lc.toTime='23:59';lc.timeDirty=false;lc.asc=false;lc.diagnosisContext=null;syncControls();return true;
+    const exact=/^[1-9]\d{0,18}$/.test(String(c.meter_log_id||''))&&c.meter_epoch&&/^\d\d:\d\d$/.test(c.time||'');
+    if(exact){lc.meterReview={id:String(c.meter_log_id),epoch:String(c.meter_epoch)}}
+    lc.filters=emptyNavigationFilters({user_id:String(c.user_id),channel_id:/^[1-9]\d*$/.test(String(c.channel_id||''))?String(c.channel_id):'',model:String(c.model||'')});lc.scope='all';lc.date=/^\d{4}-\d\d-\d\d$/.test(c.date||'')?c.date:cstToday();lc.toDate=lc.date;lc.fromTime=exact?c.time:'00:00';lc.toTime=exact?c.time:'23:59';lc.timeDirty=false;lc.asc=false;lc.diagnosisContext=null;syncControls();return true;
   }
   // 客户维护“去排障”是一个完整预设，不是往当前筛选上追加 user_id。
   // 每次都恢复今天全天、全部问题、最新在上，并清掉其他筛选；即使重复进入
@@ -265,7 +280,7 @@ function applyNavigationContext(){
   return changed;
 }
 
-function clearDiagnosisContext(){lc.diagnosisContext=null}
+function clearDiagnosisContext(){lc.diagnosisContext=null;lc.meterReview=null}
 
 // rangeEnd 已应用的结束日期。空值按单日处理，避免旧上下文缺字段时查出空集。
 function rangeEnd(){return lc.toDate||lc.date}
@@ -315,23 +330,41 @@ function shiftRangeDraft(delta){
   return true;
 }
 
+function resetTimeRange(){
+  const now=new Date();
+  const end=cstMinute(now);
+  const start=onDemandMinutes?cstMinute(new Date(now.getTime()-(onDemandMinutes-1)*60000)):end;
+  applyTimeDraft({fromDate:start.date,toDate:end.date,fromTime:onDemandMinutes?start.time:'00:00',toTime:onDemandMinutes?end.time:'23:59'});
+}
+
+function queryAfterFilterChange(){
+  if(!onDemandMinutes)return load();
+  ++lc.generation;
+  lc.abort?.abort();lc.abort=null;lc.loading=false;lc.hasMore=false;
+  render();
+  renderStatus('筛选条件已修改，点击查询后生效。');
+}
+
 function init(){
   lc.inited=true;
-  lc.date=lc.date||cstToday();
-  lc.toDate=lc.toDate||lc.date;
+  resetTimeRange();
   initStandaloneInvestigation();
 
   $('lcPrevDay')?.addEventListener('click',()=>{
     clearDiagnosisContext();
     if(!shiftRangeDraft(-1))return;
-    syncControls();load();
+    syncControls();queryAfterFilterChange();
   });
   $('lcNextDay')?.addEventListener('click',()=>{
     clearDiagnosisContext();
     if(!shiftRangeDraft(1))return; // 结束日期已到今天，不允许翻到未来
-    syncControls();load();
+    syncControls();queryAfterFilterChange();
   });
-  $('lcToday')?.addEventListener('click',()=>{clearDiagnosisContext();lc.date=cstToday();lc.toDate=cstToday();lc.timeDirty=false;syncControls();load()});
+  $('lcToday')?.addEventListener('click',()=>{
+    clearDiagnosisContext();
+    if(onDemandMinutes)resetTimeRange();else{lc.date=cstToday();lc.toDate=lc.date;lc.timeDirty=false}
+    syncControls();queryAfterFilterChange();
+  });
   // 日期与时间一律只记草稿：跨日范围要两个日期加两个时间同时确定，
   // 边改边查会发出中间态的错范围查询，还会占共享查询通道。
   const markTimeDirty=()=>{
@@ -351,7 +384,7 @@ function init(){
     if(lc.scope===v)return; // 点当前项不重复查库（该泳道与客户 Portal 共用）
     clearDiagnosisContext();lc.scope=v;
     syncControls();
-    load();
+    queryAfterFilterChange();
   }));
 
   // 排序：按钮组显式选方向，表头「时间」列点击切换。两处共用 setOrder，
@@ -375,14 +408,14 @@ function init(){
     clearDiagnosisContext();lc.filters[key]=$(id).value||'';
     // 选了具体渠道就不该再受域名约束（渠道更精确），避免两者冲突筛出空集。
     if(key==='channel_id'&&lc.filters.channel_id){lc.filters.domain='';syncControls()}
-    load();
+    queryAfterFilterChange();
   }));
 
   const applyText=()=>{
     const draft=readTimeDraft();
     const invalid=validateTimeDraft(draft);
     if(invalid){showError(invalid);return}
-    clearDiagnosisContext();
+    const previousQuery=buildQuery(false);
     applyTimeDraft(draft);
     lc.filters.model=($('lcModel')?.value||'').trim();
     lc.filters.user_id=($('lcUserID')?.value||'').trim();
@@ -392,6 +425,7 @@ function init(){
     lc.filters.endpoint=($('lcEndpoint')?.value||'').trim();
     lc.filters.request_id=($('lcRequestID')?.value||'').trim();
     lc.filters.keyword=($('lcKeyword')?.value||'').trim();
+    if(buildQuery(false)!==previousQuery)clearDiagnosisContext();
     lc.requiresManualQuery=false;
     syncControls();
     load();
@@ -403,8 +437,8 @@ function init(){
   $('lcReset')?.addEventListener('click',()=>{
     clearDiagnosisContext();
     lc.filters=emptyNavigationFilters();
-    lc.scope='err_anom';lc.date=cstToday();lc.toDate=cstToday();lc.fromTime='00:00';lc.toTime='23:59';lc.timeDirty=false;lc.asc=false;
-    syncControls();load();
+    lc.scope='err_anom';lc.asc=false;resetTimeRange();
+    syncControls();queryAfterFilterChange();
   });
 
   $('lcMore')?.addEventListener('click',()=>load(true));
@@ -457,7 +491,7 @@ function setOrder(asc){
   if(lc.asc===asc)return; // 点当前方向不重复查库（那条泳道与客户 Portal 共用）
   lc.asc=asc;
   syncControls();
-  load();
+  queryAfterFilterChange();
 }
 
 function syncControls(){
@@ -547,6 +581,7 @@ function setOptions(id,items,current,placeholder){
 
 function buildQuery(more){
   const q=new URLSearchParams();
+  if(lc.meterReview){q.set('meter_log_id',lc.meterReview.id);q.set('meter_epoch',lc.meterReview.epoch)}
   // 单日：from=to=当天；分钟范围结束值也包含整分钟，由后端转成下一分钟排他上界。
   q.set('from',lc.date);q.set('to',rangeEnd());
   q.set('from_time',lc.fromTime);q.set('to_time',lc.toTime);
@@ -555,6 +590,9 @@ function buildQuery(more){
   // 前端过滤会让 limit/has_more/计数三者失准。
   if(lc.scope==='error')q.set('error_only','true');
   else if(lc.scope==='stream')q.set('anomaly','stream');
+  else if(lc.scope==='response_failed')q.set('anomaly','response_failed');
+  else if(lc.scope==='response_incomplete')q.set('anomaly','response_incomplete');
+  else if(lc.scope==='refusal')q.set('anomaly','refusal');
   else if(lc.scope==='client_gone')q.set('anomaly','client_gone');
   else if(lc.scope==='billing')q.set('anomaly','billing');
   else if(lc.scope==='anomaly_all')q.set('anomaly','all');
@@ -594,13 +632,16 @@ async function load(more,automatic=false){
     showError('行内排障任务仍在执行，请先完成或取消该任务，再切换筛选或重新查询。');return;
   }
   if(more&&(lc.loading||!lc.hasMore||!lc.nextBeforeTs||!lc.nextBeforeID))return;
+  const query=buildQuery(more);
+  const sameQuery=!more&&query===lc.displayedQuery;
   if(!more&&(!automatic||!lc.querySnapshot))lc.querySnapshot=querySnapshot();
   const gen=++lc.generation;
   lc.loading=true;
   lc.abort?.abort();
   const ac=new AbortController();lc.abort=ac;
-  if(!more&&!automatic){
+  if(!more&&!sameQuery){
     lc.rows=[];lc.expanded.clear();
+    clearRowInvestigationStates();lc.displayedQuery='';
     lc.paged=false;
     // Do not leave the previous snapshot's timestamp/watermark visible while
     // a new query is in flight or after it fails.
@@ -615,7 +656,7 @@ async function load(more,automatic=false){
   renderStatus(more?'加载更多…':'加载中…');
   try{
     // 同上（RB-03）。这个接口的敏感度更高：含客户标识、令牌名与上游错误原文。
-    const r=await fetch('/logchain/requests?'+buildQuery(more),{cache:'no-store',signal:ac.signal,headers:{'Accept':'application/json'}});
+    const r=await fetch('/logchain/requests?'+query,{cache:'no-store',signal:ac.signal,headers:{'Accept':'application/json'}});
     if(gen!==lc.generation)return;
     if(r.status===401){location.href='/login';return}
     const text=await r.text();
@@ -625,19 +666,18 @@ async function load(more,automatic=false){
     // 同名客户：后端不猜，交出候选让人选。这里必须给出可点选项，
     // 否则用户只看到一句“请选择具体客户”却无从下手。
     if(!r.ok&&data.username_ambiguous&&Array.isArray(data.candidates)&&data.candidates.length){
+      lc.displayedQuery='';lc.expanded.clear();clearRowInvestigationStates();
       lc.rows=[];lc.hasMore=false;lc.nextBeforeTs=0;lc.nextBeforeID=0;lc.radius=null;lc.radiusStale=false;
       showUsernameChoices(data.username||lc.filters.username,data.candidates,data.error||'');
       return;
     }
     if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);
     clearError();
-    // 换了筛选条件就整体换了行集：必须清掉按需证据结果。
-    // 不清的话，若新结果里出现相同行 id，上一次查询的证据会显示在新行下面，
-    // 等于把 A 请求的入口证据当成 B 请求的——这类错误在页面上完全看不出来。
-    // more=true 是「加载更早」，旧行仍在表里，结果要保留。
-    if(!more&&!automatic)clearRowInvestigationStates();
-    if(more)lc.paged=true;
-    lc.rows=more?lc.rows.concat(data.rows||[]):(data.rows||[]);
+    const rows=data.rows||[];
+    if(sameQuery)retainVisibleRowState(rows);
+    lc.paged=!!more;
+    if(!more)lc.displayedQuery=query;
+    lc.rows=more?lc.rows.concat(rows):rows;
     lc.hasMore=!!data.has_more;
     lc.nextBeforeTs=+data.next_before_ts||0;
     lc.nextBeforeID=+data.next_before_id||0;
@@ -670,7 +710,6 @@ async function load(more,automatic=false){
     // 顺序反了会让按钮永久停在 disabled。
   }catch(e){
     if(e.name==='AbortError'||gen!==lc.generation)return;
-    lc.rows=more||automatic?lc.rows:[];
     showError(e.message||String(e));
   }finally{
     // 只有最新世代能解锁和重绘。旧请求被新筛选或离页动作中止后，不能提前
@@ -747,7 +786,7 @@ function renderStatusContent(text){
   const el=$('lcStatus');
   if(!el)return;
   if(text){el.textContent=text;return}
-  if(!lc.generatedAt){el.textContent='';return}
+  if(!lc.generatedAt){el.textContent=onDemandMinutes?`纯按需模式。点击查询读取日志，列表最多 ${onDemandMinutes} 分钟。`:'';return}
   const generated=fullTime(lc.generatedAt),through=fullTime(lc.throughTs);
   const status=lc.coverageComplete===false?' · '+(lc.coverageStatus==='collecting'?'正在采集':'数据可能不完整'):'';
   const pause=refreshPauseReason();
@@ -814,6 +853,13 @@ const FAULT_LABEL={
   downstream:{t:'下游',c:'lc-fault-down'},
   unknown:{t:'待判',c:'lc-fault-unknown'}
 };
+const FAULT_CLASS_LABEL={
+  upstream_5xx:'上游 5xx',transport_timeout:'传输超时',rate_limit_capacity:'限流或容量',
+  auth_quota_account:'账号额度',route_no_channel:'无可用渠道',client_gone:'连接断开',
+  telemetry_gap:'采集证据缺口',unknown:'待判'
+};
+const EVIDENCE_LEVEL_LABEL={exact:'同次尝试精确证据',correlated:'关联证据',inferred:'规则推断',unavailable:'证据不足'};
+const RESPONSIBILITY_LABEL={upstream:'上游',platform:'平台',client:'客户端',user_config:'客户配置或额度',unknown:'无法分类',insufficient_evidence:'证据不足，责任待判'};
 
 // 上游关联的置信度标签。
 //
@@ -847,8 +893,24 @@ const CORRELATE_LABEL={
 function faultCell(r){
   if(r.diagnosis){
     const d=r.diagnosis, cls=FAULT_LABEL[r.fault]?.c||'lc-fault-unknown';
-    return `<span class="lc-fault-tag ${cls}" title="${esc(d.basis||'')}">${esc(d.responsibility||'责任方待查')}</span>`+
-      `<div class="lc-sub">${d.cause_known?'原因已明确':'原因待补证'}${d.responsibility==='待查'?' · 责任方待查':''}</div>`;
+    const verdict=rowDiagnosticDisplay(r),sharedClass=verdict.classLabel;
+    const evidence=verdict.level||'';
+    const code=r.fault_evidence?.responsibility||d.responsibility_code;
+    const responsibility=RESPONSIBILITY_LABEL[code]||code||verdict.responsibility||'责任方待查';
+    const sharedLine=sharedClass||evidence?`<div class="lc-sub">${esc(sharedClass||'统一判定')} · ${esc(evidence||'证据不足')} · ${esc(responsibility)}</div>`:'';
+    const tip=[d.basis,...verdict.missing.map(([label,value])=>label+'：'+value)].filter(Boolean).join('\n');
+    return `<span class="lc-fault-tag ${cls}" title="${esc(tip)}">${esc(verdict.responsibility||'责任方待查')}</span>`+
+      `<div class="lc-sub">${verdict.state||'原因状态未记录'}${d.responsibility==='待查'?' · 责任方待查':''}</div>${sharedLine}`;
+  }
+  const shared=r.fault_evidence;
+  if(shared&&shared.fault_class){
+    const cls=FAULT_LABEL[r.fault]?.c||'lc-fault-unknown';
+    const label=FAULT_CLASS_LABEL[shared.fault_class]||shared.fault_class;
+    const evidence=EVIDENCE_LEVEL_LABEL[shared.evidence_level]||shared.evidence_level||'证据不足';
+    const responsibility=RESPONSIBILITY_LABEL[shared.responsibility]||shared.responsibility||'证据不足，责任待判';
+    const tip=[rowFaultReason(r),shared.basis,`证据：${evidence}`,shared.missing?.length?`待补：${shared.missing.join('、')}`:''].filter(Boolean).join('\n');
+    return `<span class="lc-fault-tag ${cls}" title="${esc(tip)}">${esc(label)}</span>`+
+      `<div class="lc-sub">${esc(responsibility)} · ${esc(evidence)}</div>`;
   }
   if(!r.fault)return '<span class="lc-sub">—</span>';
   const m=FAULT_LABEL[r.fault];
@@ -879,11 +941,38 @@ function faultCell(r){
     (reason?`<div class="lc-sub lc-fault-reason">${esc(reason)}</div>`:'');
 }
 
+function rowFaultReason(r,d=r.diagnosis,reason=d?.reason||r.fault_evidence?.reason||r.fault_reason){
+  // The legacy 429 reason alone does not identify which account was limited.
+  const shared=r.fault_evidence||{};
+  const facts=r.diagnostic_facts?.fields||{};
+  const errorCode=String(d?.error_code||shared.error_code||facts.error_code?.value||facts.upstream_error_code?.value||r.upstream_error_code||'').trim().toLowerCase();
+  const responsibility=String(shared.responsibility||d?.responsibility_code||d?.responsibility||r.fault||'').trim().toLowerCase();
+  // 402 is a shared status for two different account facts. Preserve the
+  // source code and the account owner in the wording instead of reusing the
+  // old generic "upstream balance" text from saved projections.
+  if((shared.fault_class||d?.fault_class)==='auth_quota_account' &&
+    (errorCode==='insufficient_user_quota'||errorCode==='account_quota_exceeded')){
+    const platform=responsibility==='platform'||responsibility==='ours'||responsibility==='fault_ours';
+    if(platform)return errorCode==='insufficient_user_quota'?'上游报告我方账号额度不足':'上游报告我方账号额度超限';
+    if(responsibility==='upstream'||responsibility==='upstream_relay'||responsibility==='model_provider'){
+      return errorCode==='account_quota_exceeded'?'上游账号额度超限':reason;
+    }
+  }
+  if((shared.fault_class||d?.fault_class)!=='rate_limit_capacity'||(shared.responsibility||d?.responsibility_code)!=='platform')return reason;
+  if((shared.evidence_level||d?.evidence_level)!=='exact'||d?.cause_known===false||shared.conflict||d?.conflict)return reason;
+  if(reason==='上游并发／限流限制'||reason==='上游限流')return '平台限流';
+  if((shared.variant||d?.variant)==='rate_limit'&&!reason)return '平台限流';
+  return reason;
+}
+
 function contentCell(r){
-  const reason=r.diagnosis?.reason||r.fault_reason;
+  const reason=rowFaultReason(r);
   if(reason)return `<div class="lc-content">${esc(reason)}</div>`;
   const isAnom=(r.anomaly_tags||[]).length>0;
   if(r.type===2&&isAnom){
+    const tags=r.anomaly_tags;
+    const protocol=tags.find(t=>['response_failed','response_incomplete','refusal','incomplete_output_limit'].includes(t));
+    if(protocol)return `<div class="lc-content">${esc(anomalyTagLabel(r,protocol))}</div>`;
     const er=r.end_reason||'';
     const ee=r.end_error||'';
     if(er&&er!=='eof'){
@@ -891,15 +980,9 @@ function contentCell(r){
       return `<div class="lc-content">${esc(er)}${ee?' · '+esc(ee):''}</div>`;
     }
     if(er==='eof'&&r.stream_error_count>0){
-      return `<div class="lc-content">流内出错 ${nfmt(r.stream_error_count)} 次（最终正常结束）</div>`;
+      return `<div class="lc-content">流内出错 ${nfmt(r.stream_error_count)} 次，连接结束原因为 EOF</div>`;
     }
-    // 纯消费异常（没有流问题）：优先展示后端事实标签；特别是“未交付·未扣费”，
-    // 不能再用笼统的“计费不一致”把稳定性 B2 隐藏掉。
-    const tags=r.anomaly_tags||[];
-    if(tags.includes('undelivered_unbilled')){
-      return `<div class="lc-content">${esc(r.content||'文本请求未交付且未扣费')}</div>`;
-    }
-    return `<div class="lc-sub">计费与交付不一致，详见标签</div>`;
+    return `<div class="lc-content">${esc(tags.map(t=>anomalyTagLabel(r,t)).join(' + '))}</div>`;
   }
   const c=r.content||'';
   if(!c)return `<span class="lc-sub">（无内容）</span>`;
@@ -909,42 +992,50 @@ function contentCell(r){
 // anomalyTagsHTML 把后端给的 anomaly_tags 渲染成标签。
 // 标签由后端判定，前端不自己算——两处各判一次一旦口径不一致，
 // 会出现"筛出来了但没标签"这种自相矛盾的结果。
-// client_gone 现在只保留零输出且等待超过 3 秒的断连，属于需要核查的异常。
 const TAG_LABEL={
-  client_gone:{t:'等待超时后断连',c:'lc-tag-gone'},
+  client_gone:{t:'等待后连接断开（日志零输出）',c:'lc-tag-gone'},
   stream:{t:'流未正常结束',c:'lc-tag-stream'},
-  billing_unpaid:{t:'扣费未交付',c:'lc-tag-unpaid'},
-  undelivered_unbilled:{t:'未交付·未扣费',c:'lc-tag-unbilled'},
-  billing_free:{t:'交付未扣费',c:'lc-tag-free'}
+  response_failed:{t:'流内失败',c:'lc-tag-stream'},
+  protocol_failed:{t:'流内失败',c:'lc-tag-stream'},
+  response_incomplete:{t:'响应未完成',c:'lc-tag-stream'},
+  protocol_incomplete:{t:'响应未完成',c:'lc-tag-stream'},
+  refusal:{t:'模型拒绝',c:'lc-tag-stream'},
+  model_refusal:{t:'模型拒绝',c:'lc-tag-stream'},
+  incomplete_output_limit:{t:'正常输出上限',c:'lc-tag-free'},
+  billing_unpaid:{t:'日志零输出 · 有计费记录（待核对）',c:'lc-tag-unpaid'},
+  undelivered_unbilled:{t:'日志零输出 · 无计费记录',c:'lc-tag-unbilled'},
+  billing_free:{t:'日志有输出 · 未记录扣费',c:'lc-tag-free'}
 };
+function anomalyTagLabel(r,t){
+  if(t==='client_gone'&&(r.use_time_known===false||!(r.use_time>3)||r.completion_tokens!==0))return '连接断开';
+  return TAG_LABEL[t]?.t||t;
+}
 function anomalyTagsHTML(r){
   const tags=r.anomaly_tags||[];
   if(!tags.length)return '';
   return tags.map(t=>{
     const m=TAG_LABEL[t];
     // 后端将来新增标签时按原值显示，不吞掉——排障最怕没见过的情况被藏起来。
-    return m?`<span class="lc-tag ${m.c}">${esc(m.t)}</span>`
+    const label=anomalyTagLabel(r,t);
+    return m?`<span class="lc-tag ${m.c}">${esc(label)}</span>`
             :`<span class="lc-tag lc-tag-stream">${esc(t)}</span>`;
   }).join('');
 }
 
-// endReasonHTML 补充行。
-//
-// 异常行的 end_reason 已由 contentCell 作为主内容显示，这里不再重复；
-// 只补异常 client_gone 的耗时；已产出内容和 3 秒内取消不会进入异常结果。
-//
-// 错误行(type=5)若也带 end_reason（错误发生在流传输中），照常显示原值。
+function recordedDuration(r){
+  if(r.use_time_known===false||!Number.isFinite(r.use_time)||r.use_time<0)return '未记录';
+  return r.use_time===0?'0s':dur(r.use_time);
+}
+function recordedOutput(r){
+  return Number.isSafeInteger(r.completion_tokens)&&r.completion_tokens>=0?nfmt(r.completion_tokens):'未记录';
+}
 function endReasonHTML(r){
-  const er=r.end_reason||'';
-  if(!er||er==='eof')return '';
-  const isAnom=(r.anomaly_tags||[]).length>0;
-  if(r.type===2&&isAnom){
-    // 主内容已含 end_reason，这里只给耗时旁证。
-    return er==='client_gone'&&r.use_time>0
-      ? `<div class="lc-endreason bad" title="零输出且等待超过 3 秒后断连，按异常处理">耗时 ${esc(dur(r.use_time))}</div>`
-      : '';
-  }
-  return `<div class="lc-endreason bad" title="流结束原因原值（未归类）">${esc(er)}</div>`;
+  const p=protocolFacts(r);
+  if(!p.streamEndReason&&!p.failureStage&&!p.transportError&&!p.cancelSource&&!p.terminalEvent&&!p.responseStatus)return '';
+  const observed=[['总耗时',recordedDuration(r)],['输出 tokens',recordedOutput(r)],['连接结束',p.streamEndReason],
+    ['协议结果',p.responseStatus||'未记录'],['终止事件',p.terminalEvent],['失败阶段',p.failureStage],
+    ['传输错误',p.transportError],['取消来源',p.cancelSource||(p.streamEndReason==='client_gone'?'未记录':'')]];
+  return `<div class="lc-endreason">${observed.filter(([,value])=>value).map(([label,value])=>label+'：'+esc(value)).join(' · ')}</div>`;
 }
 
 // ═══════════ 请求视图 ═══════════
@@ -976,18 +1067,48 @@ function groupRequests(rows){
   return groups;
 }
 
-// requestAttempts 尝试次数。**按渠道尝试算，不按日志条数算**：
-// 同一次尝试可能既写错误日志又写消费日志，那是同一次尝试的两个侧面。
-// 以 (channel_id, 秒级时间) 去重；取不到渠道时退化为按记录计数。
+// Only count explicitly identified attempts within this request. Two retries
+// on the same channel can occur in one second.
 function requestAttempts(g){
-  const seen=new Set();
-  let extra=0;
-  g.rows.forEach(r=>{
-    const ch=+r.channel_id||0;
-    if(ch>0)seen.add(ch+'@'+(r.created_at||0));
-    else extra++;
-  });
-  return seen.size+extra;
+  const ids=new Set();
+  let unbound=0;
+  for(const r of g.rows){
+    const attempt=r.diagnostic_facts?.fields?.attempt_id?.value;
+    if(!g.unlinkable&&r.request_id&&attempt&&!r.protocol_facts?.conflict&&!r.diagnostic_conflict&&!r.fault_evidence?.conflict)ids.add(attempt);
+    else unbound++;
+  }
+  return {count:ids.size,unbound};
+}
+
+// Keep retry evidence separate from the root Request ID. A failed channel
+// must remain visible when a later channel succeeds for the same request.
+function requestAttemptEvidence(g){
+  const out=[],seen=new Set();
+  const add=(r,channel,attempt,retry,status,host,state,upstreamID,tone)=>{
+    channel=String(channel||'').trim(); attempt=String(attempt||'').trim(); retry=String(retry||'').trim();
+    status=Number(status)||0; host=String(host||'').trim(); upstreamID=String(upstreamID||'').trim();
+    const key=[channel,attempt,retry,status,host,state,upstreamID,r?.created_at||0].join('|');
+    if(seen.has(key))return; seen.add(key);
+    const channelText=channel?`渠道 ${channel}`:'未绑定渠道';
+    const hostText=host?` · ${host}`:'';
+    const attemptText=attempt?` · attempt ${attempt}`:(retry?` · 第 ${retry} 次尝试`:'');
+    const statusText=status?` · HTTP ${status}`:'';
+    const idText=upstreamID?` · 上游 ID ${upstreamID}`:'';
+    out.push({text:channelText+hostText+attemptText+statusText+idText+(state?` · ${state}`:''),tone});
+  };
+  for(const r of (g.rows||[]).slice().sort(compareRequestRows)){
+    const fields=r.diagnostic_facts?.fields||{};
+    const role=fields.diagnostic_log_role?.value||'';
+    const tags=r.anomaly_tags||[],p=protocolFacts(r);
+    const state=r.type===5?'错误日志':tags.map(t=>anomalyTagLabel(r,t)).join(' + ')||p.responseStatus||p.streamEndReason||role;
+    const failed=r.type===5||tags.includes('response_failed')||tags.includes('protocol_failed');
+    const complete=p.responseStatus==='completed'&&!r.protocol_facts?.conflict;
+    const tone=failed?'failed':complete&&!tags.length?'success':'';
+    add(r,fields.attempt_channel_id?.value||r.channel_id,fields.attempt_id?.value,fields.retry_attempt?.value,
+      r.protocol_facts?.upstream_http_status||r.upstream_status_code,fields.actual_upstream_host?.value,state,
+      p.upstreamRequestID,tone);
+  }
+  return out;
 }
 
 // compareRequestRows 按后端同一排序键 (created_at,id) 比较请求内日志。
@@ -1015,14 +1136,15 @@ function requestOutcome(g){
   if(tags.length){
     // 不写“已记账”：这些异常里既有扣费未交付，也有未交付且未扣费（quota=0），
     // 说成已记账会让人以为一定扣了钱。只说“写了消费日志但有异常”，具体看标签。
-    return {text:prefix+'写入消费日志，但有交付/计费异常 · '+tags.map(t=>(TAG_LABEL[t]&&TAG_LABEL[t].t)||t).join(' + '),cls:'lc-req-warn'};
+    return {text:prefix+'消费日志 · '+tags.map(t=>anomalyTagLabel(last,t)).join(' + '),cls:'lc-req-warn'};
   }
-  return {text:prefix+'正常',cls:'lc-req-ok'};
+  return {text:prefix+'消费日志，无已知异常标签',cls:'lc-req-ok'};
 }
 
 // requestGroupHTML 请求组的归属说明行。它不替代逐条记录，只说明这些记录属于同一请求。
 function requestGroupHTML(g){
-  const attempts=requestAttempts(g);
+  const {count,unbound}=requestAttempts(g);
+  const attemptLabel=(count?nfmt(count)+' 次已绑定尝试':'尝试数待确认')+(unbound?' · '+nfmt(unbound)+' 条未绑定':'');
   const outcome=requestOutcome(g);
   const first=g.rows.reduce((a,b)=>(compareRequestRows(b,a)<0?b:a),g.rows[0]);
   const member=(first&&(first.member||first.user_id))||'—';
@@ -1036,12 +1158,14 @@ function requestGroupHTML(g){
   const idText=g.unlinkable
     ? '<span class="lc-req-noid" title="该记录没有 Request ID，无法与其它记录关联为同一请求；不按时间或客户猜测归并">无 Request ID · 不可关联</span>'
     : '';
+  const attemptsHTML=requestAttemptEvidence(g).map(x=>`<span class="lc-req-attempt ${x.tone}">${esc(x.text)}</span>`).join('');
   return '<tr class="lc-reqhead"><td colspan="8">'+
     '<span class="lc-req-user">'+esc(String(member))+'</span>'+
-    '<span class="lc-req-meta">'+nfmt(attempts)+' 次渠道尝试 · '+nfmt(g.rows.length)+' 条日志</span>'+
+    '<span class="lc-req-meta">'+attemptLabel+' · '+nfmt(g.rows.length)+' 条日志</span>'+
     (idText?'<span class="lc-req-meta">'+idText+'</span>':'')+
     '<span class="lc-req-outcome '+outcome.cls+'" title="只包含当前筛选和已加载的日志；成功记录可能被过滤，未取得完整请求链路">'+esc(outcome.text)+'</span>'+
     (partial?'<span class="lc-req-partial" title="本页已到上限，该请求可能还有未取回的记录">该请求可能不完整</span>':'')+
+    (attemptsHTML?'<div class="lc-req-attempts" aria-label="逐次尝试">'+attemptsHTML+'</div>':'')+
     '</td></tr>';
 }
 
@@ -1070,9 +1194,115 @@ function rowHTML(r){
 }
 
 function diagnosticMissingText(missing){
-  const states={not_queried:'待精确补查',no_exact_request_evidence:'精确请求证据未找到',not_recorded_in_queried_evidence:'已查询证据未记录',identity_or_attempt_not_proven:'请求或尝试归属尚未证实',source_query_timeout:'补查超时',source_query_truncated:'补查结果被截断',source_query_unavailable:'补查来源不可用',source_query_disabled:'来源未启用',source_query_access_denied:'来源无读取权限',source_query_throttled:'来源限流'};
+  const states={not_queried:'待精确补查',no_exact_request_evidence:'精确请求证据未找到',not_recorded_in_queried_evidence:'本次完整查询的证据未记录',identity_or_attempt_not_proven:'请求或尝试归属尚未证实',source_query_timeout:'补查超时',source_query_truncated:'补查结果被截断，尚不能确认未记录',source_payload_truncated:'源端错误对象已截断，不能确认字段未记录',source_parse_incomplete:'命中日志尚有解析失败，需先补全解析',source_query_incomplete:'来源查询尚未完成',source_query_unavailable:'补查来源不可用',source_query_disabled:'来源未启用',source_query_access_denied:'来源无读取权限',source_query_throttled:'来源限流'};
   const results=Object.entries(missing.source_results||{}).map(([source,status])=>source+'：'+(states[status]||status)).join(' / ');
   return [missing.reason,states[missing.status]||missing.status,results||missing.sources?.join(' / '),missing.record_at,missing.available_from].filter(Boolean).join('；');
+}
+
+function rowDiagnosticDisplay(r,d=r.diagnosis){
+  const shared=r.fault_evidence||{},level=shared.evidence_level||d?.evidence_level;
+  const faultClass=shared.fault_class||d?.fault_class;
+  const code=shared.responsibility||d?.responsibility_code;
+  const missing=new Map();
+  for(const item of d?.missing||[]){
+    if(item.field)missing.set(item.field,['待补：'+item.field,diagnosticMissingText(item)||'当前判定缺少该字段']);
+  }
+  for(const field of shared.missing||[]){
+    if(field&&!missing.has(field))missing.set(field,['统一待补：'+field,'当前统一判定缺少该字段']);
+  }
+  return {reason:rowFaultReason(r,d),classLabel:FAULT_CLASS_LABEL[faultClass]||faultClass,responsibility:d?.responsibility||RESPONSIBILITY_LABEL[code]||code,
+    state:d?.cause_known===true?'原因已明确':d?.cause_known===false?'原因待补证':'',level:EVIDENCE_LEVEL_LABEL[level]||level,missing:[...missing.values()]};
+}
+
+// 协议事实来自管理员专用的紧凑投影。不同版本的后端可能把它放在
+// protocol_facts、protocol 或行级字段中，页面只读取已落库的值，不根据
+// HTTP 状态、模型名、渠道名或耗时补造协议结论。
+function protocolFacts(r){
+  const p=r.protocol_facts||r.protocol||r.protocol_status||{};
+  const pick=(...keys)=>{
+    for(const key of keys){
+      const value=p[key]??r[key];
+      if(value===undefined||value===null||value==='')continue;
+      if(typeof value==='object'&&value.value!==undefined)return value.value;
+      return value;
+    }
+    return '';
+  };
+  const bool=(...keys)=>{
+    const value=pick(...keys);
+    return value===true||value==='true'||value===1||value==='1'?'是':value===false||value==='false'||value===0||value==='0'?'否':'';
+  };
+  const rawStatus=pick('protocol_result','response_status');
+  const responseStatus=['completed','failed','incomplete','in_progress','queued','cancelled'].includes(rawStatus)?rawStatus:'';
+  return {
+    responseStatus,
+    terminalEvent:pick('terminal_event_type'),
+    incompleteReason:pick('incomplete_reason'),
+    rejectReason:pick('reject_reason'),
+    streamEndReason:pick('stream_end_reason','end_reason'),
+    failureStage:pick('failure_stage'),
+    transportError:pick('transport_error'),
+    cancelSource:pick('cancel_source'),
+    layerStatuses:pick('layer_statuses','http_statuses'),
+    upstreamRequestID:p.conflict||r.diagnostic_conflict||r.fault_evidence?.conflict?'':pick('upstream_request_id','provider_request_id','model_provider_request_id'),
+    receivedHeaders:bool('received_response_headers','response_headers_received','headers_received'),
+    receivedEvent:bool('received_first_event','first_event_received'),
+    receivedContent:bool('received_first_content','first_content_received','content_received'),
+    producedContent:bool('produced_content','has_content'),
+    responseStatusSource:pick('response_status_source','http_status_source')
+  };
+}
+
+function protocolHTTPLayers(r){
+  const p=r.protocol_facts||{},edge=r.edge_evidence_mode==='verified'?r.root_edge_evidence:null;
+  const layers=[['入口 HTTP',p.edge_http_status],['NewAPI 对入口 HTTP',p.newapi_http_status],['上游 HTTP',p.upstream_http_status||r.upstream_status_code]];
+  const rootEdge=p.root_edge_http_status||edge?.status;
+  const rootNewAPI=p.root_newapi_http_status||(edge?.upstream_attempts<=1?edge.upstream_status:null);
+  if(rootEdge)layers.push(['根请求入口 HTTP（Nginx）',rootEdge]);
+  if(rootNewAPI)layers.push(['根请求 NewAPI 对入口 HTTP（Nginx）',rootNewAPI]);
+  return layers;
+}
+
+function protocolTimingEntries(r){
+  const pf=r.protocol_facts||{};
+  const entries=[];
+  if(r.is_stream)entries.push(['首字耗时（NewAPI FRT）',r.frt_ms]);
+  for(const [key,label] of [['first_byte_ms','首字节'],['first_event_ms','首个可用事件'],['first_content_ms','首个可用内容'],['last_content_ms','最后内容']]){
+    if(r.is_stream||pf[key]!=null)entries.push([label+'耗时',pf[key]]);
+  }
+  return entries.map(([label,ms])=>[label,ms==null?'未记录':ms+' ms']);
+}
+
+function attributionEvidenceTruncated(r){
+  return r.diagnostic_facts?.truncated===true||r.diagnostic_facts?.fields?.error_truncated?.value==='true'||
+    r.fault_evidence?.error_truncated===true||r.diagnosis?.error_truncated===true;
+}
+
+function diagnosticCopyText(r){
+  const p=protocolFacts(r),d=r.diagnosis||{};
+  const facts=r.protocol_facts||{};
+  const verdict=rowDiagnosticDisplay(r);
+  const attempt=r.diagnostic_conflict||facts.conflict||r.fault_evidence?.conflict?'':r.diagnostic_facts?.fields?.attempt_id?.value||d.attempt_id;
+  const entries=[
+    ['时间',fullTime(r.created_at)],['模型',r.model_name],['本站分组',r.group],
+    ['渠道',r.channel_name||r.channel_id],['本站 Request ID',r.request_id],['尝试 ID',attempt],['上游 Request ID',p.upstreamRequestID],
+    ...protocolHTTPLayers(r),['协议结果',p.responseStatus],['终止事件',p.terminalEvent],
+    ['错误对象状态',facts.upstream_error_status],
+    ['未完成原因',p.incompleteReason],['连接结束',p.streamEndReason],['拒绝原因原值',p.rejectReason],
+    ['总耗时',recordedDuration(r)],['输出 tokens',recordedOutput(r)],['失败阶段',p.failureStage],['传输错误',p.transportError],['取消来源',p.cancelSource],...protocolTimingEntries(r),
+    ['错误码',d.error_code||r.fault_evidence?.error_code||facts.upstream_error_code||r.upstream_error_code],['上游错误类型',facts.upstream_error_type],
+    ['责任方',verdict.responsibility],['当条日志原因',verdict.reason]
+  ];
+  if(r.type===2){
+    entries.splice(7,0,['Quota',r.quota_present ? nfmt(r.quota) : '未记录'],['费用',r.quota_present ? usd(r.cost_usd) : '未记录']);
+  }
+  if(verdict.state)entries.push(['原因状态',verdict.state]);
+  if(verdict.classLabel)entries.push(['统一故障类别',verdict.classLabel]);
+  if(verdict.level)entries.push(['统一证据等级',verdict.level]);
+  entries.push(...verdict.missing);
+  if(attributionEvidenceTruncated(r))entries.push(['归因证据截断','是']);
+  if(r.registered_upstream_group)entries.push(['上游登记分组',r.registered_upstream_group]);
+  return entries.map(([label,value])=>label+'：'+(value==null||value===''?'未记录':value)).join('\n');
 }
 
 function detailHTML(r,id){
@@ -1085,46 +1315,94 @@ function detailHTML(r,id){
   add('请求 ID',r.request_id||'—','new-api logs.request_id，可用它跟上游对账');
   add('类型',r.type_name||String(r.type));
   add('发生时间',fullTime(r.created_at));
-  add('耗时',dur(r.use_time));
-  if(r.is_stream)add('首字延迟',r.first_byte_ms?r.first_byte_ms+'ms':'—');
+  add('总耗时',recordedDuration(r));
   add('流式',r.is_stream?'是':'否');
   add('输入 tokens',nfmt(r.prompt_tokens));
-  add('输出 tokens',nfmt(r.completion_tokens));
+  add('输出 tokens',recordedOutput(r));
   if(r.cache_read_tokens)add('缓存读 tokens',nfmt(r.cache_read_tokens));
   // 费用仅消费(type=2)有意义：其它类型 quota 恒为 0，显示 $0.00 会误导对账。
-  if(r.type===2)add('费用',usd(r.cost_usd));
+  if(r.type===2){
+    add('Quota',r.quota_present ? nfmt(r.quota) : '未记录','来源 quota。未记录表示 SQL NULL，0 表示真实零值');
+    add('费用',r.quota_present ? usd(r.cost_usd) : '未记录');
+  }
   if(r.request_path)add('请求路径',r.request_path);
-  // 流状态三项。end_reason 原值直出；eof 也显示（展开区是细节视图，
-  // 明确告知"正常结束"比留空更有用）。
-  if(r.end_reason)add('流结束原因',r.end_reason,'原值，未归类。eof=正常结束，client_gone=下游客户端断连');
+  const protocol=protocolFacts(r);
+  if(attributionEvidenceTruncated(r))add('归因证据截断','是');
+  for(const [label,value] of protocolHTTPLayers(r))add(label,value||'未记录');
+  if(r.registered_upstream_group)add('上游登记分组',r.registered_upstream_group);
+  const pf=r.protocol_facts||{};
+  if(pf.upstream_error_recorded)add('同次尝试的上游错误','已记录');
+  if(pf.upstream_error_code)add('上游错误码',pf.upstream_error_code);
+  if(pf.upstream_error_type)add('上游错误类型',pf.upstream_error_type);
+  if(pf.upstream_error_status)add('错误对象状态',pf.upstream_error_status);
+  if(pf.identity_conflict)add('请求身份冲突','是');
+  if(pf.attempt_conflict)add('尝试冲突','是');
+  for(const [label,value] of protocolTimingEntries(r))add(label,value);
+  for(const [key,label] of [['parse_failed','解析失败'],['truncated','原始证据截断'],['query_truncated','查询未读完'],['partial','来源未查全'],['source_parse_incomplete','来源解析未完成'],['conflict','身份、尝试或协议事实冲突']]){
+    if(pf[key])add(label,'是');
+  }
+  if(protocol.responseStatus)add('协议结果',protocol.responseStatus,'协议结果与 HTTP 状态分开记录，未记录时不补写');
+  if(protocol.terminalEvent)add('终止事件',protocol.terminalEvent);
+  if(protocol.incompleteReason||protocol.responseStatus==='incomplete'||protocol.terminalEvent==='response.incomplete')add('未完成原因',protocol.incompleteReason||'原因未记录');
+  if(protocol.rejectReason)add('拒绝原因原值',protocol.rejectReason);
+  if(protocol.layerStatuses)add('分层 HTTP 状态',protocol.layerStatuses,'入口、平台和上游状态分别保留，不能互相代填');
+  if(protocol.responseStatusSource)add('状态记录来源',protocol.responseStatusSource);
+  if(protocol.receivedHeaders)add('已收到响应头',protocol.receivedHeaders);
+  if(protocol.receivedEvent)add('已收到首个事件',protocol.receivedEvent);
+  if(protocol.receivedContent)add('已收到首个内容',protocol.receivedContent);
+  if(protocol.producedContent)add('已经产生内容',protocol.producedContent);
+  if(protocol.failureStage)add('失败阶段',protocol.failureStage);
+  if(protocol.transportError)add('传输错误',protocol.transportError);
+  if(protocol.cancelSource||protocol.streamEndReason==='client_gone')add('取消来源',protocol.cancelSource||'未记录');
+  if(protocol.upstreamRequestID)add('上游 Request ID',protocol.upstreamRequestID);
+  // 流状态三项。end_reason 原值直出。EOF 只表示读取结束，缺少
+  // completed 信号时不能在页面上写成最终正常完成。
+  if(protocol.streamEndReason)add('流结束原因',protocol.streamEndReason,'原值。仅有 eof 且没有 completed 终态时，不能确认协议已正常完成');
   if(r.stream_error_count)add('流错误计数',nfmt(r.stream_error_count));
   // 归因放在展开区里完整展示依据：表格列受宽度限制只能靠 title，
   // 而依据是复核这条推断的唯一材料，不该只在悬停时才可见。
+  const verdict=rowDiagnosticDisplay(r);
+  if(verdict.state)add('原因状态',verdict.state);
+  if(verdict.classLabel)add('统一故障类别',verdict.classLabel);
+  if(verdict.level)add('统一证据等级',verdict.level);
+  for(const [label,value] of verdict.missing)add(label,value);
   if(r.diagnosis){
     const d=r.diagnosis, actor={ours:'平台人员',upstream:'上游服务方',downstream:'客户/客户端',network:'网络/CDN 运维',unknown:'待确认'};
-    add('错误原因',d.reason,d.cause_known?'已按错误语义明确原因；补取定位字段不会撤销已知原因':'保留已知错误现象，继续补取具体原因');
-    add('责任方',d.responsibility,'与错误产生层、执行处理建议的人分别记录');
+    add('错误原因',verdict.reason,d.cause_known?'已按错误语义明确原因；补取定位字段不会撤销已知原因':'保留已知错误现象，继续补取具体原因');
+    add('责任方',verdict.responsibility,'与错误产生层、执行处理建议的人分别记录');
     add('错误产生层',d.error_layer);
     add('处理建议',d.action,'执行方：'+(d.action_owners||[]).map(x=>actor[x]||x).join(' / '));
     add('建议执行方',(d.action_owners||[]).map(x=>actor[x]||x).join(' / '));
     add('判定依据',d.basis);
-    for(const missing of d.missing||[])add('待补：'+missing.field,diagnosticMissingText(missing));
+    const shared=r.fault_evidence;
+    if(shared){
+      if(shared.error_code)add('统一错误码',shared.error_code);
+      if(shared.upstream_status)add('统一状态码','HTTP '+shared.upstream_status);
+      if(shared.failure_stage)add('失败阶段',shared.failure_stage);
+    }
     for(const [name,f] of Object.entries(r.diagnostic_facts?.fields||{})){
       const provenance=`${f.source||'来源未记录'} · ${f.observed_at?fullTime(f.observed_at):'时间未记录'} · ${f.scope==='current_config'?'当前配置，不能代表请求当时':'请求发生时记录'}`;
       addHTML(name,`<b>${esc(f.value)}</b><span class="lc-sub">${esc(provenance)}</span>`);
     }
     for(const [index,e] of (r.diagnostic_facts?.errors||[]).entries()){
-      const parts=[e.message,e.code&&'code='+e.code,e.type&&'type='+e.type,e.param&&'param='+e.param,e.status&&'HTTP '+e.status].filter(Boolean);
+      const parts=[e.message,e.code&&'code='+e.code,e.type&&'type='+e.type,e.param&&'param='+e.param,e.status&&'HTTP '+e.status,e.payload_status&&'错误对象状态 '+e.payload_status].filter(Boolean);
       const provenance=`${e.source||'来源未记录'} · ${e.observed_at?fullTime(e.observed_at):'时间未记录'} · ${e.path||''} · 有界脱敏内容`;
       if(parts.length)addHTML('错误证据 '+(index+1),`<b>${esc(parts.join(' · '))}</b><span class="lc-sub">${esc(provenance)}</span>`);
     }
-  }else if(r.fault){
+  }else if(r.fault||r.fault_evidence){
     const m=FAULT_LABEL[r.fault];
     const confText={high:'可信度高',mid:'可信度中',low:'可信度低（样本不足或判据模糊）',none:'—'}[r.fault_confidence]||'—';
-    add('疑似责任方',(m?m.t:r.fault)+'（'+confText+'）',
+    if(r.fault)add('疑似责任方',(m?m.t:r.fault)+'（'+confText+'）',
       '这是我方规则对事实的**推断**，不是 new-api 或上游写下的事实。判断依据见下一行');
-    if(r.fault_reason)add('错误原因',r.fault_reason,'给排障人员直接看的原因摘要；原始错误和机器判据仍在下方保留');
+    if(verdict.reason)add('错误原因',verdict.reason,'给排障人员直接看的原因摘要；原始错误和机器判据仍在下方保留');
     if(r.fault_why)add('归因依据',r.fault_why,'规则据此得出上面的结论，请据此复核');
+    const shared=r.fault_evidence;
+    if(shared){
+      add('统一责任',RESPONSIBILITY_LABEL[shared.responsibility]||shared.responsibility||'证据不足，责任待判');
+      if(shared.error_code)add('统一错误码',shared.error_code);
+      if(shared.upstream_status)add('统一状态码','HTTP '+shared.upstream_status);
+      if(shared.failure_stage)add('失败阶段',shared.failure_stage);
+    }
   }
   const idOwner={platform:'平台',upstream:'上游（中转/模型商未细分）',upstream_relay:'上游中转',model_provider:'模型商',unknown:'归属待确认'};
   const idStatus={bound:'已绑定',unattributed:'归属待确认',ambiguous:'多个候选',conflict:'归属冲突',retry_conflict:'请求尝试冲突'};
@@ -1139,6 +1417,17 @@ function detailHTML(r,id){
   // ★ 四档必须视觉上分得开 ★
   // exact 是铁证（双方嵌同一模型商 id），probable 只是推断。
   // 混在一起显示会让人拿推断当证据，照着别的请求的上游日志解释眼前的故障。
+  if(Array.isArray(r.diagnostic_facts?.attempts)&&r.diagnostic_facts.attempts.length){
+    const attemptRows=r.diagnostic_facts.attempts.map((a,index)=>{
+      const f=a.facts?.fields||{}, status=f.upstream_http_status?.value||'';
+      const host=f.actual_upstream_host?.value||f.actual_upstream_url?.value||'';
+      const upstream=f.upstream_request_id?.value||f.upstream_relay_request_id?.value||f.model_provider_request_id?.value||'';
+      const error=(a.facts?.errors||[]).map(e=>[e.message,e.code&&('code='+e.code),e.payload_status&&('错误对象状态 '+e.payload_status)].filter(Boolean).join(' · ')).filter(Boolean).join(' / ');
+      const parts=[`#${a.ordinal||index+1}`,a.channel_id&&('渠道 '+a.channel_id),host,a.attempt_id&&('attempt '+a.attempt_id),/^[1-5][0-9]{2}$/.test(status)&&('HTTP '+status),upstream&&('上游 ID '+upstream),error].filter(Boolean);
+      return `<div class="lc-attempt-evidence"><b>${esc(parts.join(' · '))}</b><span class="lc-sub">${esc(a.source||'source')} · ${a.observed_at?esc(fullTime(a.observed_at)): '观察时间未记录'}</span></div>`;
+    }).join('');
+    addHTML('逐次尝试',attemptRows,'按平台 Request ID → 上游 Request ID → attempt → 渠道分开保留；不同渠道重试不会互相覆盖');
+  }
   const um=r.upstream_match;
   // 四档全显示，含 none。
   //
@@ -1191,11 +1480,12 @@ function detailHTML(r,id){
   if(r.channel_vendor)add('厂商',r.channel_vendor);
   if(r.upstream_domain)add('渠道快照主域名',r.upstream_domain,'当前渠道快照，不代表请求发生时的实际转发地址');
 
-  const edge=r.edge_evidence||null;
+  const edge=r.root_edge_evidence||r.edge_evidence||null;
   let edgeBlock='';
   if(edge){
-    const verified=!!r.edge_evidence_verified;
-    const label=verified?'已验证入口证据':'灰度入口证据（关联未验收）';
+    const root=!!r.root_edge_evidence;
+    const verified=root?r.edge_evidence_mode==='verified':!!r.edge_evidence_verified;
+    const label=verified?(root?'已验证入口证据（根请求 · Nginx）':'已验证入口证据（同次尝试 · Nginx）'):'灰度入口证据（根请求 · 关联未验收）';
     const statuses=(()=>{try{return JSON.parse(edge.upstream_statuses||'[]').join(' → ')}catch(_){return ''}})();
     // ★ 这里的 "upstream" 是 Nginx 视角的上游，也就是 NewAPI 进程本身，
     // **不是模型供应商**。原先写成"上游耗时"会被读成"我方访问供应商用了多久"，
@@ -1205,6 +1495,7 @@ function detailHTML(r,id){
     // （客户端上传、TLS 都不在这段里），也不等于供应商处理时间。
     const rows=[
       ['入口节点',edge.node||'—'],['入口返回状态',String(edge.status||'—')],
+      ...(edge.request_length!=null?[['入口请求字节（含请求头）',nfmt(edge.request_length)]]:[]),
       ['Nginx→NewAPI 状态序列',statuses||String(edge.upstream_status||'—')],
       ['入口观察总耗时',(edge.request_ms||0)+'ms'],
       ['Nginx 等待 NewAPI 耗时',edge.upstream_present?(edge.upstream_ms||0)+'ms':'—'],
@@ -1297,8 +1588,9 @@ function detailHTML(r,id){
          </section>`;
   }
 
-  return `<tr class="lc-detail"><td colspan="8">
+  return `<tr class="lc-detail" id="lc-detail-${esc(id)}"><td colspan="8">
     <div class="lc-kvs">${kv.join('')}</div>
+    <button type="button" class="lc-copy" data-lc-copy="${esc(diagnosticCopyText(r))}">复制排障信息</button>
     ${edgeBlock}
     ${cwBlock}
     ${rawBlock}
@@ -1369,7 +1661,38 @@ function clearRowInvestigationStates(){
   }
 }
 
+function retainVisibleRowState(rows){
+  if(!lc.expanded.size&&!lc.cwState.size)return;
+  const previous=new Map(lc.rows.map(r=>[String(r.id),r]));
+  const retained=new Set();
+  for(const row of rows){
+    const old=previous.get(String(row.id));
+    if(!old||old.request_id!==row.request_id||old.user_id!==row.user_id||old.created_at!==row.created_at||old.diagnostic_ref!==row.diagnostic_ref)continue;
+    const previousAttempt=old.diagnostic_facts?.fields?.attempt_id?.value,attempt=row.diagnostic_facts?.fields?.attempt_id?.value;
+    if(previousAttempt&&attempt&&previousAttempt!==attempt)continue;
+    retained.add(String(row.id));
+  }
+  for(const id of lc.expanded)if(!retained.has(id))lc.expanded.delete(id);
+  for(const id of lc.cwState.keys())if(id!==STANDALONE_INVESTIGATION&&!retained.has(id))lc.cwState.delete(id);
+}
+
 // 日历只选日期；时、分保持墙钟字符串，避免浏览器当地夏令时改写北京时间。
+window.monitorMinuteCalendar=function(input,container,hour,minute){
+  const calendar=window.flatpickr(input,{
+    inline:true,appendTo:container,locale:'zh',dateFormat:'Y-m-d',disableMobile:true,monthSelectorType:'dropdown',
+    parseDate:value=>{
+      const [y,m,d]=String(value).split('-').map(Number);
+      const date=new Date(0);date.setFullYear(y,m-1,d);date.setHours(12,0,0,0);
+      return date;
+    }
+  });
+  // flatpickr 的月份 Enter 事件会冒泡到年份处理器；只在本弹层阻止该误解析。
+  calendar.monthsDropdownContainer?.addEventListener('keyup',e=>e.stopPropagation());
+  for(const [field,count] of [[hour,24],[minute,60]]){
+    field.innerHTML=Array.from({length:count},(_,n)=>{const v=String(n).padStart(2,'0');return '<option value="'+v+'">'+v+'</option>'}).join('');
+  }
+  return calendar;
+};
 let investigationCalendar=null,investigationTimeTarget='';
 
 function closeInvestigationTimePicker(){
@@ -1388,21 +1711,7 @@ function openInvestigationTimePicker(id){
     return;
   }
   if(!investigationCalendar){
-    investigationCalendar=window.flatpickr($('lcInvestigationDate'),{
-      inline:true,appendTo:$('lcInvestigationCalendar'),locale:'zh',dateFormat:'Y-m-d',
-      disableMobile:true,monthSelectorType:'dropdown',
-      // 正午作为日历锚点，小时和分钟从不交给浏览器本地 Date 处理。
-      parseDate:value=>{
-        const [y,m,d]=String(value).split('-').map(Number);
-        const date=new Date(0);date.setFullYear(y,m-1,d);date.setHours(12,0,0,0);
-        return date;
-      }
-    });
-    // flatpickr 的月份 Enter 事件会冒泡到年份处理器；只在本弹层阻止该误解析。
-    investigationCalendar.monthsDropdownContainer?.addEventListener('keyup',e=>e.stopPropagation());
-    for(const [field,count] of [['lcInvestigationHour',24],['lcInvestigationMinute',60]]){
-      $(field).innerHTML=Array.from({length:count},(_,n)=>{const v=String(n).padStart(2,'0');return '<option value="'+v+'">'+v+'</option>'}).join('');
-    }
+    investigationCalendar=window.monitorMinuteCalendar($('lcInvestigationDate'),$('lcInvestigationCalendar'),$('lcInvestigationHour'),$('lcInvestigationMinute'));
   }
   const value=investigationInputTime(input.value)?input.value:new Date(Date.now()+8*3600000).toISOString().slice(0,16);
   investigationCalendar.setDate(value.slice(0,10),false,'Y-m-d');
@@ -1526,8 +1835,12 @@ async function loadCloudWatchEvidence(id){
   // 不合规路径直接省略，让精确 Request ID 仍能完成应用层排障。
   const rawPath=typeof row.request_path==='string'?row.request_path.trim():'';
   const safePath=rawPath&&rawPath.startsWith('/')&&rawPath.length<=1024&&!/[\u0000-\u001f\u007f]/.test(rawPath)?rawPath:'';
-  // 精确 Request ID 已足够定位，沿用旧入口，不回传业务行的冗余筛选。
+  const fields=row.diagnostic_facts?.fields||{};
   await createCloudWatchInvestigation(id,{newapi_request_id:row.request_id,at_unix:row.created_at,
+    source_log_id:row.id,diagnostic_ref:row.diagnostic_ref,channel_id:row.channel_id||0,
+    ...(Number.isSafeInteger(row.user_id)&&row.user_id>0?{user_id:row.user_id}:{}),
+    ...(fields.attempt_id?.value?{attempt_id:fields.attempt_id.value}:{}),
+    ...(fields.retry_attempt?.value?{retry_attempt:fields.retry_attempt.value}:{}),
     ...(safePath?{path:safePath}:{}),include_sensitive_diagnostics:includeSensitive,purpose:'客户单请求全链路排障'});
 }
 
@@ -1537,7 +1850,11 @@ async function createCloudWatchInvestigation(id,payload){
   // 关闭后重开也不能复用序号，否则上一次迟到响应可能污染新任务。
   const seq=++lc.cwSequence;
   const includeSensitive=!!payload.include_sensitive_diagnostics;
-  lc.cwState.set(id,{loading:true,seq,result:prev.result,error:'',includeSensitive,investigationId:''});
+  // A successful list reload replaces row objects after the backend has checked
+  // their input fingerprint and publication TTL. An older poll belongs to the
+  // rows visible at submission; it must not attach itself to the replacement.
+  const submittedRows=new WeakSet(lc.rows);
+  lc.cwState.set(id,{...prev,loading:true,seq,error:'',includeSensitive,investigationId:'',submittedRows});
   render();
   try{
     const r=await fetch('/logchain/investigations',{
@@ -1551,11 +1868,11 @@ async function createCloudWatchInvestigation(id,payload){
     if(!r.ok){
       // 失败保留上一次成功结果：把已拿到的证据擦掉再显示报错，
       // 等于让人白查一次。错误单独一行提示，可直接重试。
-      lc.cwState.set(id,{loading:false,seq,result:cur.result,error:data.error||('创建任务失败（HTTP '+r.status+'）'),includeSensitive});
+      lc.cwState.set(id,{...cur,loading:false,error:data.error||('创建任务失败（HTTP '+r.status+'）')});
     }else{
       const investigationId=data.investigation_id||'';
       if(!investigationId)throw new Error('服务未返回排障任务 ID，请重试。');
-      lc.cwState.set(id,{loading:true,seq,result:cur.result,error:'',includeSensitive,investigationId});
+      lc.cwState.set(id,{...cur,investigationId});
       render();
       pollCloudWatchInvestigation(id,investigationId,seq,+data.poll_after_ms||800);
       return;
@@ -1563,7 +1880,7 @@ async function createCloudWatchInvestigation(id,payload){
   }catch(err){
     const cur=lc.cwState.get(id)||{};
     if(cur.seq!==seq)return;
-    lc.cwState.set(id,{loading:false,seq,result:cur.result,error:'创建任务失败：'+(err&&err.message?err.message:'网络错误'),includeSensitive});
+    lc.cwState.set(id,{...cur,loading:false,error:'创建任务失败：'+(err&&err.message?err.message:'网络错误')});
   }
   render();
 }
@@ -1586,8 +1903,8 @@ async function pollCloudWatchInvestigation(id,investigationId,seq,delay){
       render();return;
     }
     const done=CW_TERMINAL.has(data.status);
-    lc.cwState.set(id,{...cur,loading:!done,result:data,error:''});
-    applyInvestigationDiagnoses(data);
+    lc.cwState.set(id,{...cur,loading:!done,result:data,resultRows:cur.submittedRows,error:''});
+    applyInvestigationDiagnoses(data,cur.submittedRows);
     render();
     if(!done)pollCloudWatchInvestigation(id,investigationId,seq,data.status==='pending_delivery'?60000:800);
   }catch(err){
@@ -1608,7 +1925,8 @@ async function cancelCloudWatchInvestigation(id){
     const data=await r.json().catch(()=>({}));
     if(lc.cwState.get(id)?.seq!==st.seq)return;
     if(!r.ok)throw new Error(data.error||('取消失败（HTTP '+r.status+'）'));
-    lc.cwState.set(id,{...st,seq:++lc.cwSequence,loading:false,result:data,error:''});
+    lc.cwState.set(id,{...st,seq:++lc.cwSequence,loading:false,result:data,resultRows:st.submittedRows,error:''});
+    applyInvestigationDiagnoses(data,st.submittedRows);
   }catch(err){
     const cur=lc.cwState.get(id);
     if(cur?.seq!==st.seq)return;
@@ -1639,14 +1957,16 @@ function cloudWatchBlockBody(id){
     }
     if(!Array.isArray(sourceResult))parts.push('<div class="lc-sub">尚未取得来源结果；不代表请求没有发生，也不能据此确定责任方。</div>');
     const observability=res.observability?.schema_version==='observability.v1'?res.observability:null;
-    const sharedSummary=observability?.summary;
     const listedRow=(lc.rows||[]).find(x=>String(x.id)===String(id))||{};
-    // 排障任务会重新补全上游/入口证据；优先使用任务返回的候选行，
-    // 让“问题原因/位置”反映本次排障后的最新归因，而不是点击前的旧快照。
+    const historical=id!==STANDALONE_INVESTIGATION&&st.resultRows&&!st.resultRows.has(listedRow);
+    const sharedSummary=historical?null:observability?.summary;
+    // The inline row already went through the evidence version and strength checks.
+    // Standalone investigations can have a single returned row without a list row.
     const refreshedRows=Array.isArray(res.requests)?res.requests:[];
-    const row=refreshedRows.find(x=>String(x.id)===String(listedRow.id)&&x.request_id===listedRow.request_id)||
-      (id===STANDALONE_INVESTIGATION&&refreshedRows.length===1?refreshedRows[0]:listedRow);
-    const summary=res.summary||{};
+    const legacy=refreshedRows.find(x=>String(x.id)===String(listedRow.id)&&x.request_id===listedRow.request_id);
+    const row=id===STANDALONE_INVESTIGATION&&refreshedRows.length===1?refreshedRows[0]:
+      (historical||listedRow.diagnosis||listedRow.fault_evidence?listedRow:legacy||listedRow);
+    const summary=historical?{}:res.summary||{};
     let location=CW_FAULT_LOCATION_LABEL[summary.classification]||'';
     // application_reached/business_completed 只说明“请求到了应用/有消费记录”，
     // 不是责任归因；若该行已有明确 fault，优先用行级事实，避免把高首字延迟
@@ -1668,11 +1988,13 @@ function cloudWatchBlockBody(id){
     // 对上游/平台结论补出具体渠道或域名，方便直接定位到责任对象。
     const target=row.channel_name||row.upstream_domain||'';
     if(target&&(/上游渠道|平台应用链路/.test(location)))location+=`（${target}）`;
-    const rowReason=String(row.fault_reason||'').trim();
     const genericSummary=['inconclusive','application_reached','business_completed'].includes(summary.classification);
     const diagnosis=row.diagnosis||summary.diagnosis||sharedSummary?.diagnosis;
-    if(diagnosis)location=diagnosis.responsibility+' · 错误产生层：'+diagnosis.error_layer;
-    const cause=String(diagnosis?.reason||sharedSummary?.conclusion||((genericSummary&&rowReason)?rowReason:(summary.conclusion||rowReason||'暂无法确定：当前证据不足以判断错误原因'))).trim();
+    const rowReason=row.fault_reason?String(rowFaultReason(row,diagnosis,row.fault_reason)).trim():'';
+    const verdict=rowDiagnosticDisplay(row,diagnosis);
+    if(verdict.responsibility)location=verdict.responsibility+(diagnosis?.error_layer?' · 错误产生层：'+diagnosis.error_layer:'');
+    const rowCause=(diagnosis||row.fault_evidence)?verdict.reason:'';
+    const cause=String(rowCause||sharedSummary?.conclusion||((genericSummary&&rowReason)?rowReason:(summary.conclusion||rowReason||'暂无法确定：当前证据不足以判断错误原因'))).trim();
     const evidenceLevel=sharedSummary?.evidence_level||summary.evidence_level;
     const confidence=sharedSummary?sharedEvidenceLabel(sharedSummary):(CW_LINKAGE_LABEL[evidenceLevel]||evidenceLevel||'待核验');
     const impact=summary.customer_impact==='single_request'?'单个请求':
@@ -1684,8 +2006,9 @@ function cloudWatchBlockBody(id){
       `<div><span>问题位置</span><b>${esc(location)}</b></div>`+
       `</div>`+
       `${rowReason&&rowReason!==cause?`<div class="lc-cw-diagnosis-note">本条记录判据：${esc(rowReason)}</div>`:''}`+
-      `<div class="lc-sub">证据：${esc(confidence)} · 影响：${esc(impact)}</div>`+
-      (diagnosis?`<div class="lc-cw-diagnosis-note">处理建议：${esc(diagnosis.action)}<br>判定依据：${esc(diagnosis.basis)}<br>待补充：${esc((diagnosis.missing||[]).map(x=>x.field+'：'+diagnosticMissingText(x)).join('；')||'当前规则所需字段已记录')}</div>`:'')+
+      `<div class="lc-sub">${esc([verdict.state,verdict.level&&'统一证据等级：'+verdict.level,'关联证据：'+confidence,'影响：'+impact].filter(Boolean).join(' · '))}</div>`+
+      (diagnosis?`<div class="lc-cw-diagnosis-note">处理建议：${esc(diagnosis.action)}<br>判定依据：${esc(diagnosis.basis)}</div>`:'')+
+      (diagnosis||verdict.missing.length?`<div class="lc-cw-diagnosis-note">${esc(verdict.missing.map(([label,value])=>label+'：'+value).join('；')||'当前规则所需字段已记录')}</div>`:'')+
       `</div>`);
     if(observability){
       const from=Date.parse(observability.from),to=Date.parse(observability.to),
@@ -1699,6 +2022,12 @@ function cloudWatchBlockBody(id){
     if(res.audit_recorded===false)parts.push('<div class="lc-cw-err">本次审计记录不完整；结果可供参考，但不要作为最终定责依据。</div>');
 
     const technical=[];
+    if(historical){
+      const past=res.request_diagnoses?.find(x=>x.ref&&x.ref===listedRow.diagnostic_ref)||legacy||{};
+      const prior=rowDiagnosticDisplay(past,past.diagnosis||res.summary?.diagnosis);
+      const text=[prior.reason||res.summary?.conclusion,prior.responsibility,prior.level].filter(Boolean).join(' · ');
+      if(text)technical.push(`<div class="lc-sub">任务当时的结论：${esc(text)}</div>`);
+    }
     const scope=res.scope||{};
     const win=scope.from_utc&&scope.to_utc
       ? `查询窗口 ${esc(fullTime(Date.parse(scope.from_utc)/1000))} ～ ${esc(fullTime(Date.parse(scope.to_utc)/1000))}`
@@ -1751,7 +2080,7 @@ function cloudWatchBlockBody(id){
       }).join('')).join('')+'</details>');
     }
     (res.blind_spots||res.caveats||[]).forEach(x=>technical.push(`<div class="lc-sub">${esc(x)}</div>`));
-    parts.push(`<details class="lc-cw-technical"><summary>查看证据与查询详情</summary>${technical.join('')}</details>`);
+    parts.push(`<details class="lc-cw-technical"><summary>${historical?'查看历史任务与当时证据':'查看证据与查询详情'}</summary>${technical.join('')}</details>`);
   }
   return parts.join('');
 }
@@ -1766,7 +2095,6 @@ function updateView(update){
   return update();
 }
 function renderContent(){
-  for(const state of lc.cwState.values())if(state.result)applyInvestigationDiagnoses(state.result);
   renderStandaloneInvestigation();
   const body=$('lcTableBody');
   if(!body)return;
@@ -1779,7 +2107,7 @@ function renderContent(){
   // 筛定单一类时占比无意义，直接报条数。
   const counter=$('lcCounter');
   const more=lc.hasMore?'（还有更多）':'';
-  const LABEL={error:'错误',stream:'流故障',client_gone:'等待超时后断连',billing:'消费异常',anomaly_all:'异常'};
+  const LABEL={error:'错误',stream:'流故障',response_failed:'流内失败',response_incomplete:'响应未完成',refusal:'模型拒绝',client_gone:'等待后连接断开（日志零输出）',billing:'消费异常',anomaly_all:'异常'};
   if(counter){
     if(!rows.length)counter.textContent='';
     else{
@@ -1832,16 +2160,36 @@ function renderContent(){
 
 // Update only the same log row and request identity. A later retry with the
 // same Request ID must not overwrite this row's diagnosis or expanded state.
-function applyInvestigationDiagnoses(result){
+function applyInvestigationDiagnoses(result,submittedRows){
   if(!result||!Array.isArray(lc.rows))return;
   const byID=new Map((result.requests||[]).map(r=>[String(r.id),r]));
   const byRef=new Map((result.request_diagnoses||[]).map(r=>[r.ref,r]));
   for(const r of lc.rows){
+    if(submittedRows&&!submittedRows.has(r))continue;
     const legacy=byID.get(String(r.id));
     const newer=(r.diagnostic_ref&&byRef.get(r.diagnostic_ref))||(legacy?.request_id===r.request_id?legacy:null);
     if(!newer?.diagnosis)continue;
-    if(r.diagnosis?.cause_known&&!newer.diagnosis.cause_known)continue;
-    for(const key of ['diagnosis','diagnostic_facts','fault','fault_reason','fault_confidence','fault_why'])r[key]=newer[key];
+    if(r.diagnostic_version){
+      const prior=String(r.diagnostic_version),next=String(newer.diagnostic_version||'');
+      if(!/^\d{1,20}$/.test(next)||next.length<prior.length||next.length===prior.length&&next<prior)continue;
+    }else if(r.diagnostic_saved_at&&(!newer.diagnostic_saved_at||newer.diagnostic_saved_at<r.diagnostic_saved_at))continue;
+    if(r.diagnosis?.cause_known&&!newer.diagnosis.cause_known&&!newer.diagnostic_conflict)continue;
+    const priorFields=r.diagnostic_facts?.fields;
+    for(const key of ['diagnosis','fault_evidence','diagnostic_facts','fault','fault_reason','fault_confidence','fault_why','diagnostic_saved_at','diagnostic_version','diagnostic_conflict'])if(Object.hasOwn(newer,key))r[key]=newer[key];
+    if(newer.protocol_facts){
+      const id=r.protocol_facts?.upstream_request_id;
+      r.protocol_facts={...newer.protocol_facts};
+      if(id&&!r.protocol_facts.upstream_request_id&&!r.protocol_facts.conflict&&!r.diagnostic_conflict&&!r.fault_evidence?.conflict)r.protocol_facts.upstream_request_id=id;
+    }
+    // Versioned supplements omit raw identifiers. Keep only the IDs already
+    // authorized for this exact list row, and never carry them across a conflict.
+    if(byRef.has(r.diagnostic_ref)&&newer.diagnostic_facts&&priorFields&&!r.diagnostic_conflict&&!r.protocol_facts?.conflict&&!r.fault_evidence?.conflict){
+      const fields={...r.diagnostic_facts.fields};
+      for(const key of ['request_id','attempt_id','upstream_request_id','upstream_relay_request_id','model_provider_request_id']){
+        if(!fields[key]&&priorFields[key])fields[key]=priorFields[key];
+      }
+      r.diagnostic_facts={...r.diagnostic_facts,fields};
+    }
   }
 }
 
@@ -1860,6 +2208,9 @@ function emptyText(){
   const what={
     error:'错误请求',
     stream:'流故障请求',
+    response_failed:'流内失败请求',
+    response_incomplete:'响应未完成请求',
+    refusal:'模型拒绝请求',
     client_gone:'零输出且等待超过 3 秒后断连的请求',
     billing:'消费异常请求',
     anomaly_all:'异常请求',
@@ -1935,6 +2286,13 @@ const RADIUS_DIM=[
 ];
 
 const RADIUS_FAULT_LABEL={upstream:'上游侧',ours:'平台侧',downstream:'客户侧',network:'网络/CDN',unknown:'待查'};
+const RADIUS_REASON_LABEL={
+  response_failed:'流内失败',protocol_failed:'流内失败',
+  response_incomplete:'响应未完成',protocol_incomplete:'响应未完成',
+  refusal:'模型拒绝',model_refusal:'模型拒绝',
+  incomplete_output_limit:'正常输出上限'
+};
+const radiusReasonLabel=reason=>RADIUS_REASON_LABEL[String(reason??'').trim()]||String(reason??'');
 
 function diagnosisContextHTML(){
   const d=lc.diagnosisContext;
@@ -1950,7 +2308,7 @@ function diagnosisContextHTML(){
 function radiusReasonsHTML(br,focused){
   const summary=br.reasons||{},items=summary.items||[];
   if(!items.length)return '';
-  let rows=items.map(it=>`<tr><td class="lc-radius-key">${esc(it.reason)}</td>`+
+  let rows=items.map(it=>`<tr><td class="lc-radius-key">${esc(radiusReasonLabel(it.reason))}</td>`+
     `<td class="lc-radius-num">${nfmt(it.count)}</td><td class="lc-radius-num">${nfmt(it.customers)}</td>`+
     `<td class="lc-radius-num">${nfmt(it.channels)}</td></tr>`).join('');
   if(summary.other_items>0)rows+=`<tr class="lc-radius-other"><td class="lc-radius-key">其余 ${nfmt(summary.other_items)} 类</td>`+

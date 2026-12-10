@@ -120,6 +120,11 @@ func TestModelReportEncodingAndDeadlineRelease(t *testing.T) {
 		plain.Header().Get("Content-Encoding") != "" || compressed.Header().Get("Content-Encoding") != "gzip" {
 		t.Fatal("incorrect report encoding")
 	}
+	if !strings.Contains(plain.Header().Get("Server-Timing"), "gate;") ||
+		!strings.Contains(plain.Header().Get("Server-Timing"), "build;") ||
+		!strings.Contains(compressed.Header().Get("Server-Timing"), "compress;") {
+		t.Fatalf("report timing header missing stages: plain=%q compressed=%q", plain.Header().Get("Server-Timing"), compressed.Header().Get("Server-Timing"))
+	}
 	r, err := gzip.NewReader(compressed.Body)
 	if err != nil {
 		t.Fatal(err)

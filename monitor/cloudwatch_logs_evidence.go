@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yl0711-coder/newapi-monitor/internal/metering"
 )
 
 const (
@@ -53,10 +55,12 @@ func newCloudWatchEvidenceParseError(kind cloudWatchEvidenceParseErrorKind, sour
 }
 
 type cloudWatchStructuredEvidence struct {
+	metering.Transport
 	// Admin diagnostic metadata; the shared observability projection never
 	// copies error bodies or these fields into Usage/customer portal responses.
 	Diagnostic           *LogChainDiagnosticFacts `json:"diagnostic,omitempty"`
 	OneAPIRequestID      string                   `json:"-"`
+	WorkerRootConflict   bool                     `json:"worker_root_conflict,omitempty"`
 	RequestLength        *int64                   `json:"request_length,omitempty"`
 	RequestLengthState   string                   `json:"request_length_state,omitempty"`
 	RequestLengthVersion string                   `json:"request_length_version,omitempty"`
@@ -112,8 +116,14 @@ type cloudWatchStructuredEvidence struct {
 }
 
 type cloudWatchEvidenceParseFailure struct {
-	EventRef string                           `json:"event_ref"`
-	Kind     cloudWatchEvidenceParseErrorKind `json:"kind"`
+	EventRef      string                           `json:"event_ref"`
+	Kind          cloudWatchEvidenceParseErrorKind `json:"kind"`
+	StreamRef     string                           `json:"stream_ref,omitempty"`
+	EventMS       int64                            `json:"event_ms,omitempty"`
+	IngestedMS    int64                            `json:"ingested_ms,omitempty"`
+	ParserVersion string                           `json:"parser_version,omitempty"`
+	Format        string                           `json:"format,omitempty"`
+	MessageBytes  int                              `json:"message_bytes,omitempty"`
 }
 
 type cloudWatchEvidenceBatch struct {

@@ -96,6 +96,7 @@ services:
       - monitor_local_data:/data
       - monitor_local_backup:/backup
     read_only: true
+    stop_signal: SIGTERM
     tmpfs:
       # Match the production evidence-ingestion temporary-space limit.
       - /tmp:size=64m,mode=1777

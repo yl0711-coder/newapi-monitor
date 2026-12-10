@@ -238,8 +238,8 @@ func TestSQLAuditExportMySQLCatalog(t *testing.T) {
 		p := ggErrorProjection{rows: map[ggMinuteKey]*GroupGovernanceErrorMinute{{At: from}: {Anomaly: 1}}, reasons: map[ggMinuteKey]map[string]*ggErrorReason{}}
 		p.collectDelivery(c, db, from, to)
 	})
-	render("readTokenMeteringPageWithBudgets", func(c context.Context) {
-		_, _, _ = m.readTokenMeteringPage(c, TokenMeteringWindow{StartAt: from, EndAt: to, CursorAt: from}, 10)
+	render("tokenMeterPage", func(c context.Context) {
+		_, _, _, _ = m.tokenMeterPage(c, TokenMeterState{WindowFrom: from, WindowTo: to, CursorAt: from}, 10)
 	})
 	render("readPortalLogColumns", func(c context.Context) { _, _ = readPortalLogColumns(c, db) })
 	for i, query := range sourcePreflightQueriesForSettings(Settings{UsageFactsEnabled: true, UsageFactsFullHistoryEnabled: true}) {

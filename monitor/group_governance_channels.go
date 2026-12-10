@@ -26,6 +26,8 @@ type ggChannelEvidence struct {
 	From         int64           `json:"from_ts"`
 	To           int64           `json:"to_ts"`
 	MeanMs       *float64        `json:"mean_ms"`
+	P50Ms        *float64        `json:"p50_ms,omitempty"`
+	P50Open      bool            `json:"p50_open,omitempty"`
 	Observed     *int64          `json:"observed"`
 	Comparison   ggComparison    `json:"comparison"`
 	Baseline     ggBaseline      `json:"baseline"`
@@ -75,8 +77,8 @@ func ggRememberQuality(v *ggMetrics, mem *ggMemory, p ggPolicy) {
 	if v.To > mem.Last {
 		mem.Frozen = freeze
 		if !freeze && v.Pending == 0 {
-			for _, pt := range v.Trend {
-				if pt.At >= mem.Last && pt.Complete && pt.Errors == 0 && pt.Pending == 0 && (pt.Requests == 0 || pt.MeanMs != nil) {
+			for _, pt := range v.minutes {
+				if pt.At >= max(v.From, mem.Last) && pt.Complete && pt.Errors == 0 && pt.Pending == 0 && (pt.Requests == 0 || pt.Buckets != nil) {
 					mem.Deferred = append(mem.Deferred, pt)
 				}
 			}
@@ -90,6 +92,43 @@ func ggRememberQuality(v *ggMetrics, mem *ggMemory, p ggPolicy) {
 	if mem.Frozen {
 		v.Baseline.ResumeCondition = "覆盖完整、速度可判断且错误恢复后继续更新；已触发故障需连续三个新分钟恢复。单纯流量增长不冻结正常基准。"
 	}
+}
+
+func ggChannelSpeedEvidence(c *ggChannelMetrics, v *ggMetrics, p ggPolicy) (actual, reference float64) {
+	if v.Requests <= 0 {
+		return
+	}
+	r := ggFindRule(v, "frt_attention")
+	if r == nil || !r.Eligible {
+		switch {
+		case v.FRT.P50Ms == nil:
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "部分模型"+ggFRTMissing(v.FRT.UnavailableReason))
+		case v.FRT.Observed == nil || *v.FRT.Observed < int64(p.MinSamples):
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, fmt.Sprintf("部分模型有效首字样本不足 %d 个，暂不能比较速度", p.MinSamples))
+		case !v.FRTSourceComplete:
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "首字耗时分钟覆盖未完整")
+		case v.ChannelStatus != 1:
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "已停用渠道保留实际耗时，不参与当前速度排名")
+		case v.Comparison.Count < 2 && v.Baseline.P50Ms == nil:
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "同模型可比较渠道不足，自身正常首字 P50 基准待建立")
+		case r != nil:
+			c.SpeedMissing = ggAppendUnique(c.SpeedMissing, r.Reason)
+		}
+	}
+	switch {
+	case ggActive(v, "frt_attention") || ggActive(v, "frt_severe") || ggActive(v, "group_slow"):
+		c.SpeedState = "slow"
+	case c.SpeedState != "slow" && (r == nil || !r.Eligible):
+		c.SpeedState = "unknown"
+	case c.SpeedState == "normal" && r != nil && r.Hit:
+		c.SpeedState = "observing"
+	}
+	if v.Comparison.meanReference != nil && v.FRT.MeanCoverageComplete && v.FRT.MeanMs != nil && v.FRT.Observed != nil && *v.FRT.Observed >= int64(p.MinSamples) {
+		n := *v.FRT.Observed
+		c.ComparedSamples += n
+		return *v.FRT.MeanMs * float64(n), *v.Comparison.meanReference * float64(n)
+	}
+	return
 }
 
 func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey string, p ggPolicy) {
@@ -168,11 +207,18 @@ func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey
 				sum.Observed += pt.Observed
 				sum.Errors += pt.Errors
 				sum.Pending += pt.Pending
-				sum.Complete = sum.Complete && pt.Complete && (pt.Requests == 0 || pt.MeanMs != nil)
+				sum.Complete = sum.Complete && pt.Complete && (pt.Requests == 0 || pt.Buckets != nil)
+				if pt.Buckets != nil {
+					if sum.Buckets == nil {
+						sum.Buckets = new(ggFRTBuckets)
+					}
+					sum.Buckets.merge(*pt.Buckets)
+				}
 				points[pt.At] = sum
 			}
+			v.mergeModelScopeConflicts(m, points)
 			for _, why := range m.Reasons {
-				id := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t\x00%t", why.RuleID, why.Code, why.Reason, why.Responsibility, why.Attributed, why.Pending)
+				id := ggErrorReasonKey(why)
 				if reasons[id] == nil {
 					x := why
 					x.Count = 0
@@ -198,37 +244,16 @@ func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey
 				}
 			}
 			if m.Requests > 0 || len(m.Actions) > 0 {
-				c.Evidence = append(c.Evidence, ggChannelEvidence{Key: m.Key, Model: m.Model, From: m.From, To: m.To, MeanMs: m.FRT.MeanMs, Observed: m.FRT.Observed, Comparison: m.Comparison, Baseline: m.Baseline, Rules: m.Rules, Alternatives: m.Alternatives, Checks: m.Checks})
+				c.Evidence = append(c.Evidence, ggChannelEvidence{Key: m.Key, Model: m.Model, From: m.From, To: m.To, MeanMs: m.FRT.MeanMs, P50Ms: m.FRT.P50Ms, P50Open: m.FRT.P50Open, Observed: m.FRT.Observed, Comparison: m.Comparison, Baseline: m.Baseline, Rules: m.Rules, Alternatives: m.Alternatives, Checks: m.Checks})
 			}
-			if m.Requests > 0 {
-				r := ggFindRule(m, "frt_attention")
-				if r == nil || !r.Eligible {
-					switch {
-					case m.FRT.MeanMs == nil:
-						c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "部分模型"+ggFRTMissing(m.FRT.MeanUnavailableReason))
-					case m.FRT.Observed == nil || *m.FRT.Observed < int64(p.MinSamples):
-						c.SpeedMissing = ggAppendUnique(c.SpeedMissing, fmt.Sprintf("部分模型有效首字样本不足 %d 个，暂不能比较速度", p.MinSamples))
-					case !m.FRTSourceComplete:
-						c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "首字耗时分钟覆盖未完整")
-					case m.ChannelStatus != 1:
-						c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "已停用渠道保留实际耗时，不参与当前速度排名")
-					case m.Comparison.Count < 2 && m.Baseline.MeanMs == nil:
-						c.SpeedMissing = ggAppendUnique(c.SpeedMissing, "同模型可比较渠道不足，且自身正常耗时基准尚未建立")
-					}
-				}
-				if r != nil && r.Eligible && r.Comparison != nil && m.FRT.MeanMs != nil && m.FRT.Observed != nil {
-					n := *m.FRT.Observed
-					c.ComparedSamples += n
-					actual += *m.FRT.MeanMs * float64(n)
-					reference += *r.Comparison * float64(n)
-				}
-				if ggActive(m, "frt_attention") || ggActive(m, "frt_severe") || ggActive(m, "group_slow") {
-					c.SpeedState = "slow"
-				} else if c.SpeedState != "slow" && (r == nil || !r.Eligible) {
-					c.SpeedState = "unknown"
-				} else if c.SpeedState == "normal" && r.Hit {
-					c.SpeedState = "observing"
-				}
+			mean, ref := ggChannelSpeedEvidence(&c, m, p)
+			actual += mean
+			reference += ref
+		}
+		v.ScopeConflicts = int64(len(v.conflictMinutes))
+		for _, why := range reasons {
+			if ggHasString(why.Missing, "consistent_attempt_scope") {
+				why.Count = v.ScopeConflicts
 			}
 		}
 		sort.Strings(c.Models)
@@ -241,11 +266,15 @@ func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey
 		for at := v.To - int64(p.ExpandedMinutes+p.BaselineMinutes)*60; at < v.To; at += 60 {
 			pt := points[at]
 			pt.At = at
-			if pt.Observed > 0 && pt.SumMs > 0 {
+			if pt.Observed > 0 && pt.SumMs > 0 && pt.Buckets != nil && pt.Observed == pt.Buckets.observed() {
 				pt.MeanMs = ggFloat(float64(pt.SumMs) / float64(pt.Observed))
 			}
 			v.minutes = append(v.minutes, pt)
 			if at >= v.From {
+				if pt.Buckets != nil && pt.Complete {
+					pt.Observed = pt.Buckets.observed()
+				}
+				pt.Buckets = nil
 				v.Trend = append(v.Trend, pt)
 				v.PeakRPM = max(v.PeakRPM, pt.Requests)
 			}
@@ -277,7 +306,7 @@ func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey
 			c.ReferenceMeanMs = ggFloat(reference / float64(c.ComparedSamples))
 			c.ReferenceChange = ggRatioPct(c.ComparedMeanMs, c.ReferenceMeanMs)
 		}
-		if v.FRT.MeanMs == nil {
+		if v.FRT.P50Ms == nil {
 			c.SpeedState = "unknown"
 		}
 		memoryKey := ggMemoryKey(v)
@@ -302,9 +331,9 @@ func ggSummarizeChannels(report *ggRealtimeReport, control *ggControl, configKey
 		} else if !v.FRTSourceComplete {
 			v.Quality = "unknown"
 			mem.FreezeReason = "首字耗时分钟覆盖尚未完整"
-		} else if v.FRT.MeanMs == nil {
+		} else if v.FRT.P50Ms == nil {
 			v.Quality = "unknown"
-			mem.FreezeReason = ggFRTMissing(v.FRT.MeanUnavailableReason)
+			mem.FreezeReason = ggFRTMissing(v.FRT.UnavailableReason)
 		} else if quality == "unknown" {
 			mem.FreezeReason = strings.Join(c.SpeedMissing, "；")
 		} else {
@@ -356,25 +385,18 @@ func ggExplainChannel(c *ggChannelMetrics, report *ggRealtimeReport) {
 	if !v.FRTSourceComplete {
 		d.Gaps = append(d.Gaps, "首字耗时分钟覆盖尚未完整")
 	}
-	if v.FRT.MeanMs == nil {
-		d.FRT = ggFRTMissing(v.FRT.MeanUnavailableReason)
+	if v.FRT.P50Ms == nil {
+		d.FRT = ggFRTMissing(v.FRT.UnavailableReason)
 		if v.Requests > 0 {
 			d.Gaps = append(d.Gaps, d.FRT)
 		}
-	} else if c.ReferenceChange == nil || v.FRT.Observed == nil || c.ComparedSamples < *v.FRT.Observed {
-		d.FRT = fmt.Sprintf("其中 %d 个有效样本具有同模型参照，暂不能判断渠道总体速度", c.ComparedSamples)
+	} else if c.SpeedState == "unknown" {
+		d.FRT = "部分模型的速度证据不足，暂不能判断其首字速度"
 		if len(c.SpeedMissing) > 0 {
 			d.FRT = strings.Join(c.SpeedMissing, "；")
 		}
-		d.Gaps = append(d.Gaps, c.SpeedMissing...)
 	} else {
-		direction := "快"
-		delta := -*c.ReferenceChange
-		if *c.ReferenceChange >= 0 {
-			direction = "慢"
-			delta = *c.ReferenceChange
-		}
-		d.FRT = fmt.Sprintf("按当前模型构成对齐参照 %.2f 秒，相比%s %.1f%%", *c.ReferenceMeanMs/1000, direction, delta)
+		d.FRT = "按同组、同模型、同窗口比较首字 P50"
 		switch c.SpeedState {
 		case "slow":
 			d.FRT += "；部分模型判慢规则已持续满足"
@@ -384,6 +406,7 @@ func ggExplainChannel(c *ggChannelMetrics, report *ggRealtimeReport) {
 			d.FRT += "；未达到持续判慢条件"
 		}
 	}
+	d.Gaps = append(d.Gaps, c.SpeedMissing...)
 	d.Errors = "已确认错误的具体原因见详细依据"
 	if v.Errors == 0 {
 		d.Errors = "未发现已确认的渠道或上游错误"
@@ -395,7 +418,9 @@ func ggExplainChannel(c *ggChannelMetrics, report *ggRealtimeReport) {
 		}
 	}
 	d.Errors += fmt.Sprintf("；待判 %d 次", v.Pending)
-	if !v.ErrorsComplete {
+	if v.ScopeConflicts > 0 {
+		d.Gaps = append(d.Gaps, fmt.Sprintf("%d 次请求尝试的渠道、分组或模型归属冲突，渠道故障率不可计算", v.ScopeConflicts))
+	} else if !v.ErrorsComplete {
 		d.Gaps = append(d.Gaps, "错误归责覆盖未完整，已发现错误不能冒充完整错误率")
 	}
 	if v.Pending > 0 {

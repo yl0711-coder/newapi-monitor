@@ -239,6 +239,8 @@ type cloudWatchFilterRequest struct {
 	To    time.Time
 	Value string
 	Limit int
+	// Internal continuation only; never accepted from the public query API.
+	ContinuationToken string
 }
 
 type cloudWatchRawEvent struct {
@@ -250,13 +252,18 @@ type cloudWatchRawEvent struct {
 }
 
 type cloudWatchFilterResult struct {
-	Source       cloudWatchLogSourceID
-	Events       []cloudWatchRawEvent
-	Deduplicated uint64
-	Truncated    bool
+	Source            cloudWatchLogSourceID
+	Events            []cloudWatchRawEvent
+	Deduplicated      uint64
+	Truncated         bool
+	ContinuationToken string
+	CursorRejected    bool
 }
 
 func buildCloudWatchFilter(req cloudWatchFilterRequest) (cloudWatchLogSource, string, int, error) {
+	if len(req.ContinuationToken) > 2048 || strings.ContainsAny(req.ContinuationToken, "\r\n\x00") {
+		return cloudWatchLogSource{}, "", 0, newCloudWatchLogsError(cwLogsErrInvalid, "filter_cursor", nil)
+	}
 	limit, err := validateCloudWatchLogRange(req.From, req.To, req.Limit)
 	if err != nil {
 		return cloudWatchLogSource{}, "", 0, err
@@ -359,6 +366,10 @@ func (r *cloudWatchLogsRuntime) filter(ctx context.Context, req cloudWatchFilter
 	seenEvents := make(map[string]struct{}, limit)
 	seenTokens := make(map[string]struct{})
 	var nextToken *string
+	if req.ContinuationToken != "" {
+		nextToken = aws.String(req.ContinuationToken)
+		result.ContinuationToken = req.ContinuationToken
+	}
 	for len(result.Events) < limit {
 		pageLimit := int32(limit - len(result.Events))
 		input := &cloudwatchlogs.FilterLogEventsInput{
@@ -374,6 +385,12 @@ func (r *cloudWatchLogsRuntime) filter(ctx context.Context, req cloudWatchFilter
 		output, callErr := client.FilterLogEvents(callCtx, input)
 		callCancel()
 		if callErr != nil {
+			// Credential errors are not cursor errors. Reset only an explicitly
+			// rejected pagination token; the caller retains the committed prefix.
+			var apiErr smithy.APIError
+			if nextToken != nil && errors.As(callErr, &apiErr) && apiErr.ErrorCode() == "InvalidParameterException" && strings.Contains(strings.ToLower(apiErr.ErrorMessage()), "token") {
+				result.CursorRejected = true
+			}
 			return result, newCloudWatchLogsError(classifyCloudWatchLogsError(callErr), "filter", callErr)
 		}
 		if output == nil {
@@ -400,6 +417,7 @@ func (r *cloudWatchLogsRuntime) filter(ctx context.Context, req cloudWatchFilter
 		}
 		token := strings.TrimSpace(aws.ToString(output.NextToken))
 		if token == "" {
+			result.ContinuationToken = ""
 			return result, nil
 		}
 		if _, exists := seenTokens[token]; exists {
@@ -407,6 +425,13 @@ func (r *cloudWatchLogsRuntime) filter(ctx context.Context, req cloudWatchFilter
 		}
 		seenTokens[token] = struct{}{}
 		nextToken = aws.String(token)
+		// A token commits only a fully consumed page. If AWS returned more
+		// than requested, restart that query rather than skipping lost events.
+		if !result.Truncated {
+			result.ContinuationToken = token
+		} else {
+			result.ContinuationToken = ""
+		}
 	}
 	result.Truncated = result.Truncated || nextToken != nil
 	return result, nil

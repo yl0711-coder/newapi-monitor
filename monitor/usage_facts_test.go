@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -865,6 +866,23 @@ func TestUsageFactsOfflineSnapshotAllowsStrictlyValidatedCandidate(t *testing.T)
 	}
 }
 
+func TestUsageFactsOfflineSnapshotUnavailableWithoutProof(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	m := newTestMonitor(t)
+	m.cfg.LocalSnapshotOnly = true
+	m.cfg.UsageFactsLocalReadOnly = true
+	m.cfg.UsageFactsReadEnabled = true
+	for _, endpoint := range []gin.HandlerFunc{m.serveUsageMatrix, m.serveUsageStats} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/?refresh=1", nil)
+		endpoint(c)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "快照未通过完整性校验") {
+			t.Fatalf("missing local facts should report unavailable: status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+}
+
 // TestUsageFactsCandidateHourSyncPreservesPublishedOnlyRows 锁住候选回填事务：
 // 新名单同步某小时只能替换候选成员，不能删除仍由旧服务版提供的成员事实。
 func TestUsageFactsCandidateHourSyncPreservesPublishedOnlyRows(t *testing.T) {
@@ -984,9 +1002,8 @@ func TestUsageFactsFollowUpsNeverQuerySource(t *testing.T) {
 	}
 }
 
-// TestUsageFactsBackgroundReadYieldsToInteractiveGate 锁住后台任务的让路语义：
-// 当前台仍在查询生产库时，事实同步/资料同步不得排队扫描来源库，更不能把“让路”
-// 记成采集失败。下个低频周期会再试，前台请求优先。
+// A caller that runs out of time behind the active aggregate must not execute
+// SQL or persist a failed fact claim.
 func TestUsageFactsBackgroundReadYieldsToInteractiveGate(t *testing.T) {
 	m := newTestMonitor(t)
 	prodDB, counts := newCountingFakeProdDB(t)
@@ -1000,7 +1017,7 @@ func TestUsageFactsBackgroundReadYieldsToInteractiveGate(t *testing.T) {
 	}
 	defer m.releaseUsageGate()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
 	hour := usageFactTestDay().Add(9 * time.Hour).Unix()
 	if err := m.syncUsageFactHour(ctx, hour, []int64{1}); !errors.Is(err, errUsageFactSourceBusy) {
@@ -1018,7 +1035,9 @@ func TestUsageFactsBackgroundReadYieldsToInteractiveGate(t *testing.T) {
 	}
 
 	counts.reset()
-	if err := m.syncUsageProfiles(ctx, usageFactTestDay()); !errors.Is(err, errUsageFactSourceBusy) {
+	profileCtx, cancelProfile := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancelProfile()
+	if err := m.syncUsageProfiles(profileCtx, usageFactTestDay()); !errors.Is(err, errUsageFactSourceBusy) {
 		t.Fatalf("后台资料同步应让路，err=%v", err)
 	}
 	if got := counts.users.Load(); got != 0 {
@@ -1029,27 +1048,306 @@ func TestUsageFactsBackgroundReadYieldsToInteractiveGate(t *testing.T) {
 	}
 }
 
-// TestUsageFactsBackgroundReadYieldsToQueuedInteractiveWaiter 锁住一个更窄的竞争
-// 窗口：前台已经在等待来源库闸门时，后台不能因为调度顺序恰好先拿到闸门就开始
-// 扫描。它应主动归还闸门、留待下一轮，而不是制造用户查询排队。
-func TestUsageFactsBackgroundReadYieldsToQueuedInteractiveWaiter(t *testing.T) {
-	m := newTestMonitor(t)
-	m.usageInteractiveWaiters.Store(1)
-	called := false
-	err := m.withUsageFactSourceRead(context.Background(), func() error {
-		called = true
-		return nil
+func TestUsageFactReadUsesFreeSlotWhileLogChainQueues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Monitor
+		release, err := m.acquireLogChainGate(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waiter := make(chan error, 1)
+		go func() {
+			leave, err := m.acquireLogChainGate(ctx)
+			if err == nil {
+				leave()
+			}
+			waiter <- err
+		}()
+		synctest.Wait()
+		if stats := m.usageSourceStats(); stats.InteractiveWaiters != 1 || stats.InUse != 1 {
+			t.Fatalf("expected one LogChain owner and one category waiter: %+v", stats)
+		}
+		calls := 0
+		err = m.withUsageFactSourceRead(ctx, func() error {
+			calls++
+			stats := m.usageSourceStats()
+			if stats.InUse != 2 || stats.Aggregate.Active != 1 || stats.LogChain.Active != 1 || stats.InteractiveWaiters != 1 {
+				t.Fatalf("fact reader did not occupy the spare slot: %+v", stats)
+			}
+			t.Logf("fact callbacks=%d, source slots=%d/%d, waiting interactive=%d", calls, stats.InUse, stats.Capacity, stats.InteractiveWaiters)
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("fact callbacks = %d, err = %v", calls, err)
+		}
+		cancel()
+		if err := <-waiter; !errors.Is(err, context.Canceled) {
+			t.Fatalf("LogChain waiter cancellation: %v", err)
+		}
+		release()
+		if stats := m.usageSourceStats(); stats.InUse != 0 || stats.InteractiveWaiters != 0 {
+			t.Fatalf("admission leaked: %+v", stats)
+		}
 	})
-	if !errors.Is(err, errUsageFactSourceBusy) {
-		t.Fatalf("后台看到交互等待者应让路，err=%v", err)
+}
+
+func TestUsageFactReadAdvancesUnderContinuousInteractiveLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Monitor
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// Keep both slots occupied. One Usage Logs request is already ahead
+		// of the facts reader, and new queries will arrive after it queues.
+		logChainOwner, err := m.acquireLogChainGate(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		usageOwner, err := m.acquireUsageLogsGate(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queueUsage := func() <-chan func() {
+			acquired := make(chan func(), 1)
+			go func() {
+				release, _ := m.acquireUsageLogsGate(ctx)
+				acquired <- release
+			}()
+			synctest.Wait()
+			return acquired
+		}
+		older := queueUsage()
+		progress := make(chan usageSourceBudgetStats, 1)
+		finish := make(chan struct{})
+		defer close(finish)
+		factResult := make(chan error, 1)
+		go func() {
+			factResult <- m.withUsageFactSourceRead(ctx, func() error {
+				progress <- m.usageSourceStats()
+				select {
+				case <-finish:
+				case <-ctx.Done():
+				}
+				return ctx.Err()
+			})
+		}()
+		synctest.Wait()
+		time.Sleep(500 * time.Millisecond) // Both owners hold past the old 250 ms gate wait.
+		// A fact waiting for the shared budget must also yield the background
+		// scheduler to a minute sampler, without losing its FIFO position.
+		criticalCtx, cancelCritical := context.WithTimeout(ctx, 10*time.Millisecond)
+		leaveCritical, err := m.acquireBackgroundSourceCritical(criticalCtx)
+		cancelCritical()
+		if err != nil {
+			t.Fatalf("minute sampler blocked behind waiting fact reader: %v", err)
+		}
+		leaveCritical()
+		usageOwner()
+		synctest.Wait()
+		olderOwner := <-older
+		if olderOwner == nil {
+			t.Fatal("older interactive query failed admission")
+		}
+		newer := queueUsage()
+		logCtx, cancelLog := context.WithCancel(ctx)
+		defer cancelLog()
+		queuedLogResult := make(chan error, 1)
+		go func() {
+			release, err := m.acquireLogChainGate(logCtx)
+			if err == nil {
+				release()
+			}
+			queuedLogResult <- err
+		}()
+		synctest.Wait()
+		logChainOwner()
+		synctest.Wait()
+		select {
+		case stats := <-progress:
+			if stats.InUse != 2 || stats.Capacity != 2 || stats.UsageLogs.Active != 1 || stats.Aggregate.Active != 1 {
+				t.Fatalf("unexpected occupancy with the facts reader active: %+v", stats)
+			}
+			t.Logf("fact reader admitted after older Usage Logs and before newer requests, source slots=%d/%d", stats.InUse, stats.Capacity)
+		default:
+			t.Fatal("facts reader lost its place to newer queries")
+		}
+		select {
+		case <-newer:
+			t.Fatal("third query admitted with two source slots occupied")
+		default:
+		}
+		cancelLog()
+		if err := <-queuedLogResult; !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued interactive cancellation: %v", err)
+		}
+		finish <- struct{}{}
+		if err := <-factResult; err != nil {
+			t.Fatal(err)
+		}
+		newerOwner := <-newer
+		if newerOwner == nil {
+			t.Fatal("newer interactive query failed admission after facts")
+		}
+		newerOwner()
+		olderOwner()
+		if stats := m.usageSourceStats(); stats.InUse != 0 || stats.InteractiveWaiters != 0 || stats.Aggregate.Acquired != 1 {
+			t.Fatalf("unexpected final counters: %+v", stats)
+		}
+	})
+}
+
+func TestUsageFactReadCancelOnBackgroundReacquireReleasesBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Monitor
+		first, err := m.acquireUsageLogsGate(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := m.acquireUsageLogsGate(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- m.withUsageFactSourceRead(ctx, func() error { return errors.New("unexpected SQL") })
+		}()
+		synctest.Wait()
+		time.Sleep(500 * time.Millisecond)
+		criticalCtx, cancelCritical := context.WithTimeout(ctx, 10*time.Millisecond)
+		critical, err := m.acquireBackgroundSourceCritical(criticalCtx)
+		cancelCritical()
+		if err != nil {
+			t.Fatal(err)
+		}
+		first()
+		synctest.Wait()
+		if high, _ := m.backgroundSourceWaiterCounts(); high != 1 || m.usageSourceStats().InUse != 1 {
+			t.Fatal("facts waiting for the background scheduler must leave the available source slot free")
+		}
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled fact reader: %v", err)
+		}
+		if got := m.usageSourceStats().InUse; got != 1 {
+			t.Fatalf("remaining source slots after facts cancellation=%d, want 1", got)
+		}
+		critical()
+		second()
+	})
+}
+
+func TestUsageFactHistoryCooldownLeavesForegroundCapacity(t *testing.T) {
+	for _, kind := range []string{"logchain", "usage"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var m Monitor
+				first, err := m.acquireUsageLogsGate(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				second, err := m.acquireUsageLogsGate(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				started := make(chan usageSourceBudgetStats, 1)
+				finish := make(chan struct{})
+				defer close(finish)
+				result := make(chan error, 1)
+				go func() {
+					result <- m.withUsageFactHistorySourceQuery(ctx, func(context.Context) error {
+						started <- m.usageSourceStats()
+						select {
+						case <-finish:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					})
+				}()
+				synctest.Wait()
+				time.Sleep(500 * time.Millisecond)
+				cooldown := m.stabilitySourceCooldown(5 * time.Second)
+				m.deferBackgroundSourceStart(cooldown)
+				first()
+				owners := 1
+				if kind == "usage" {
+					second()
+					owners = 0
+				}
+				synctest.Wait()
+				if _, low := m.backgroundSourceWaiterCounts(); low != 1 {
+					t.Fatalf("history should still be queued during %s cooldown", cooldown)
+				}
+				if s := m.usageSourceStats(); s.InUse != owners || s.Aggregate.Active != 0 || len(started) != 0 {
+					t.Fatalf("history reserved an execution slot before cooldown ended: %+v", s)
+				}
+				front, stop := context.WithTimeout(ctx, 15*time.Second)
+				defer stop()
+				began := time.Now()
+				var leaveFront func()
+				if kind == "logchain" {
+					leaveFront, err = m.acquireLogChainGate(front)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := m.acquireInteractiveUsageGate(front); err != nil {
+						t.Fatal(err)
+					}
+					leaveFront = m.releaseUsageGate
+					second, err = m.acquireUsageLogsGate(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if wait := time.Since(began); wait != 0 {
+					t.Fatalf("available capacity sat unused for %s", wait)
+				}
+				// Keep both slots active through the end of cooldown, with a
+				// younger Usage Logs request waiting in the same budget FIFO.
+				younger := make(chan func(), 1)
+				go func() {
+					release, _ := m.acquireUsageLogsGate(ctx)
+					younger <- release
+				}()
+				synctest.Wait()
+				time.Sleep(cooldown)
+				synctest.Wait()
+				if len(started) != 0 || len(younger) != 0 || m.usageSourceStats().InUse != 2 {
+					t.Fatal("a third query entered before the foreground released its slot")
+				}
+				leaveFront()
+				synctest.Wait()
+				select {
+				case s := <-started:
+					if s.InUse != 2 || s.Aggregate.Active != 1 || s.Capacity != 2 || len(younger) != 0 {
+						t.Fatalf("history execution after cooldown: %+v", s)
+					}
+					t.Logf("%s cooldown=%s foreground_wait=0 history_sql_started=true source_slots=%d/%d", kind, cooldown, s.InUse, s.Capacity)
+				default:
+					t.Fatal("queued history did not run when cooldown expired")
+				}
+				finish <- struct{}{}
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+				if release := <-younger; release != nil {
+					release()
+				} else {
+					t.Fatal("younger Usage Logs request did not run after history")
+				}
+				second()
+				if s := m.usageSourceStats(); s.InUse != 0 || s.Aggregate.Active != 0 || s.InteractiveWaiters != 0 {
+					t.Fatalf("admission leaked: %+v", s)
+				}
+			})
+		})
 	}
-	if called {
-		t.Fatal("后台让路时不得执行来源查询")
-	}
-	if err := m.acquireUsageGate(context.Background()); err != nil {
-		t.Fatalf("后台让路后闸门必须保持可用: %v", err)
-	}
-	m.releaseUsageGate()
 }
 
 func TestUsageProfilesSlowSourceDoesNotHoldLocalFactsMutex(t *testing.T) {

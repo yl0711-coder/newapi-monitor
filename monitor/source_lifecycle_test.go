@@ -240,6 +240,21 @@ func TestReadyCustomerHealthUsesDurableTodayCursorAndCurrentTarget(t *testing.T)
 	}
 }
 
+func TestLogChainOnlyOnDemandEpochHasNoSourceWorker(t *testing.T) {
+	m := &Monitor{cfg: Settings{LogChainOnlySource: true, LogChainOnDemandOnly: true}}
+	for _, query := range sourcePreflightQueriesForSettings(m.cfg) {
+		if strings.Contains(query, "FROM channels") || !strings.Contains(query, "WHERE 1=0") {
+			t.Fatalf("on-demand health check reads business data or channels: %s", query)
+		}
+	}
+	ctx, cancel, group := newSourceEpoch(context.Background())
+	defer cancel()
+	m.startSourceEpoch(ctx, group)
+	if finished, _ := group.SealAndWait(time.Second); !finished {
+		t.Fatal("pure on-demand epoch started a periodic source worker")
+	}
+}
+
 func TestReadyIndependentCustomerHealthHistorySeparatesRequestsAndFRT(t *testing.T) {
 	m := newStabilityTestMonitor(t)
 	defer m.Close()
@@ -865,9 +880,9 @@ func TestLogChainOnlyChannelSyncRefreshesAuthoritativeSnapshot(t *testing.T) {
 	m.cfg.logChainChannelSyncInterval = 20 * time.Millisecond
 	m.sourceLifecycleInitialized.Store(true)
 	m.setSourceState(sourceStateReady)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); m.startLogChainChannelSync(ctx) }()
+	ctx, cancel, group := newSourceEpoch(context.Background())
+	defer cancel()
+	m.startSourceEpoch(ctx, group)
 	waitSnap := func(want string, deleted bool) {
 		t.Helper()
 		deadline := time.Now().Add(2 * time.Second)
@@ -886,14 +901,19 @@ func TestLogChainOnlyChannelSyncRefreshesAuthoritativeSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSnap("route-new", false)
+	if _, err := prod.Exec(`INSERT INTO channels VALUES (44,'new-domain',1,1,'default','gpt-5','https://api.example.net/v1')`); err != nil {
+		t.Fatal(err)
+	}
+	lifecycleEventually(t, 2*time.Second, func() bool {
+		ids, truncated, err := m.resolveDomainChannelIDs(ctx, "example.net")
+		return err == nil && !truncated && len(ids) == 1 && ids[0] == 44
+	}, "ordinary diagnosis did not pick up the new channel by domain with governance disabled")
 	if _, err := prod.Exec(`DELETE FROM channels WHERE id=43`); err != nil {
 		t.Fatal(err)
 	}
 	waitSnap("route-new", true)
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
+	if drained, _ := group.SealAndWait(time.Second); !drained {
 		t.Fatal("channel-only worker did not stop after cancellation")
 	}
 }

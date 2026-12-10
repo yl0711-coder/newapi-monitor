@@ -29,6 +29,47 @@ func repeatRows(n int, r LogChainRow) []LogChainRow {
 	return out
 }
 
+func TestLogChainPrimaryReasonUsesSharedProtocolLabels(t *testing.T) {
+	cases := []struct {
+		tag  string
+		want string
+	}{
+		{"response_failed", "流内失败"},
+		{"protocol_failed", "流内失败"},
+		{"response_incomplete", "响应未完成"},
+		{"protocol_incomplete", "响应未完成"},
+		{"refusal", "模型拒绝"},
+		{"model_refusal", "模型拒绝"},
+		{"incomplete_output_limit", "正常输出上限"},
+	}
+	for _, tc := range cases {
+		row := LogChainRow{Type: 2, AnomalyTags: []string{tc.tag}}
+		if got := logChainPrimaryReason(row); got != tc.want {
+			t.Errorf("tag %q: got %q, want %q", tc.tag, got, tc.want)
+		}
+	}
+}
+
+func TestLogChainPrimaryReasonUsesUnifiedQuotaReason(t *testing.T) {
+	cases := []struct {
+		code, reason string
+	}{
+		{"insufficient_user_quota", "上游报告我方账号额度不足"},
+		{"account_quota_exceeded", "上游报告我方账号额度超限"},
+		{"insufficient_balance", "上游账号余额不足"},
+	}
+	for _, tc := range cases {
+		row := LogChainRow{Type: 5, UpstreamErrorCode: tc.code,
+			FaultEvidence: &logChainFaultEvidence{FaultClass: "auth_quota_account", ErrorCode: tc.code, Reason: tc.reason}}
+		if got := logChainPrimaryReason(row); got != tc.reason {
+			t.Errorf("code %q: got %q, want unified reason %q", tc.code, got, tc.reason)
+		}
+		if strings.Contains(logChainPrimaryReason(row), tc.code) {
+			t.Errorf("code %q leaked into radius reason", tc.code)
+		}
+	}
+}
+
 // TestLogChainRadiusLongTailChannelIsNotJudged ★ 本文件最要紧的一条 ★
 //
 // 长尾渠道：错误全集中在一个渠道，但该渠道只有一个客户在用。

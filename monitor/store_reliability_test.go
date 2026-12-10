@@ -513,6 +513,16 @@ func TestManualStoreBackupIsAsyncSingleFlightAndKeepsStoresReadable(t *testing.T
 	t.Setenv("MONITOR_STABILITY_ENABLED", "false")
 	t.Setenv("MONITOR_INFRA_ENABLED", "false")
 	restoreSettings := LoadSettings()
+	// Restore onto a new volume follows the normal offline migration gate.
+	// Pin the actual restored pair and certify both closed files before boot.
+	if _, err := PrepareCompressedMigrationSnapshot(t.Context(), restoredMainPath, restoredFactsPath, auditBackupDir, restoredMainPath, restoredFactsPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, restored := range []string{restoredMainPath, restoredFactsPath} {
+		if err := VerifyStoreIntegrityForMaintenance(t.Context(), restored); err != nil {
+			t.Fatal(err)
+		}
+	}
 	activated, err := New(restoreSettings)
 	if err != nil {
 		t.Fatalf("完整 READY 备份集无法通过启动前激活: %v", err)

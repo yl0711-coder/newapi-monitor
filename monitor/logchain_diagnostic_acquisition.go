@@ -6,14 +6,35 @@ import (
 	"strings"
 )
 
-var logChainDiagnosticStreamEnd = regexp.MustCompile(`^stream ended:\s*reason=[a-z_]+\s+end_error=("(?:\\.|[^"\\])*")(?:,|$)`)
+var logChainDiagnosticStreamEnd = regexp.MustCompile(`^stream ended:\s*reason=([a-z_]+)\s+end_error=("(?:\\.|[^"\\])*")(?:,|$)`)
 
 // The same stream error can appear in its end event and in the subsequent
 // consumption record. A timestamp/log prefix or an empty JSON wrapper is not
 // another attempt. Distinct response bodies/codes and explicit retry IDs still
 // retain their original isolation checks.
 func logChainDiagnosticAttemptError(e LogChainDiagnosticError) string {
-	text := strings.TrimSpace(e.Message)
+	text := logChainDiagnosticAttemptText(e.Message)
+	if match := logChainDiagnosticStreamEnd.FindStringSubmatch(text); len(match) == 3 {
+		if inner, err := strconv.Unquote(match[2]); err == nil {
+			if match[1] == "done" && strings.TrimSpace(inner) == "" && e.Code == "" && e.Type == "" && e.Status < 400 && e.PayloadStatus == 0 && e.Param == "" {
+				return ""
+			}
+			if e.Code == "" && e.Type == "" && e.Status == 0 && e.PayloadStatus == 0 && e.Param == "" {
+				return strings.TrimSpace(inner)
+			}
+		}
+	}
+	if e.Code != "" || e.Type != "" || e.Status != 0 || e.PayloadStatus != 0 || e.Param != "" {
+		return text + "\x00" + e.Code + "\x00" + e.Type + "\x00" + e.Param + "\x00" + strconv.Itoa(e.Status) + "\x00" + strconv.Itoa(e.PayloadStatus)
+	}
+	if strings.HasPrefix(text, "record consume log:") && strings.HasSuffix(text, "params=") {
+		return ""
+	}
+	return text
+}
+
+func logChainDiagnosticAttemptText(message string) string {
+	text := strings.TrimSpace(message)
 	if match := cwNewAPIPipeContext.FindStringSubmatch(text); len(match) == 2 {
 		parts := strings.SplitN(match[1], "|", 5)
 		for len(parts) > 1 {
@@ -24,17 +45,6 @@ func logChainDiagnosticAttemptError(e LogChainDiagnosticError) string {
 			parts = parts[1:]
 		}
 		text = strings.TrimSpace(strings.Join(parts, "|"))
-	}
-	if e.Code != "" || e.Type != "" || e.Status != 0 || e.Param != "" {
-		return text + "\x00" + e.Code + "\x00" + e.Type + "\x00" + e.Param + "\x00" + strconv.Itoa(e.Status)
-	}
-	if strings.HasPrefix(text, "record consume log:") && strings.HasSuffix(text, "params=") {
-		return "" // Only the wrapper; nested structured errors are separate entries.
-	}
-	if match := logChainDiagnosticStreamEnd.FindStringSubmatch(text); len(match) == 2 {
-		if inner, err := strconv.Unquote(match[1]); err == nil {
-			return strings.TrimSpace(inner)
-		}
 	}
 	return text
 }
@@ -75,10 +85,27 @@ func logChainDeliveryDiagnostic(r LogChainRow, fault logChainFault) *LogChainDia
 
 // Source status is a statement about this bounded lookup, not about all logs
 // in production. Empty or rejected retry identities must never erase a cause.
-func logChainDiagnosticAcquisitionResult(r *LogChainRow, evidence []cloudWatchStructuredEvidence, statuses []logChainCloudWatchSourceStatus, ref string) {
+func logChainDiagnosticAcquisitionResult(r *LogChainRow, evidence []cloudWatchStructuredEvidence, statuses []logChainCloudWatchSourceStatus, ref, keyID string, requestRows int) {
 	if r.Diagnosis == nil {
 		return
 	}
+	facts := r.diagnosticSourceFacts
+	if facts == nil {
+		facts = logChainRowDiagnosticFacts(*r)
+	}
+	for _, s := range statuses {
+		if !s.Partial && !s.Truncated && s.ParseFailed == 0 {
+			continue
+		}
+		if r.ProtocolFacts == nil {
+			r.ProtocolFacts = &LogChainProtocolFacts{}
+		}
+		r.ProtocolFacts.Partial = r.ProtocolFacts.Partial || s.Partial
+		r.ProtocolFacts.QueryTruncated = r.ProtocolFacts.QueryTruncated || s.Truncated
+		r.ProtocolFacts.SourceParseIncomplete = r.ProtocolFacts.SourceParseIncomplete || s.ParseFailed > 0
+	}
+	// A policy can be consulted for several missing fields on this row.
+	var policies map[int]*LogChainDiagnosticFacts
 	for i := range r.Diagnosis.Missing {
 		gap := &r.Diagnosis.Missing[i]
 		gap.Sources = logChainDiagnosticFieldSources(gap.Field)
@@ -87,22 +114,54 @@ func logChainDiagnosticAcquisitionResult(r *LogChainRow, evidence []cloudWatchSt
 		priority := 0
 		for _, source := range gap.Sources {
 			for _, s := range statuses {
-				if s.Source != source || s.Status == "skipped" {
+				if s.Source != source {
+					continue
+				}
+				if s.Status == "skipped" && !s.Partial {
 					continue
 				}
 				state, rank := "source_query_"+s.Status, 3
 				switch s.Status {
 				case "found", "empty":
 					state, rank = "no_exact_request_evidence", 1
-					for _, e := range evidence {
+					for j, e := range evidence {
 						if e.Source == source && e.EvidenceLevel == "exact" && e.OneAPIIDHMAC == ref {
-							state = "not_recorded_in_queried_evidence"
-							break
+							if !logChainDiagnosticEvidenceBound(*r, facts, e, evidence, ref, keyID, requestRows, investigationSourceComplete(s)) {
+								if rank < 3 {
+									state, rank = "identity_or_attempt_not_proven", 2
+								}
+								continue
+							}
+							if rank < 2 {
+								state = "not_recorded_in_queried_evidence"
+							}
+							d := e.Diagnostic
+							if d != nil && len(d.Attempts) > 0 {
+								if policies == nil {
+									policies = make(map[int]*LogChainDiagnosticFacts)
+								}
+								if _, ok := policies[j]; !ok {
+									row := *r
+									row.DiagnosticFacts = facts
+									policies[j] = logChainBoundAttemptObservation(row, e)
+								}
+								d = policies[j]
+							}
+							if d != nil && (d.Truncated || d.value("error_truncated") == "true") {
+								state, rank = "source_payload_truncated", 3
+							}
+							if d != nil && d.ParseFailed {
+								state, rank = "source_parse_incomplete", 3
+							}
 						}
 					}
 				}
 				if s.Truncated {
 					state, rank = "source_query_truncated", 3
+				} else if s.ParseFailed > 0 {
+					state, rank = "source_parse_incomplete", 3
+				} else if s.Partial && (s.Status == "found" || s.Status == "empty" || s.Status == "skipped") {
+					state, rank = "source_query_incomplete", 3
 				}
 				gap.SourceResults[source] = state
 				if rank >= priority {
@@ -110,16 +169,53 @@ func logChainDiagnosticAcquisitionResult(r *LogChainRow, evidence []cloudWatchSt
 				}
 			}
 		}
-		for _, e := range evidence {
-			if e.OneAPIIDHMAC != ref || e.Diagnostic == nil {
-				continue
-			}
-			if e.Diagnostic.value(gap.Field) != "" || gap.Field == "upstream_request_id" && e.Diagnostic.hasUpstreamIdentity() {
-				gap.Status = "identity_or_attempt_not_proven"
-				gap.SourceResults[e.Source] = gap.Status
-			}
+	}
+}
+
+type logChainRootRows struct {
+	count            int
+	userID           int64
+	customerConflict bool
+}
+
+func logChainIndexRoots(rows []LogChainRow) map[string]logChainRootRows {
+	roots := make(map[string]logChainRootRows, len(rows))
+	for _, row := range rows {
+		info := roots[row.RequestID]
+		info.count++
+		if row.UserID > 0 {
+			info.customerConflict = info.customerConflict || info.userID > 0 && info.userID != row.UserID
+			info.userID = row.UserID
+		}
+		roots[row.RequestID] = info
+	}
+	return roots
+}
+
+func logChainRecordRootIngress(f *LogChainDiagnosticFacts, status, newAPI int, at int64) {
+	for _, item := range []struct {
+		field, source string
+		status        int
+	}{{"root_edge_http_status", "nginx.status", status}, {"root_newapi_http_status", "nginx.upstream_status", newAPI}} {
+		if item.status >= 100 && item.status <= 599 {
+			f.put(item.field, strconv.Itoa(item.status), item.source, at, "request")
 		}
 	}
+}
+
+// The local access-log schema has no NewAPI attempt identity.
+func logChainAttachRootIngress(r *LogChainRow, e NginxRequestEvidence, mode string) {
+	if mode != "verified" {
+		return
+	}
+	f := logChainRowDiagnosticFacts(*r)
+	newAPI := 0
+	if e.UpstreamAttempts <= 1 {
+		newAPI = e.UpstreamStatus
+	}
+	logChainRecordRootIngress(f, e.Status, newAPI, e.EventMS/1000)
+	r.DiagnosticFacts = f
+	r.ProtocolFacts = logChainProtocolFactsFromDiagnostic(f)
 }
 
 func logChainApplyDiagnosticEntry(r *LogChainRow, f *LogChainDiagnosticFacts, e cloudWatchStructuredEvidence) {
@@ -130,19 +226,23 @@ func logChainApplyDiagnosticEntry(r *LogChainRow, f *LogChainDiagnosticFacts, e 
 	status := ""
 	if e.Status != nil {
 		status = "nginx=" + strconv.Itoa(*e.Status)
+		f.put("edge_http_status", strconv.Itoa(*e.Status), "cloudwatch:nginx.attempt.status", e.EventMS/1000, "request")
 	}
 	if len(e.UpstreamStatuses) == 1 {
 		status += ";newapi=" + strconv.Itoa(e.UpstreamStatuses[0])
+		f.put("newapi_http_status", strconv.Itoa(e.UpstreamStatuses[0]), "cloudwatch:nginx.attempt.upstream_status", e.EventMS/1000, "request")
 	}
 	if status != "" {
 		f.put("entry_layer_statuses", status, "cloudwatch:nginx", e.EventMS/1000, "request")
-		f.put("layer_statuses", status, "cloudwatch:nginx", e.EventMS/1000, "request")
 	}
-	if e.Status == nil {
-		return
+	if e.Status != nil {
+		r.EdgeEvidence, r.EdgeEvidenceVerified = logChainNginxEventEdge(e, r.EdgeEvidence), true
 	}
+}
+
+func logChainNginxEventEdge(e cloudWatchStructuredEvidence, old *LogChainEdgeEvidence) *LogChainEdgeEvidence {
 	edge := &LogChainEdgeEvidence{EventMS: e.EventMS, Route: e.Route, Status: *e.Status, RequestLength: e.RequestLength, Completion: e.Completion}
-	if old := r.EdgeEvidence; r.EdgeEvidenceVerified && old != nil && old.EventMS == e.EventMS && old.Route == e.Route && old.Status == *e.Status {
+	if old != nil && old.EventMS == e.EventMS && old.Route == e.Route && old.Status == *e.Status {
 		copy := *old
 		edge = &copy
 		if e.RequestLength != nil {
@@ -165,5 +265,5 @@ func logChainApplyDiagnosticEntry(r *LogChainRow, f *LogChainDiagnosticFacts, e 
 		edge.UpstreamAttempts = 1
 		edge.UpstreamPresent = true
 	}
-	r.EdgeEvidence, r.EdgeEvidenceVerified = edge, true
+	return edge
 }

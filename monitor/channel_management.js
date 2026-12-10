@@ -412,7 +412,7 @@ function channelGroupRows(domain,group){
     const conflict=!!f.upstream_conflict;
     const gap=!conflict&&f.site_configured&&f.upstream_configured?multiplierGap(f.multiplier_gap):'—';
     return `<div class="cm-group-channel-row">
-      <div class="cm-channel-name"><b>#${channel.id} ${esc(channel.name)}</b>${economicsChannelLine(domain,channel.id)}</div>
+      <div class="cm-channel-name"><b>#${channel.id} ${esc(channel.name)}</b><small data-tm-channel="${esc(channel.id)}"></small>${economicsChannelLine(domain,channel.id)}</div>
       <div class="cm-group-rate"><b>${conflict?'配置冲突':formatMultiplier(f.upstream_effective_multiplier)}</b></div>
       <div class="cm-group-gap"><b>${gap}</b></div>
       <div class="cm-group-models"><b>${nfmt(channel.model_count)} 个模型</b></div>
@@ -1981,6 +1981,7 @@ function render(){
     summary.removeAttribute('aria-busy')}
   $('cmBody').innerHTML=`<section class="cm-list-head"><div><h3>渠道列表</h3><p>共 ${nfmt(domains.length)} 个归并项 · ${esc(domainSortDescription())}，展开后直接查看服务分组及实际渠道。</p></div><div class="cm-fresh"><small>数据截至 ${esc(shortDateTime(cm.report.meta.data_until))}</small></div></section>
   ${domainSections(domains,filteredUsage,filtered,costBases)}`;
+  window.tokenMeterRiskLabels?.($('cmBody'),Number(cm.report.meta.from_ts),Math.min(Number(cm.report.meta.to_ts),Number(cm.report.meta.data_until)));
 }
 
 document.addEventListener('DOMContentLoaded',()=>{if($('tab-channels')&&!cm.inited)init()});

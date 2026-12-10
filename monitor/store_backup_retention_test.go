@@ -24,7 +24,7 @@ func retentionFixture(t *testing.T, dir string, stamp time.Time) string {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	file, err := storeBackupFile(path)
+	file, err := storeBackupFile(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestBackupRetentionPreservesForeignFilesAndPairedMembers(t *testing.T) {
 	if err := os.WriteFile(factsPath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	m.Facts, err = storeBackupFile(factsPath)
+	m.Facts, err = storeBackupFile(t.Context(), factsPath)
 	if err != nil {
 		t.Fatal(err)
 	}

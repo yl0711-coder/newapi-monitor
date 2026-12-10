@@ -14,6 +14,7 @@ ARG RUNTIME_IMAGE=alpine:3.23
 # 因此 golang:1.26.11（Debian 基）编出的二进制同样能在 alpine 运行层跑。
 # 构建工具链必须为 1.26.11，与产物元数据和镜像标签一致。
 ARG BUILDER_IMAGE=golang:1.26.11-alpine3.23
+ARG ARTIFACT_STAGE=builder
 
 # ---- 构建阶段 ----
 FROM ${BUILDER_IMAGE} AS builder
@@ -38,6 +39,14 @@ RUN test "$(go env GOVERSION)" = "go1.26.11" && CGO_ENABLED=0 GOOS=linux go buil
 RUN test -n "$SOURCE_MANIFEST_SHA256" \
     && CGO_ENABLED=0 GOOS=linux go run ./cmd/buildmanifest -out /buildinfo -binary /app \
       -revision "$VCS_REF" -version "$IMAGE_VERSION" -expect "$SOURCE_MANIFEST_SHA256"
+
+# Offline packaging may consume the exact, independently verified build and
+# buildmanifest produced on the permitted build disk. The default still builds
+# from source above. Both routes use the same clean runtime and image metadata.
+FROM scratch AS prebuilt
+COPY artifacts/monitor /app
+COPY artifacts/buildinfo/ /buildinfo/
+FROM ${ARTIFACT_STAGE} AS artifacts
 
 # ---- 运行阶段(最小镜像)----
 FROM ${RUNTIME_IMAGE} AS runtime
@@ -67,8 +76,12 @@ LABEL org.opencontainers.image.version="$IMAGE_VERSION"
 LABEL org.opencontainers.image.source-manifest-sha256="$SOURCE_MANIFEST_SHA256"
 LABEL org.opencontainers.image.go-version="go1.26.11"
 WORKDIR /app
-COPY --from=builder --chmod=0555 /app /app/monitor
-COPY --from=builder --chmod=0444 /buildinfo/source-manifest.json /buildinfo/build-info.json /app/buildinfo/
+COPY --from=artifacts --chmod=0555 /app /app/monitor
+COPY --from=artifacts --chmod=0444 /buildinfo/source-manifest.json /buildinfo/build-info.json /app/buildinfo/
+RUN test -n "$SOURCE_MANIFEST_SHA256" \
+    && test "$(sha256sum /app/buildinfo/source-manifest.json | cut -d' ' -f1)" = "$SOURCE_MANIFEST_SHA256" \
+    && grep -F "\"revision\": \"$VCS_REF\"" /app/buildinfo/build-info.json \
+    && grep -F "\"version\": \"$IMAGE_VERSION\"" /app/buildinfo/build-info.json
 # 运行用户只需要写 /data、独立备份卷 /backup 和短期证据卷 /evidence。二进制与 /app 保持 root 所有且只读，
 # 避免应用进程被利用后直接改写自身可执行文件并跨重启留驻。
 USER app
@@ -78,3 +91,8 @@ ENV MONITOR_ADDR=:8090 \
 EXPOSE 8090
 VOLUME ["/data", "/backup", "/evidence"]
 ENTRYPOINT ["/app/monitor"]
+# Go handles SIGTERM through its shutdown context.  The runtime base image
+# inherits nginx's SIGQUIT default, which produces a runtime stack dump and
+# can force Docker to kill the process before SQLite clean-shutdown markers
+# are written.
+STOPSIGNAL SIGTERM

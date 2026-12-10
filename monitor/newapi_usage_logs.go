@@ -209,7 +209,10 @@ func buildUsageLogWhere(f usageLogFilter, scope usageLogWhereScope, mysqlJSON ..
 
 // usageLogItem mirrors the JSON shape of a new-api log row.
 type usageLogItem struct {
-	ID                int64  `json:"id"`
+	ID int64 `json:"id"`
+	// Legacy list callers use id as a number. Browsers use the exact decimal
+	// key for details and the next-page cursor when it exceeds Number precision.
+	IDText            string `json:"id_text,omitempty"`
 	UserID            int64  `json:"user_id"`
 	CreatedAt         int64  `json:"created_at"`
 	Type              int    `json:"type"`
@@ -255,6 +258,9 @@ func scanUsageLogRowsAndTotal(rows *sql.Rows, total *int64) ([]usageLogItem, err
 		}
 		if err := rows.Scan(values...); err != nil {
 			return nil, err
+		}
+		if it.ID > (1<<53)-1 {
+			it.IDText = strconv.FormatInt(it.ID, 10)
 		}
 		it.IsStream = usageLogTruthy(stream)
 		it.Other = projectUsageLogOtherForRoot(it.Other)
@@ -363,7 +369,47 @@ func fillUsageLogChannelNames(ctx context.Context, db usageLogsQuerier, items []
 // usageLogsGate bounds concurrent replica queries from this page only.
 func (m *Monitor) acquireUsageLogsGate(ctx context.Context) (func(), error) {
 	m.initUsageLogsGates()
-	return acquireUsageLogsSlot(ctx, m.usageLogsGate)
+	return m.acquireUsageSourceLane(ctx, m.usageLogsGate, &m.usageLogsMetrics)
+}
+
+const logChainGateCapacity = 1
+
+func (m *Monitor) initLogChainGate() {
+	m.logChainGateOnce.Do(func() {
+		m.logChainGate = make(chan struct{}, logChainGateCapacity)
+	})
+}
+
+// acquireLogChainGate gives customer troubleshooting its own admission lane.
+// It still consumes the shared source budget so usage logs and troubleshooting
+// cannot exceed the replica-wide concurrency limit together.
+func (m *Monitor) acquireLogChainGate(ctx context.Context) (func(), error) {
+	m.initLogChainGate()
+	// Count the interactive request only while it waits for admission.
+	m.usageInteractiveWaiters.Add(1)
+	defer m.usageInteractiveWaiters.Add(-1)
+	return m.acquireUsageSourceLane(ctx, m.logChainGate, &m.logChainMetrics)
+}
+
+func (m *Monitor) acquireUsageSourceLane(ctx context.Context, lane chan struct{}, metrics *usageQueryLaneMetrics) (func(), error) {
+	started := time.Now()
+	releaseLane, err := acquireUsageLogsSlot(ctx, lane)
+	if err != nil {
+		recordUsageLaneFailed(metrics, started)
+		return nil, err
+	}
+	releaseBudget, err := m.acquireUsageSourceBudget(ctx)
+	if err != nil {
+		releaseLane()
+		recordUsageLaneFailed(metrics, started)
+		return nil, err
+	}
+	recordUsageLaneAcquired(metrics, started)
+	return func() {
+		recordUsageLaneReleased(metrics)
+		releaseBudget()
+		releaseLane()
+	}, nil
 }
 
 func (m *Monitor) initUsageLogsGates() {
@@ -400,9 +446,17 @@ func usageLogsFail(c *gin.Context, err error) {
 }
 
 func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQuerier, func(), bool) {
-	if m.prodDB == nil {
-		usageLogsFail(c, errUsageLogsSourceUnavailable)
+	db, release, err := m.openUsageLogsSource(c, background)
+	if err != nil {
+		usageLogsFail(c, err)
 		return nil, nil, false
+	}
+	return db, release, true
+}
+
+func (m *Monitor) openUsageLogsSource(c *gin.Context, background bool) (usageLogsQuerier, func(), error) {
+	if m.prodDB == nil {
+		return nil, nil, errUsageLogsSourceUnavailable
 	}
 	// One deadline includes admission, connection-pool wait and all SQL.
 	ctx, cancel := context.WithTimeout(c.Request.Context(), usageLogsQueryTimeout)
@@ -416,19 +470,23 @@ func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQue
 		backgroundRelease, err = acquireUsageLogsSlot(ctx, m.usageLogsBackgroundGate)
 		usageLogsObserve("heavy_gate_wait", started, filter)
 		if err != nil {
-			usageLogsFail(c, usageLogsQueryErr(ctx, err))
+			err = usageLogsQueryErr(ctx, err)
 			cancel()
-			return nil, nil, false
+			return nil, nil, err
 		}
+	}
+	if !background {
+		m.usageInteractiveWaiters.Add(1)
+		defer m.usageInteractiveWaiters.Add(-1)
 	}
 	gateStarted := time.Now()
 	release, err := m.acquireUsageLogsGate(ctx)
 	usageLogsObserve("query_gate_wait", gateStarted, filter)
 	if err != nil {
 		backgroundRelease()
-		usageLogsFail(c, usageLogsQueryErr(ctx, err))
+		err = usageLogsQueryErr(ctx, err)
 		cancel()
-		return nil, nil, false
+		return nil, nil, err
 	}
 	poolStarted := time.Now()
 	conn, err := m.prodDB.Conn(ctx)
@@ -436,9 +494,9 @@ func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQue
 	if err != nil {
 		release()
 		backgroundRelease()
-		usageLogsFail(c, fmt.Errorf("连接 new-api 只读从库失败: %w", usageLogsQueryErr(ctx, err)))
+		err = fmt.Errorf("连接 new-api 只读从库失败: %w", usageLogsQueryErr(ctx, err))
 		cancel()
-		return nil, nil, false
+		return nil, nil, err
 	}
 	threadID := m.usageLogsThreadID(ctx, conn)
 	done := func() {
@@ -452,11 +510,7 @@ func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQue
 		// handed back to other features. The replica statement keeps running
 		// regardless of the socket, so the thread id stays valid; the kill goes
 		// through its own one-connection pool (usageLogsKillPool).
-		kill := ctx.Err() != nil && threadID > 0
-		if kill {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-		_ = conn.Close()
+		kill := closeCanceledReplicaConnection(ctx, conn, threadID)
 		cancel()
 		if !kill {
 			release()
@@ -468,20 +522,35 @@ func (m *Monitor) usageLogsSource(c *gin.Context, background bool) (usageLogsQue
 		// the gate still bounds what runs on the replica.
 		m.usageLogsKillAsync(threadID, func() { release(); backgroundRelease() })
 	}
-	return conn, done, true
+	return conn, done, nil
+}
+
+// Discard a canceled pinned connection before it can return to the pool.
+// Its server-side statement may still need to be stopped on the same replica.
+func closeCanceledReplicaConnection(ctx context.Context, conn *sql.Conn, threadID int64) bool {
+	kill := ctx.Err() != nil && threadID > 0
+	if kill {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	_ = conn.Close()
+	return kill
 }
 
 func (m *Monitor) usageLogsKillAsync(threadID int64, releaseSlots func()) {
 	m.goGuarded("usage_logs_kill", func() {
 		defer releaseSlots()
-		killCtx, killCancel := context.WithTimeout(context.Background(), usageLogsKillTimeout)
-		defer killCancel()
-		// 1094 (unknown thread): the statement already ended on its own.
-		var killErr *mysqlDriver.MySQLError
-		if err := m.usageLogsKill(killCtx, threadID); err != nil && !(errors.As(err, &killErr) && killErr.Number == 1094) {
-			slog.Warn("使用日志取消后终止从库查询失败", "err", err)
-		}
+		m.killCanceledReplicaQuery(threadID)
 	})
+}
+
+func (m *Monitor) killCanceledReplicaQuery(threadID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), usageLogsKillTimeout)
+	defer cancel()
+	// 1094 (unknown thread): the statement already ended on its own.
+	var killErr *mysqlDriver.MySQLError
+	if err := m.usageLogsKill(ctx, threadID); err != nil && !(errors.As(err, &killErr) && killErr.Number == 1094) {
+		slog.Warn("请求取消后终止从库查询失败", "err", err)
+	}
 }
 
 // usageLogsThreadID returns the replica thread id of conn, or 0 when it is
@@ -606,6 +675,67 @@ func usageLogsPageSQL(where *usageLogWhere, source string, page, size int, curso
 	return usageLogsSelect + usageLogColumns + ", page.page_matches FROM logs JOIN (" +
 		"SELECT page_id, COUNT(*) OVER() AS page_matches FROM (SELECT id AS page_id, created_at AS page_created_at FROM " + source + pageWhere.sql() +
 		" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?) lookahead ORDER BY page_created_at DESC, page_id DESC LIMIT ?) page ON logs.id = page.page_id ORDER BY created_at DESC, id DESC", append(args, size+1, offset, size)
+}
+
+// GET /usage-logs/detail resolves a Token observation against the configured replica.
+func (m *Monitor) serveUsageLogDetail(c *gin.Context) {
+	epoch, rawID := c.Query("source_epoch"), c.Query("log_id")
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if epoch == "" || err != nil || id <= 0 || strconv.FormatInt(id, 10) != rawID {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供数据来源和有效的消费日志 ID"})
+		return
+	}
+	if epoch != m.cfg.UsageFactsHistorySourceEpoch {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "该笔消费的数据来源与当前使用日志从库不匹配"})
+		return
+	}
+	db, release, err := m.openUsageLogsSource(c, false)
+	var items []usageLogItem
+	if err == nil {
+		defer release()
+		items, err = readUsageLogByID(c.Request.Context(), db, id)
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			c.Status(statusClientClosedRequest)
+			return
+		}
+		message := "只读从库暂时无法读取这笔消费日志，请稍后重试"
+		if errors.Is(err, errUsageLogsBusy) {
+			message = errUsageLogsBusy.Error()
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": message})
+		return
+	}
+	if len(items) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "未找到这笔消费日志，记录可能已清理"})
+		return
+	}
+	// Keep the existing list wire format; this lookup always carries a decimal string.
+	item := items[0]
+	item.IDText = "" // The detail's id is already a string.
+	detail := struct {
+		usageLogItem
+		ID          string `json:"id"`
+		SourceEpoch string `json:"source_epoch"`
+	}{item, strconv.FormatInt(item.ID, 10), epoch}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": detail})
+}
+
+func readUsageLogByID(ctx context.Context, db usageLogsQuerier, id int64) ([]usageLogItem, error) {
+	rows, err := db.QueryContext(ctx, usageLogsSelect+usageLogColumns+" FROM logs WHERE id = ? AND type = 2 LIMIT 1", id)
+	if err != nil {
+		return nil, err
+	}
+	items, err := scanUsageLogRows(rows)
+	closeErr := rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return items, fillUsageLogChannelNames(ctx, db, items, make(map[int64]string))
 }
 
 // GET /usage-logs/list

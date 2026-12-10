@@ -77,7 +77,7 @@ func TestCustomerHealthProjectionFixedWindow(t *testing.T) {
 	}
 	oldCols, old := read(sampleWindowUserSQL())
 	cols, got := read(sampleCustomerHealthWindowSQL())
-	if len(oldCols) != 43 || len(cols) != 24 || len(old) != len(got) {
+	if len(oldCols) != 44 || len(cols) != 25 || len(old) != len(got) {
 		t.Fatal(len(oldCols), len(cols), len(old), len(got))
 	}
 	for i, row := range got {
@@ -112,7 +112,7 @@ func TestCustomerHealthProjectionFixedWindow(t *testing.T) {
 		}
 	}
 	if dir := os.Getenv("CUSTOMER_HEALTH_AUDIT_SQL_DIR"); dir != "" {
-		for file, q := range map[string]string{"customer-health-43.sql": sampleWindowUserSQL(), "customer-health-24.sql": sampleCustomerHealthWindowSQL()} {
+		for file, q := range map[string]string{"customer-health-44.sql": sampleWindowUserSQL(), "customer-health-25.sql": sampleCustomerHealthWindowSQL()} {
 			if err := os.WriteFile(filepath.Join(dir, file), []byte(q), 0600); err != nil {
 				t.Fatal(err)
 			}

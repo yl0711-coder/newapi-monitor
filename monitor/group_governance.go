@@ -1065,6 +1065,7 @@ func (m *Monitor) loadGroupGovernanceReport(ctx context.Context) (groupGovernanc
 }
 
 func (m *Monitor) serveGroupGovernanceReport(c *gin.Context) {
+	started := time.Now()
 	// This report includes all configured idle models and expanded evidence.
 	// Keep large local snapshots out of the reverse proxy's small temp volume.
 	c.Header("Cache-Control", "private, no-store")
@@ -1072,20 +1073,29 @@ func (m *Monitor) serveGroupGovernanceReport(c *gin.Context) {
 	c.Header("Vary", "Accept-Encoding")
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
+	readStarted := time.Now()
 	report, err := m.loadGroupGovernanceReport(ctx)
 	if err != nil {
+		if abortCanceledUsageRequest(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取分组治理本地快照失败"})
 		return
 	}
 	if !groupGovernanceAcceptsGzip(c.GetHeader("Accept-Encoding")) {
+		writeReportServerTiming(c, time.Since(started), reportStageTiming{Name: "sql", Duration: time.Since(readStarted)})
 		c.JSON(http.StatusOK, report)
 		return
 	}
+	readDuration := time.Since(readStarted)
+	encodeStarted := time.Now()
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成分组治理快照失败"})
 		return
 	}
+	encodeDuration := time.Since(encodeStarted)
+	compressStarted := time.Now()
 	var compressed bytes.Buffer
 	w, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
 	if _, err = w.Write(encoded); err == nil {
@@ -1095,7 +1105,9 @@ func (m *Monitor) serveGroupGovernanceReport(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "生成分组治理快照失败"})
 		return
 	}
+	compressDuration := time.Since(compressStarted)
 	c.Header("Content-Encoding", "gzip")
+	writeReportServerTiming(c, time.Since(started), reportStageTiming{Name: "sql", Duration: readDuration}, reportStageTiming{Name: "encode", Duration: encodeDuration}, reportStageTiming{Name: "compress", Duration: compressDuration})
 	c.Data(http.StatusOK, "application/json; charset=utf-8", compressed.Bytes())
 }
 

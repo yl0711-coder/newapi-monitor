@@ -9,7 +9,13 @@ import (
 func backgroundSourceCriticalWaitersForTest(m *Monitor) int {
 	m.backgroundSourceScheduleMu.Lock()
 	defer m.backgroundSourceScheduleMu.Unlock()
-	return m.backgroundSourceCriticalWaiters
+	n := 0
+	for _, w := range m.sourceAdmissionWaiters {
+		if w.slots&sourceBackgroundSlot != 0 && w.priority == backgroundSourceCritical {
+			n++
+		}
+	}
+	return n
 }
 
 // The minute sampler (critical) must get the slot before any number of

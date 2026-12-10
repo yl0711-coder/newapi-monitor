@@ -175,6 +175,9 @@ func (m *Monitor) runGroupGovernanceRealtime(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if err := m.rebuildGroupGovernanceErrorMinute(ctx, time.Now().Unix()); err != nil && ctx.Err() == nil {
+				slog.Warn("分组治理错误规则分钟重建延期")
+			}
 			if err := m.syncGroupGovernanceRealtime(ctx, time.Now()); err != nil && ctx.Err() == nil {
 				slog.Warn("分组治理近期指标延期", "err", err)
 				// Preserve the last publication and its real data cutoff.
@@ -392,9 +395,34 @@ func (m *Monitor) loadGroupGovernanceRealtime(ctx context.Context) (*ggRealtimeR
 	if err := json.Unmarshal(state.Report, &report); err != nil {
 		return nil, err
 	}
+	if report.Policy.ErrorVersion != groupGovernanceErrorVersion {
+		// Both publication formats can retain old actions and conflict totals,
+		// including reports without any channel rows. Keep their actual cutoff.
+		return &ggRealtimeReport{Status: "pending", Through: report.Through, GeneratedAt: report.GeneratedAt, Policy: groupGovernancePolicy(),
+			Note: "错误归责规则已更新，等待后台按同窗证据重新发布渠道指标", Channels: []ggChannelMetrics{}, Actions: []ggAction{}}, nil
+	}
 	if report.Version != groupGovernancePolicy().Version {
 		report.Status = "deferred"
 		report.Note = "统计窗口规则已升级，等待后台按渠道重新计算；保留已有指标及其原统计范围。"
+	}
+	if report.Policy.FRTRuleVersion != ggFRTRuleVersion {
+		report.Status = "deferred"
+		report.Note = "首字 P50 规则等待后台重新计算，当前保留此前的窗口和已确认错误。"
+		for i := range report.Channels {
+			c := &report.Channels[i]
+			c.SpeedState = "unknown"
+			c.SpeedMissing = []string{"首字 P50 规则等待本地分钟事实重新计算"}
+			for j := range c.Evidence {
+				e := &c.Evidence[j]
+				rules := e.Rules[:0]
+				for _, r := range e.Rules {
+					if !ggSpeedRule(r.ID) {
+						rules = append(rules, r)
+					}
+				}
+				e.Rules = rules
+			}
+		}
 	}
 	if report.Channels == nil {
 		// An older publication contains mixed model windows. Never relabel it

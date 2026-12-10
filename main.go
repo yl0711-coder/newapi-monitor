@@ -39,6 +39,12 @@ func main() {
 		err = runRestoreStoreBackupSetCommand(os.Args[2:], os.Stdout)
 	} else if len(os.Args) > 1 && os.Args[1] == "inspect-pre-migration-plan" {
 		err = runInspectPreMigrationPlanCommand(os.Args[2:], os.Stdout)
+	} else if len(os.Args) > 1 && os.Args[1] == "verify-store-integrity" {
+		err = runVerifyStoreIntegrityCommand(os.Args[2:], os.Stdout)
+	} else if len(os.Args) > 1 && os.Args[1] == "prepare-migration-recovery" {
+		err = runPrepareMigrationRecoveryCommand(os.Args[2:], os.Stdout)
+	} else if len(os.Args) > 1 && os.Args[1] == "vacuum-shared-store" {
+		err = runVacuumSharedStoreCommand(os.Args[2:], os.Stdout)
 	} else if len(os.Args) > 1 && os.Args[1] == "finance-backfill" {
 		_ = godotenv.Load()
 		err = runFinanceFactBackfillCommand(os.Args[2:], os.Stdout)
@@ -76,6 +82,9 @@ func run() error {
 		return err
 	}
 	m.StartupMark("monitor_new_rest")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var simpleGeneration *monitor.SimpleMonthlyGeneration
 	var generation *monthlydraft.Deployment
@@ -108,21 +117,9 @@ func run() error {
 	// 客户端「用量报表」:独立引擎+独立端口(配置了才起),上面零管理端路由——客户域名只指它
 	var portalSrv *http.Server
 	if s.PortalAddr != "" {
-		pr := gin.New()
-		pr.Use(gin.Logger(), gin.Recovery())
-		if err := pr.SetTrustedProxies(s.TrustedProxies); err != nil {
-			return fmt.Errorf("MONITOR_TRUSTED_PROXIES 配置无效: %w", err)
-		}
-		if simpleGeneration != nil {
-			if err := m.RegisterPortalRoutesWithGeneration(pr, simpleGeneration); err != nil {
-				return err
-			}
-		} else if generation != nil {
-			if err := m.RegisterPortalRoutesWithGeneration(pr, generation); err != nil {
-				return err
-			}
-		} else {
-			m.RegisterPortalRoutes(pr)
+		pr, err := portalEngine(m, s, simpleGeneration, generation)
+		if err != nil {
+			return err
 		}
 		portalSrv = monitoredHTTPServer(s.PortalAddr, pr)
 	}
@@ -136,6 +133,7 @@ func run() error {
 		if err := simpleGeneration.Start(ctx); err != nil {
 			return err
 		}
+		defer simpleGeneration.WaitOnDemand()
 	}
 	m.Start(ctx)
 	m.StartupMark("background_start")
@@ -174,6 +172,28 @@ func run() error {
 		}
 	}
 	return runErr
+}
+
+// portalEngine 组装客户门户引擎；只注册门户路由，不含任何管理端路由。
+func portalEngine(m *monitor.Monitor, s monitor.Settings, simpleGeneration *monitor.SimpleMonthlyGeneration, generation *monthlydraft.Deployment) (*gin.Engine, error) {
+	pr := gin.New()
+	pr.Use(gin.Logger(), gin.Recovery())
+	if err := pr.SetTrustedProxies(s.TrustedProxies); err != nil {
+		return nil, fmt.Errorf("MONITOR_TRUSTED_PROXIES 配置无效: %w", err)
+	}
+	switch {
+	case simpleGeneration != nil:
+		if err := m.RegisterPortalRoutesWithGeneration(pr, simpleGeneration); err != nil {
+			return nil, err
+		}
+	case generation != nil:
+		if err := m.RegisterPortalRoutesWithGeneration(pr, generation); err != nil {
+			return nil, err
+		}
+	default:
+		m.RegisterPortalRoutes(pr)
+	}
+	return pr, nil
 }
 
 // monitoredHTTPServer 为管理端和客户门户统一设置连接边界。ReadHeaderTimeout

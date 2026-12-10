@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,71 @@ func TestGroupGovernancePublicationPackRoundTripAndLegacy(t *testing.T) {
 	}
 	if _, err := ggUnpackPublication([]byte("not gzip")); err == nil {
 		t.Fatal("corrupt publication accepted")
+	}
+}
+
+func TestGroupGovernanceControlJSONPreservesHistory(t *testing.T) {
+	type legacyMemory ggMemory // The old writer used the full ggPoint JSON.
+	control := ggMemory{
+		Config: "same-configuration", Last: 1860, Frozen: true, FreezeReason: "coverage incomplete",
+		Normal: []ggPoint{
+			{At: 60, Complete: true},
+			{At: 120, Requests: 5, Success: 5, MeanMs: ggFloat(42.5), Observed: 4, SumMs: 170, Complete: true},
+			{At: 180},
+		},
+		Deferred: []ggPoint{{At: 1820, Requests: 2, Errors: 1, Pending: 1}, {At: 1840, MeanMs: ggFloat(0)}},
+		Rules:    map[string]ggRuleMemory{"pressure": {Last: 1860, Active: true, History: []ggHit{{At: 1860, Hit: true}}}},
+	}
+	before, err := json.Marshal(legacyMemory(control))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := json.Marshal(control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) >= len(before) {
+		t.Fatalf("control history was not compacted: %d -> %d", len(before), len(after))
+	}
+	var old legacyMemory
+	if err := json.Unmarshal(after, &old); err != nil || !reflect.DeepEqual(ggMemory(old), control) {
+		t.Fatalf("older reader lost control history or state: %v", err)
+	}
+	var current ggMemory
+	if err := json.Unmarshal(before, &current); err != nil || !reflect.DeepEqual(current, control) {
+		t.Fatalf("older publication no longer readable: %v", err)
+	}
+}
+
+func TestGroupGovernanceControlJSONKeepsLargePublicationWithinBudget(t *testing.T) {
+	type legacyMemory ggMemory
+	normal := make([]ggPoint, groupGovernancePolicy().BaselineMinutes)
+	for i := range normal {
+		normal[i] = ggPoint{At: 1795414020 + int64(i)*60, Complete: true}
+	}
+	mem := ggMemory{Normal: normal}
+	control := ggControl{Metrics: make(map[string]ggMemory), Channels: make(map[string]ggMemory)}
+	old := make(map[string]legacyMemory)
+	for i := 0; i < 3200; i++ {
+		key := strconv.Itoa(i)
+		old[key] = legacyMemory(mem)
+		if i < 2200 {
+			control.Metrics[key] = mem
+		} else {
+			control.Channels[key] = mem
+		}
+	}
+	before, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := json.Marshal(control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reportBytes = 6 << 20 // Around the size of the measured channel report.
+	if len(before)+reportBytes <= ggPublicationMaxBytes || len(after)+reportBytes > ggPublicationMaxBytes {
+		t.Fatalf("expected a bounded publication after compacting control history: before=%d after=%d", len(before)+reportBytes, len(after)+reportBytes)
 	}
 }
 

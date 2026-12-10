@@ -5,8 +5,6 @@ package monitor
 // 本地受保护列中保存，不进入通用证据响应；已有 HMAC 协议继续兼容。
 
 import (
-	"github.com/yl0711-coder/newapi-monitor/internal/metering"
-
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -25,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/yl0711-coder/newapi-monitor/internal/metering"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -43,6 +42,7 @@ var (
 )
 
 type NginxRequestEvidence struct {
+	metering.Transport   `gorm:"embedded"`
 	OneAPIRequestID      string `gorm:"column:oneapi_request_id;size:256;index:idx_nginx_evidence_request_id,priority:1" json:"-"`
 	RequestLength        *int64 `json:"request_length,omitempty"`
 	RequestLengthState   string `json:"request_length_state,omitempty"`
@@ -171,6 +171,7 @@ type nginxEvidenceTelemetry struct {
 }
 
 type nginxEvidenceEvent struct {
+	metering.Transport
 	OneAPIRequestID      string `json:"oneapi_request_id,omitempty"`
 	RequestLength        *int64 `json:"request_length,omitempty"`
 	RequestLengthState   string `json:"request_length_state,omitempty"`
@@ -279,7 +280,7 @@ func (m *Monitor) openNginxEvidenceStore() error {
 	if err != nil {
 		return fmt.Errorf("open evidence store: %w", err)
 	}
-	if err := db.AutoMigrate(&NginxRequestEvidence{}, &NginxEvidenceIngestBatch{}, &NginxEvidenceSourceState{}, &CloudWatchNginxEvidenceCheckpoint{}, &CloudWatchNginxRecentWindow{}); err != nil {
+	if err := db.AutoMigrate(&NginxRequestEvidence{}, &NginxEvidenceIngestBatch{}, &NginxEvidenceSourceState{}, &CloudWatchNginxEvidenceCheckpoint{}); err != nil {
 		if sqlDB, dbErr := db.DB(); dbErr == nil {
 			_ = sqlDB.Close()
 		}
@@ -561,7 +562,7 @@ func (m *Monitor) startNginxEvidenceMaintenance(ctx context.Context) {
 }
 
 func validNginxEvidenceEvent(e nginxEvidenceEvent, nowMS int64, retentionHours int) bool {
-	if !metering.ValidLength(e.RequestLength, e.RequestLengthState, e.RequestLengthVersion) {
+	if !metering.ValidLength(e.RequestLength, e.RequestLengthState, e.RequestLengthVersion) || !e.Transport.Valid() {
 		return false
 	}
 	if !nginxEvidenceHex64Pattern.MatchString(e.EventID) || e.EventMS <= 0 || e.EventMS > nowMS+300_000 {
@@ -729,7 +730,7 @@ func (m *Monitor) ingestNginxEvidence(c *gin.Context) {
 			Status: event.Status, UpstreamStatus: event.UpstreamStatus, UpstreamAttempts: event.UpstreamAttempts, UpstreamStatuses: string(statuses), RequestMS: event.RequestMS,
 			UpstreamMS: event.UpstreamMS, UpstreamPresent: event.UpstreamPresent, ConnectMS: event.ConnectMS, HeaderMS: event.HeaderMS,
 			BytesSent: event.BytesSent, Completion: event.Completion,
-			RequestLength: event.RequestLength, RequestLengthState: event.RequestLengthState, RequestLengthVersion: event.RequestLengthVersion,
+			RequestLength: event.RequestLength, RequestLengthState: event.RequestLengthState, RequestLengthVersion: event.RequestLengthVersion, Transport: event.Transport,
 			NginxIDHMAC: event.NginxIDHMAC, OneAPIIDHMAC: event.OneAPIIDHMAC, OneAPIRequestID: event.OneAPIRequestID, HMACKeyID: in.HMACKeyID, BatchID: in.BatchID, ReceivedAt: now})
 	}
 	v2BaseOffset := int64(0)

@@ -439,7 +439,7 @@ func TestCorrelateGatedByCollectionSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx := strings.Index(src, "m.correlateUpstreamErrors(ctx, rows)")
+	idx := strings.Index(src, "m.attachLogChainUpstreamMatches(ctx, rows)")
 	if idx < 0 {
 		t.Fatal("关联层未接进请求处理")
 	}

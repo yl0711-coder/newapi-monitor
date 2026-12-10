@@ -1,0 +1,18 @@
+# 与 local-acceptance、local-snapshot 依次叠加。
+# 先把同一套已核验备份的两库恢复到隔离工作卷，并在副本中移除告警
+# 收件人、SMTP、Webhook 与可用上游凭据。保留原始备份及发布水位。
+# 副本停写时用候选版本的 verify-store-integrity 验证现有两库，
+# 用 prepare-migration-recovery 在副本的 /backup 固定启动恢复点。
+# 运行路径分别是 /data/nexus_monitor.db 和 /data/usage-facts.db。
+# 全历史备份沿用原先的全历史开关、来源证明和来源 epoch。
+services:
+  monitor:
+    environment:
+      MONITOR_USAGE_FACTS_LOCAL_READ_ONLY: "true"
+      MONITOR_USAGE_FACTS_READ_ENABLED: "true"
+      MONITOR_USAGE_FACTS_FULL_HISTORY_ENABLED: ${MONITOR_USAGE_FACTS_FULL_HISTORY_ENABLED:-false}
+      MONITOR_USAGE_FACTS_HISTORY_SOURCE_MODE: ${MONITOR_USAGE_FACTS_HISTORY_SOURCE_MODE:-unverified}
+      MONITOR_USAGE_FACTS_HISTORY_SOURCE_EPOCH: ${MONITOR_USAGE_FACTS_HISTORY_SOURCE_EPOCH:-}
+      MONITOR_USAGE_FACTS_BACKFILL_DAYS: ${MONITOR_USAGE_FACTS_BACKFILL_DAYS:-366}
+      MONITOR_STABILITY_ENABLED: "true"
+      MONITOR_GROUP_GOVERNANCE_ENABLED: "true"

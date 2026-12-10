@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,11 +35,12 @@ import (
 )
 
 const (
-	logChainDefaultLimit   = 50
-	logChainMaxLimit       = 200
-	logChainMaxDays        = 31   // 单次查询最大跨度，防全表扫
-	logChainQueryTimeoutMS = 8000 // 生产库 MAX_EXECUTION_TIME 上限
-	logChainMaxDomainChans = 500  // 域名反查渠道 ID 的条数上限，防 IN 列表爆炸
+	logChainDefaultLimit       = 50
+	logChainMaxLimit           = 200
+	logChainMaxDays            = 31   // 单次查询最大跨度，防全表扫
+	logChainQueryTimeoutMS     = 8000 // 生产库 MAX_EXECUTION_TIME 上限
+	logChainOnDemandMaxMinutes = 15
+	logChainMaxDomainChans     = 500 // 域名反查渠道 ID 的条数上限，防 IN 列表爆炸
 
 	// logChainGateTimeout 必须 <= 既有 detail 泳道调用方的超时(countGroupLogs /
 	// queryGroupLogs 均为 15s)。该泳道容量 1，客户 Portal 查自己日志走的是同一条。
@@ -157,6 +159,9 @@ const (
 	anomalyBillingUnpaid       = "billing_unpaid"       // 扣费未交付（客户亏）
 	anomalyUndeliveredUnbilled = "undelivered_unbilled" // 未交付且未扣费（稳定性 B2）
 	anomalyBillingFree         = "billing_free"         // 交付未扣费（我方亏）
+	anomalyResponseFailed      = "response_failed"
+	anomalyResponseIncomplete  = "response_incomplete"
+	anomalyRefusal             = "refusal"
 	// anomalyAll 全部异常：流故障 + 零输出慢断连 + 消费异常。
 	anomalyAll = "all"
 	// anomalyErrAnom = 错误(type=5) + 流异常 + 消费异常，即本页能查到的全部问题。
@@ -271,6 +276,73 @@ func logChainStreamAnomalySQL() string {
 		anomalyErrCountSQL + " > 0)"
 }
 
+func logChainProtocolEnumSQL(path string) string {
+	return "(CASE WHEN JSON_VALID(other) THEN " + logChainValidProtocolEnumSQL("other", path) + " ELSE '' END)"
+}
+
+func logChainValidProtocolEnumSQL(column, path string) string {
+	// Both SQLite and MySQL unescape JSON strings with ->>. Check the
+	// encoded type so null/objects cannot compete with a valid reason.
+	// All accepted spellings contain no internal whitespace.
+	operand := column + " ->> '" + path + "'"
+	normalized := "LOWER(" + operand + ")"
+	for _, ch := range []string{"9", "10", "11", "12", "13"} {
+		normalized = "REPLACE(" + normalized + ",CHAR(" + ch + "),' ')"
+	}
+	return "(CASE WHEN SUBSTR(" + column + " -> '" + path + "',1,1) = '\"' THEN TRIM(" + normalized + ") ELSE '' END)"
+}
+
+func logChainProtocolEqualsSQL(path, value string) string {
+	return "(" + logChainProtocolEnumSQL(path) + " = '" + value + "')"
+}
+
+// The source row and its normalized facts have the same two representations
+// of a Responses outcome. SQL applies this predicate before pagination.
+type logChainResponseOutcome string
+
+const (
+	logChainFailedOutcome     logChainResponseOutcome = "failed"
+	logChainIncompleteOutcome logChainResponseOutcome = "incomplete"
+	logChainCompletedOutcome  logChainResponseOutcome = "completed"
+)
+
+func (o logChainResponseOutcome) matches(f *LogChainDiagnosticFacts) bool {
+	return f != nil && (logChainProtocolHas(f.ProtocolResults, string(o)) || logChainProtocolHas(f.ProtocolEvents, "response."+string(o)))
+}
+
+func (o logChainResponseOutcome) filterSQL() string {
+	return "(type = 2 AND (" + logChainProtocolEqualsSQL("$.stream_status.response_status", string(o)) + " OR " + logChainProtocolEqualsSQL("$.stream_delivery.terminal_event_type", "response."+string(o)) + "))"
+}
+
+func logChainProtocolFailedSQL() string {
+	return logChainFailedOutcome.filterSQL()
+}
+
+func logChainProtocolIncompleteSQL() string {
+	return logChainIncompleteOutcome.filterSQL()
+}
+
+var logChainOutputLimits = []string{"max_output_tokens", "max_output_tokens_reached", "max_completion_tokens", "output_limit", "output_limit_reached", "max_tokens", "length"}
+
+func logChainProtocolRefusalSQL() string {
+	return "(type = 2 AND " + logChainProtocolEqualsSQL("$.admin_info.reject_reason", logChainClaudeRefusalReason) + ")"
+}
+
+func logChainProtocolDefaultSQL() string {
+	// Evaluate each outcome once on an ordinary completed row. A failed
+	// terminal event still wins if the other producer recorded an output limit.
+	field := func(path string) string { return logChainValidProtocolEnumSQL("other", path) }
+	status := field("$.stream_status.response_status")
+	event := field("$.stream_delivery.terminal_event_type")
+	a, b := field("$.stream_status.incomplete_reason"), field("$.stream_delivery.incomplete_reason")
+	limits := "('','" + strings.Join(logChainOutputLimits, "','") + "')"
+	incomplete := "(" + a + " NOT IN " + limits + " OR " + b + " NOT IN " + limits + " OR (" + a + "='' AND " + b + "=''))"
+	return "(type=2 AND CASE WHEN JSON_VALID(other) THEN (CASE " + status +
+		" WHEN 'failed' THEN 1 WHEN 'incomplete' THEN (" + event + "='response.failed' OR " + incomplete + ")" +
+		" ELSE CASE " + event + " WHEN 'response.failed' THEN 1 WHEN 'response.incomplete' THEN " + incomplete +
+		" ELSE 0 END END OR " + field("$.admin_info.reject_reason") + "='" + logChainClaudeRefusalReason + "') ELSE 0 END)"
+}
+
 // logChainTextCompletionPaths 会产生文本 completion token 的 API 端点白名单。
 //
 // ★★ 这是「扣费未交付」的主判据，模型名关键词只作兜底 ★★
@@ -373,6 +445,58 @@ func logChainBillingFreeSQL() string {
 		channelTestJSONEnumSQL("$.billing_source") + " <> 'subscription')"
 }
 
+func logChainProtocolHas(values []string, wanted ...string) bool {
+	for _, value := range values {
+		for _, want := range wanted {
+			if strings.EqualFold(strings.TrimSpace(value), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func logChainProtocolIncompleteIsNormalLimit(f *LogChainDiagnosticFacts) bool {
+	if f == nil || len(f.ProtocolIncomplete) == 0 {
+		return false
+	}
+	for _, value := range f.ProtocolIncomplete {
+		if !logChainProtocolHas(logChainOutputLimits, value) {
+			return false
+		}
+	}
+	return true
+}
+
+func logChainProtocolRefused(f *LogChainDiagnosticFacts) bool {
+	return f != nil && logChainProtocolHas(f.ProtocolRejectReasons, logChainClaudeRefusalReason)
+}
+
+func logChainProtocolTags(r LogChainRow) []string {
+	if r.Type != 2 {
+		return nil
+	}
+	f := r.DiagnosticFacts
+	if f == nil {
+		return nil
+	}
+	var tags []string
+	if logChainFailedOutcome.matches(f) {
+		tags = append(tags, anomalyResponseFailed)
+	}
+	if logChainIncompleteOutcome.matches(f) {
+		if logChainProtocolIncompleteIsNormalLimit(f) {
+			tags = append(tags, "incomplete_output_limit")
+		} else {
+			tags = append(tags, anomalyResponseIncomplete)
+		}
+	}
+	if logChainProtocolRefused(f) {
+		tags = append(tags, anomalyRefusal)
+	}
+	return tags
+}
+
 // logChainAnomalyTags 标注这一行为什么被判为异常，可同时命中多类
 // （如零输出慢断连且扣费未交付）。让每行自证，而不是让人对着结果猜口径。
 //
@@ -382,8 +506,13 @@ func logChainBillingFreeSQL() string {
 //
 // **不读 EndError**：它是自由文本，可能含 "panic" 等词，参与判定会误命中。
 func logChainAnomalyTags(r LogChainRow, quota int64) []string {
+	return logChainAnomalyTagsKnown(r, quota, true)
+}
+
+func logChainAnomalyTagsKnown(r LogChainRow, quota int64, quotaKnown bool) []string {
 	var tags []string
 	if r.Type == 2 {
+		tags = append(tags, logChainProtocolTags(r)...)
 		switch {
 		// 零输出慢断连单独一档。判定顺序：先认 client_gone，再判流故障——
 		// 否则它会被下面那条排除法当成"未知取值"重新算进 stream，等于没拆。
@@ -413,13 +542,13 @@ func logChainAnomalyTags(r LogChainRow, quota int64) []string {
 		//
 		// billing_free 分支**不加**路径条件：它要求 completion_tokens > 0，
 		// 即已产出文本，端点必然是文本端点，加了是冗余且会与 SQL 侧不一致。
-		case quota > 0 && r.CompletionTokens == 0 && logChainIsTextCompletionPath(r.RequestPath) &&
+		case quotaKnown && quota > 0 && r.CompletionTokens == 0 && logChainIsTextCompletionPath(r.RequestPath) &&
 			!logChainIsBenignClientGone(r):
 			tags = append(tags, "billing_unpaid") // 客户付了钱没拿到内容
-		case quota == 0 && r.CompletionTokens == 0 && logChainIsTextCompletionPath(r.RequestPath) &&
+		case quotaKnown && quota == 0 && r.CompletionTokens == 0 && logChainIsTextCompletionPath(r.RequestPath) &&
 			!logChainIsBenignClientGone(r):
 			tags = append(tags, anomalyUndeliveredUnbilled) // 未交付也未扣费（稳定性 B2）
-		case quota == 0 && r.CompletionTokens > 0:
+		case quotaKnown && quota == 0 && r.CompletionTokens > 0:
 			// 订阅计费的 quota 恒为 0，属正常，不算漏计费。
 			// 这里无法从 LogChainRow 读 billing_source，故由调用方保证：
 			// 该字段已在 SQL 侧排除；标签侧同样跳过订阅来源的行。
@@ -466,18 +595,24 @@ func logChainAnomalySQL(kind string) string {
 		return logChainUndeliveredUnbilledSQL()
 	case anomalyBillingFree:
 		return logChainBillingFreeSQL()
+	case anomalyResponseFailed:
+		return logChainProtocolFailedSQL()
+	case anomalyResponseIncomplete:
+		return logChainProtocolIncompleteSQL()
+	case anomalyRefusal:
+		return logChainProtocolRefusalSQL()
 	case anomalyBilling:
 		return "(" + logChainBillingUnpaidSQL() + " OR " +
 			logChainUndeliveredUnbilledSQL() + " OR " + logChainBillingFreeSQL() + ")"
 	case anomalyAll:
 		// all 必须显式含零输出慢断连，否则“全部异常”会漏掉这一档。
-		return "(" + streamWithType + " OR " + clientGoneWithType + " OR " +
+		return "(" + streamWithType + " OR " + clientGoneWithType + " OR " + logChainProtocolDefaultSQL() + " OR " +
 			logChainBillingUnpaidSQL() + " OR " + logChainUndeliveredUnbilledSQL() +
 			" OR " + logChainBillingFreeSQL() + ")"
 	case anomalyErrAnom:
 		// 唯一跨 type 的取值：错误(type=5) + 全部异常(type=2 里的问题请求)。
 		// 在 SQL 层做而非前端滤，否则 limit/has_more/计数三者会全部失准。
-		return "(type = 5 OR " + streamWithType + " OR " + clientGoneWithType + " OR " +
+		return "(type = 5 OR " + streamWithType + " OR " + clientGoneWithType + " OR " + logChainProtocolDefaultSQL() + " OR " +
 			logChainBillingUnpaidSQL() + " OR " + logChainUndeliveredUnbilledSQL() +
 			" OR " + logChainBillingFreeSQL() + ")"
 	}
@@ -501,13 +636,14 @@ type LogChainRow struct {
 	TokenName string `json:"token_name"`
 
 	// 上游侧：channel_id 来自 logs，其余由本地 channel_snaps 补全
-	ChannelID         int64  `json:"channel_id"`
-	ChannelName       string `json:"channel_name,omitempty"`
-	ChannelVendor     string `json:"channel_vendor,omitempty"`
-	UpstreamDomain    string `json:"upstream_domain,omitempty"`
-	ChannelStatus     int    `json:"channel_status,omitempty"`
-	ChannelDeleted    bool   `json:"channel_deleted,omitempty"`
-	ChannelUnresolved bool   `json:"channel_unresolved,omitempty"` // 快照查不到该渠道
+	ChannelID               int64  `json:"channel_id"`
+	ChannelName             string `json:"channel_name,omitempty"`
+	ChannelVendor           string `json:"channel_vendor,omitempty"`
+	UpstreamDomain          string `json:"upstream_domain,omitempty"`
+	ChannelStatus           int    `json:"channel_status,omitempty"`
+	RegisteredUpstreamGroup string `json:"registered_upstream_group,omitempty"`
+	ChannelDeleted          bool   `json:"channel_deleted,omitempty"`
+	ChannelUnresolved       bool   `json:"channel_unresolved,omitempty"` // 快照查不到该渠道
 
 	// 请求侧
 	ModelName         string `json:"model_name"`
@@ -521,11 +657,16 @@ type LogChainRow struct {
 	// Unknown duration can remain an association candidate, never positive proof.
 	UseTimeKnown bool   `json:"use_time_known"`
 	IsStream     bool   `json:"is_stream"`
-	FirstByteMs  int64  `json:"first_byte_ms,omitempty"`
+	FirstByteMs  int64  `json:"frt_ms,omitempty"` // Historical Go field for NewAPI FRT.
 	RequestPath  string `json:"request_path,omitempty"`
 
 	// CostUSD 仅消费(type=2)有意义，同 LogRow 口径：其它类型 quota 恒为 0，折美元会误导。
 	CostUSD float64 `json:"cost_usd"`
+	// Quota preserves the source charge value for the administrator view. A
+	// nil pointer means SQL NULL, while a pointer to zero is an observed zero.
+	Quota        *int64 `json:"-"`
+	QuotaText    string `json:"quota,omitempty"`
+	QuotaPresent bool   `json:"quota_present"`
 
 	// Content 是 logs.content 原文，未经 scrubContent。错误(type=5)的上游返回全在这里。
 	Content string `json:"content,omitempty"`
@@ -576,9 +717,24 @@ type LogChainRow struct {
 	FaultWhy        string `json:"fault_why,omitempty"`
 	FaultReason     string `json:"fault_reason,omitempty"` // 给人直接看的大白话原因；原文和 FaultWhy 仍保留供复核
 	// Admin troubleshooting fields. Never added to the Usage/portal LogRow.
-	DiagnosticFacts *LogChainDiagnosticFacts `json:"diagnostic_facts,omitempty"`
-	DiagnosticRef   string                   `json:"diagnostic_ref,omitempty"`
-	Diagnosis       *LogChainDiagnosis       `json:"diagnosis,omitempty"`
+	DiagnosticFacts                *LogChainDiagnosticFacts `json:"diagnostic_facts,omitempty"`
+	DiagnosticRef                  string                   `json:"diagnostic_ref,omitempty"`
+	DiagnosticSavedAt              int64                    `json:"diagnostic_saved_at,omitempty"`
+	DiagnosticVersion              string                   `json:"diagnostic_version,omitempty"`
+	DiagnosticConflict             bool                     `json:"diagnostic_conflict,omitempty"`
+	diagnosticInputHash            string
+	diagnosticSourceFacts          *LogChainDiagnosticFacts
+	diagnosticSavedProviders       map[string]logChainProviderProof
+	diagnosticObservedProviders    map[string]logChainProviderProof
+	diagnosticProviderConflictRefs map[string]bool
+	diagnosticBoundRefs            map[string]bool
+	diagnosticCounterRefs          map[string]bool
+	diagnosticRetainedHead         bool
+	diagnosticAttemptAmbiguous     bool
+	statisticsClassification       bool
+	Diagnosis                      *LogChainDiagnosis     `json:"diagnosis,omitempty"`
+	FaultEvidence                  *logChainFaultEvidence `json:"fault_evidence,omitempty"`
+	ProtocolFacts                  *LogChainProtocolFacts `json:"protocol_facts,omitempty"`
 
 	// EdgeEvidence 是 Nginx 入口层的短期旁路事实。它只通过本行已经存在的
 	// NewAPI Request ID 在内存中做 HMAC 后查询，不保存或再次回传任何 HMAC。
@@ -586,6 +742,51 @@ type LogChainRow struct {
 	EdgeEvidence         *LogChainEdgeEvidence `json:"edge_evidence,omitempty"`
 	EdgeEvidenceMode     string                `json:"edge_evidence_mode,omitempty"`
 	EdgeEvidenceVerified bool                  `json:"edge_evidence_verified,omitempty"`
+	RootEdgeEvidence     *LogChainEdgeEvidence `json:"root_edge_evidence,omitempty"`
+}
+
+// LogChainProtocolFacts is an administrator-only projection of protocol
+// evidence. It deliberately lives beside LogChainRow and never enters the
+// customer Portal LogRow contract.
+type LogChainProtocolFacts struct {
+	ProtocolResult          string `json:"protocol_result,omitempty"`
+	ResponseStatus          string `json:"response_status,omitempty"`
+	TerminalEventType       string `json:"terminal_event_type,omitempty"`
+	IncompleteReason        string `json:"incomplete_reason,omitempty"`
+	RejectReason            string `json:"reject_reason,omitempty"`
+	ClaudeStopReason        string `json:"claude_stop_reason,omitempty"`
+	StreamEndReason         string `json:"stream_end_reason,omitempty"`
+	FailureStage            string `json:"failure_stage,omitempty"`
+	TransportError          string `json:"transport_error,omitempty"`
+	CancelSource            string `json:"cancel_source,omitempty"`
+	LayerStatuses           string `json:"layer_statuses,omitempty"`
+	UpstreamRequestID       string `json:"upstream_request_id,omitempty"`
+	UpstreamErrorRecorded   bool   `json:"upstream_error_recorded,omitempty"`
+	UpstreamErrorCode       string `json:"upstream_error_code,omitempty"`
+	UpstreamErrorType       string `json:"upstream_error_type,omitempty"`
+	UpstreamErrorStatus     int    `json:"upstream_error_status,omitempty"`
+	ResponseStatusSource    string `json:"response_status_source,omitempty"`
+	ReceivedResponseHeaders *bool  `json:"received_response_headers,omitempty"`
+	ReceivedFirstEvent      *bool  `json:"received_first_event,omitempty"`
+	ReceivedFirstContent    *bool  `json:"received_first_content,omitempty"`
+	ProducedContent         *bool  `json:"produced_content,omitempty"`
+	FirstByteMS             *int64 `json:"first_byte_ms,omitempty"`
+	FirstEventMS            *int64 `json:"first_event_ms,omitempty"`
+	FirstContentMS          *int64 `json:"first_content_ms,omitempty"`
+	LastContentMS           *int64 `json:"last_content_ms,omitempty"`
+	EdgeHTTPStatus          string `json:"edge_http_status,omitempty"`
+	NewAPIHTTPStatus        string `json:"newapi_http_status,omitempty"`
+	RootEdgeHTTPStatus      string `json:"root_edge_http_status,omitempty"`
+	RootNewAPIHTTPStatus    string `json:"root_newapi_http_status,omitempty"`
+	UpstreamHTTPStatus      string `json:"upstream_http_status,omitempty"`
+	ParseFailed             bool   `json:"parse_failed,omitempty"`
+	Truncated               bool   `json:"truncated,omitempty"`
+	Partial                 bool   `json:"partial,omitempty"`
+	QueryTruncated          bool   `json:"query_truncated,omitempty"`
+	SourceParseIncomplete   bool   `json:"source_parse_incomplete,omitempty"`
+	IdentityConflict        bool   `json:"identity_conflict,omitempty"`
+	AttemptConflict         bool   `json:"attempt_conflict,omitempty"`
+	Conflict                bool   `json:"conflict,omitempty"`
 }
 
 type LogChainEdgeEvidence struct {
@@ -607,7 +808,7 @@ type LogChainEdgeEvidence struct {
 	RequestLengthSemantics string `json:"request_length_semantics,omitempty"`
 }
 
-// logChainScope 已校验的查询范围。所有字段都来自用户输入但已收敛到安全区间。
+// logChainScope 保存已校验的查询范围与内部读取选项。
 type logChainScope struct {
 	FromTs int64
 	ToTs   int64
@@ -625,7 +826,8 @@ type logChainScope struct {
 	RequestID string
 	// TokenID 是 logs.token_id 上的精确条件。令牌名可以重复、可以改名，
 	// 排查“同一把 key”时只有 ID 是稳定标识。0=未筛。
-	TokenID int64
+	TokenID    int64
+	MeterLogID int64
 	// Endpoint 是 other.request_path 上的精确条件（生产实测填充率 100%）。
 	// 用于区分 /v1/chat/completions、/v1/responses、图片/音频等不同端点的问题。
 	Endpoint string
@@ -658,6 +860,8 @@ type logChainScope struct {
 	// 是噪声。用途是回显给前端，静默收窄会让人以为"消费行里没有匹配的"，
 	// 而实际是压根没查。
 	KeywordScopedToErrors bool
+	// 默认列表在补齐本地证据后统一归因；直接查询仍立即返回源行结论。
+	deferListFaultRefresh bool
 }
 
 // logChainScopeIsFocused 决定影响面是回答“问题集中在哪里”，还是回答
@@ -730,6 +934,43 @@ func parseLogChainMinute(raw string) (int, string, error) {
 
 // parseLogChainScope 解析并收敛查询参数。时间窗按 CST 左闭右开，与事实层口径一致。
 // 天数/limit 越界按既有规则收敛；语义矛盾、日期错误和显式分钟范围非法则 fail-closed。
+// parseLogChainMeterLogID reads the optional meter_log_id. When present it
+// must appear once and be a positive integer; absent returns 0.
+func parseLogChainMeterLogID(c *gin.Context) (int64, error) {
+	ids, exists := c.Request.URL.Query()["meter_log_id"]
+	if !exists {
+		return 0, nil
+	}
+	if len(ids) != 1 {
+		return 0, errors.New("消费身份无效")
+	}
+	id, err := strconv.ParseInt(ids[0], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("消费身份无效")
+	}
+	return id, nil
+}
+
+// parseLogChainStream reads the optional stream filter: once, true or false
+// (case-insensitive); absent returns "".
+func parseLogChainStream(c *gin.Context) (string, error) {
+	values, present := c.Request.URL.Query()["stream"]
+	if !present {
+		return "", nil
+	}
+	if len(values) != 1 {
+		return "", errors.New("stream 只能提供一次")
+	}
+	switch strings.ToLower(strings.TrimSpace(values[0])) {
+	case "true":
+		return "true", nil
+	case "false":
+		return "false", nil
+	default:
+		return "", errors.New("stream 只能是 true 或 false")
+	}
+}
+
 func parseLogChainScope(c *gin.Context, now time.Time) (logChainScope, error) {
 	now = now.In(cstLocation)
 	s := logChainScope{Limit: logChainDefaultLimit}
@@ -861,6 +1102,11 @@ func parseLogChainScope(c *gin.Context, now time.Time) (logChainScope, error) {
 	s.Group = strings.TrimSpace(c.Query("group"))
 	s.TokenName = strings.TrimSpace(c.Query("token_name"))
 	s.RequestID = strings.TrimSpace(c.Query("request_id"))
+	meterLogID, err := parseLogChainMeterLogID(c)
+	if err != nil {
+		return logChainScope{}, err
+	}
+	s.MeterLogID = meterLogID
 	// token_id / endpoint / stream 与其它筛选同一原则：出现即必须合法。
 	// 静默忽略会让人以为按令牌、端点或流式筛过了，实际拿到的是未筛结果。
 	if values, present := c.Request.URL.Query()["token_id"]; present {
@@ -882,18 +1128,8 @@ func parseLogChainScope(c *gin.Context, now time.Time) (logChainScope, error) {
 			return logChainScope{}, errors.New("endpoint 不能为空")
 		}
 	}
-	if values, present := c.Request.URL.Query()["stream"]; present {
-		if len(values) != 1 {
-			return logChainScope{}, errors.New("stream 只能提供一次")
-		}
-		switch strings.ToLower(strings.TrimSpace(values[0])) {
-		case "true":
-			s.Stream = "true"
-		case "false":
-			s.Stream = "false"
-		default:
-			return logChainScope{}, errors.New("stream 只能是 true 或 false")
-		}
+	if s.Stream, err = parseLogChainStream(c); err != nil {
+		return logChainScope{}, err
 	}
 	s.Keyword = strings.TrimSpace(c.Query("keyword"))
 	s.ErrorOnly = c.Query("error_only") == "true"
@@ -917,15 +1153,12 @@ func parseLogChainScope(c *gin.Context, now time.Time) (logChainScope, error) {
 	//   与 type≠2 同传：异常判据全部限定 type=2
 	//   取值拼错：会退化成"全部请求"，而人以为在看异常清单
 	if a := strings.TrimSpace(c.Query("anomaly")); a != "" {
-		switch a {
-		case anomalyStream, anomalyClientGone, anomalyBilling, anomalyBillingUnpaid,
-			anomalyUndeliveredUnbilled, anomalyBillingFree, anomalyAll, anomalyErrAnom:
-			s.Anomaly = a
-		default:
-			return logChainScope{}, fmt.Errorf("anomaly 取值无效：只支持 %s / %s / %s / %s / %s / %s / %s / %s",
-				anomalyStream, anomalyClientGone, anomalyBilling, anomalyBillingUnpaid,
-				anomalyUndeliveredUnbilled, anomalyBillingFree, anomalyAll, anomalyErrAnom)
+		supported := []string{anomalyStream, anomalyClientGone, anomalyBilling, anomalyBillingUnpaid, anomalyUndeliveredUnbilled,
+			anomalyBillingFree, anomalyResponseFailed, anomalyResponseIncomplete, anomalyRefusal, anomalyAll, anomalyErrAnom}
+		if !slices.Contains(supported, a) {
+			return logChainScope{}, fmt.Errorf("anomaly 取值无效：只支持 %s", strings.Join(supported, " / "))
 		}
+		s.Anomaly = a
 		if s.ErrorOnly {
 			return logChainScope{}, errors.New("anomaly 与 error_only 互斥：错误是 type=5，异常是 type=2 里的问题请求，交集为空")
 		}
@@ -1019,18 +1252,32 @@ func (m *Monitor) logChainCanSplit() bool {
 //
 // ★ 语义等价性 ★
 // err_anom 的定义就是 type=5 OR anomalyAll（见 logChainAnomalySQL 的两个 case），
-// 所以两半分别用 ErrorOnly 与 anomalyAll 走**同一个 logChainWhere**，
-// 不新增任何谓词逻辑——这是刻意的：异常判据有来源门、type 限定等多处易错细节，
-// 复制一份必然漂。
+// 两半共用来源筛选，消费分支直接使用 anomalyAll 的异常判据。
 func logChainSplitErrAnom(s logChainScope, domainChans []int64) (string, []any, bool) {
+	return logChainSplitErrAnomWithRequestIDColumn(s, domainChans, "")
+}
+
+// logChainSplitErrAnomWithRequestIDColumn is the request-id aware variant used
+// by the page query.  Keep the old helper above as a wrapper because tests and
+// callers without the optional upstream column only bind the platform ID.
+func logChainSplitErrAnomWithRequestIDColumn(s logChainScope, domainChans []int64, upstreamColumn string) (string, []any, bool) {
 	if s.Anomaly != anomalyErrAnom {
 		return "", nil, false
 	}
-	// 第二半：只要 type=2 里的异常。第一半（type=5）由调用方用 ErrorOnly 生成。
+	// Keep the type, cursor and other user filters on the indexed source row.
 	half := s
-	half.Anomaly = anomalyAll
-	where, args := logChainWhere(half, domainChans)
-	return where, args, true
+	half.Anomaly, half.ErrorOnly, half.LogType = "", false, 2
+	where, args := logChainWhereWithRequestIDColumn(half, domainChans, upstreamColumn)
+	// On MySQL 8.0.21+ JSON_TABLE exposes the whole document as one native
+	// JSON value, including SQL NULL for a JSON null root. The correlated
+	// scalar subquery evaluates the anomaly predicate against that one row.
+	// Its unqualified 'other' reads the parsed document on each path lookup.
+	// Invalid or absent source JSON has no paths. The page SELECT
+	// still returns the original logs.other. Older servers ignore the FROM
+	// clause in the version comment, so 'other' resolves to the source row.
+	const parsedOther = "/*!80021 FROM JSON_TABLE(IF(JSON_VALID(logs.other),logs.other,'{}')," +
+		" '$' COLUMNS(other JSON PATH '$')) AS anomaly_doc */"
+	return where + " AND (SELECT " + logChainAnomalySQL(anomalyAll) + " " + parsedOther + ")", args, true
 }
 
 // logChainDaysSpanned 时间窗覆盖几个 CST 自然日。
@@ -1138,8 +1385,19 @@ func (m *Monitor) resolveDomainChannelIDs(ctx context.Context, domain string) (i
 // logChainWhere 拼生产库 WHERE。全部用户可控值参数化，无拼接注入。
 // domainChans 为 nil 表示未按域名筛；非 nil 且为空表示该域名无对应渠道（调用方应直接返回空集）。
 func logChainWhere(s logChainScope, domainChans []int64) (string, []any) {
+	return logChainWhereWithRequestIDColumn(s, domainChans, "")
+}
+
+// logChainWhereWithRequestIDColumn adds the optional upstream request-id
+// lookup without allowing user input to become SQL.  The only non-empty value
+// used by the caller is the fixed, capability-gated column name below.
+func logChainWhereWithRequestIDColumn(s logChainScope, domainChans []int64, upstreamColumn string) (string, []any) {
 	where := "created_at >= ? AND created_at < ?"
 	args := []any{s.FromTs, s.ToTs}
+	if s.MeterLogID > 0 {
+		where += " AND id = ? AND type = 2"
+		args = append(args, s.MeterLogID)
+	}
 
 	// 与既有口径一致：排除渠道测试流量，只看真实客户请求。
 	where += " AND NOT (" + channelTestLogPredicateSQL() + ")"
@@ -1189,8 +1447,15 @@ func logChainWhere(s logChainScope, domainChans []int64) (string, []any) {
 		args = append(args, "%"+escapeLike(s.TokenName)+"%")
 	}
 	if s.RequestID != "" { // logs.request_id 有独立索引 idx_logs_request_id
-		where += " AND request_id = ?"
-		args = append(args, s.RequestID)
+		if upstreamColumn == "upstream_request_id" {
+			// Search either identifier.  Both values are bound parameters; the
+			// column name is selected only from the local capability probe.
+			where += " AND (request_id = ? OR upstream_request_id = ?)"
+			args = append(args, s.RequestID, s.RequestID)
+		} else {
+			where += " AND request_id = ?"
+			args = append(args, s.RequestID)
+		}
 	}
 	if s.TokenID > 0 {
 		where += " AND token_id = ?"
@@ -1377,15 +1642,20 @@ func (m *Monitor) queryLogChain(ctx context.Context, s logChainScope, domainChan
 	if m.prodDB == nil {
 		return nil, false, errors.New("生产库未连接：本地快照只读模式无法查询请求明细")
 	}
-	// 超时必须 <= 既有调用方,不得放长。usageDetailGate 容量为 1,与客户 Portal 的
-	// 日志计数/分页(countGroupLogs / queryGroupLogs,均用 15s)是同一条泳道:
-	// 本接口多占 1 秒,就是让客户查自己日志时多排队 1 秒。新功能不得挤占既有功能。
+	// 排障日志页使用独立的有界从库泳道，不再占用 Usage/客户 Portal 的
+	// usageDetailGate，也不与使用日志页共用类别闸门。两类查询仍通过
+	// usageSourceBudget 共享来源库总并发上限。总超时仍保持原有上限。
 	cctx, cancel := context.WithTimeout(ctx, logChainGateTimeout)
 	defer cancel()
-	if err := m.acquireInteractiveUsageDetailGate(cctx); err != nil {
+	started := time.Now()
+	releaseLogsGate, err := m.acquireLogChainGate(cctx)
+	if timing := logChainTimings(ctx); timing != nil {
+		timing.gate += time.Since(started)
+	}
+	if err != nil {
 		return nil, false, fmt.Errorf("等待日志查询槽位失败: %w", err)
 	}
-	defer m.releaseUsageDetailGate()
+	defer releaseLogsGate()
 	// 高频账号的长跨度查询若一次性命中大量 user_id 索引行，仍会在 filesort 上
 	// 跑满 8 秒。按 CST 自然日沿排序方向分片，取够一页立即停止；Request ID 已有
 	// 精确索引，不需要分片。整个过程仍只占同一个闸门且受原 15 秒总预算约束。
@@ -1404,6 +1674,9 @@ func (m *Monitor) queryLogChainByDay(ctx context.Context, s logChainScope, domai
 	goal := s.Limit + 1
 	out := make([]LogChainRow, 0, goal)
 	for _, part := range slices {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		need := goal - len(out)
 		if need <= 0 {
 			break
@@ -1467,8 +1740,14 @@ func (m *Monitor) queryLogChainPage(ctx context.Context, s logChainScope, domain
 }
 
 func (m *Monitor) logChainPageQuery(s logChainScope, domainChans []int64) (string, []any) {
+	upstreamColumn, upstreamState := m.logUpstreamIDColumn()
+	upstreamSearchColumn := ""
+	if upstreamState == "available" {
+		// Capability-gated fixed schema name; never derive a column from input.
+		upstreamSearchColumn = "upstream_request_id"
+	}
 	// err_anom 走 UNION ALL 拆分，见 logChainSplitErrAnom 的说明。
-	splitWhere2, splitArgs2, split := logChainSplitErrAnom(s, domainChans)
+	splitWhere2, splitArgs2, split := logChainSplitErrAnomWithRequestIDColumn(s, domainChans, upstreamSearchColumn)
 	split = split && m.logChainCanSplit()
 	first := s
 	if split {
@@ -1476,19 +1755,9 @@ func (m *Monitor) logChainPageQuery(s logChainScope, domainChans []int64) (strin
 		first.Anomaly = ""
 		first.ErrorOnly = true
 	}
-	where, args := logChainWhere(first, domainChans)
-	// 历史版本与迁移数据可能留 NULL：大多数字段 COALESCE，use_time 则用
-	// sql.NullInt64 保留缺失语义，不能把 NULL 冒充真实的零秒用于入口关联。
-	// 列必须带别名：拆分时外层要按 created_at / id 排序，而
-	// COALESCE(...) 未命名时列名就是整个表达式，外层引用不到。
-	cols := " id, created_at, COALESCE(type,0) AS c_type, COALESCE(user_id,0) AS c_uid," +
-		" COALESCE(username,'') AS c_uname, COALESCE(`group`,'') AS c_group," +
-		" COALESCE(token_name,'') AS c_token, COALESCE(channel_id,0) AS c_chid," +
-		" COALESCE(model_name,'') AS c_model, COALESCE(prompt_tokens,0) AS c_pt," +
-		" COALESCE(completion_tokens,0) AS c_ct, use_time AS c_ut," +
-		" COALESCE(is_stream,0) AS c_stream, COALESCE(quota,0) AS c_quota," +
-		" COALESCE(content,'') AS c_content, COALESCE(other,'') AS c_other," +
-		" COALESCE(request_id,'') AS c_reqid"
+	where, args := logChainWhereWithRequestIDColumn(first, domainChans, upstreamSearchColumn)
+	withUpstream := upstreamState == "available"
+	cols := logChainSourceColumns(upstreamColumn, withUpstream)
 	hint := "/*+ MAX_EXECUTION_TIME(" + strconv.Itoa(logChainQueryTimeoutMS) + ") */"
 	src := m.logChainSourceClause(s, domainChans)
 	order := logChainOrderBySQL(s.Asc)
@@ -1507,155 +1776,177 @@ func (m *Monitor) logChainPageQuery(s logChainScope, domainChans []int64) (strin
 		q = "SELECT " + hint + cols + " FROM " + src + " WHERE " + where + " " + order + lim
 	}
 
-	if m.logChainCanSplit() {
-		q = logChainPackedPageQuery(q)
-	}
+	// MySQL and SQLite both return the bounded page as individual rows. The
+	// helper name is retained for compatibility with callers and tests, but it
+	// no longer performs JSON_ARRAYAGG materialization.
+	q = logChainPackedPageQuery(q, withUpstream, s.Asc)
 	return q, args
 }
 
 func (m *Monitor) readLogChainPage(ctx context.Context, s logChainScope, q string, args []any) (out []LogChainRow, more bool, resultErr error) {
 	started := time.Now()
-	var connectionMS, executeMS, receiveMS, decodeMS int64
-	stage, received := "connection_acquire", 0
+	var connection, execute, receive, decode, attribution time.Duration
+	stage, received, attributed := "connection_acquire", 0, 0
 	defer func() {
+		if timing := logChainTimings(ctx); timing != nil {
+			timing.connection += connection
+			timing.execute += execute
+			timing.receive += receive
+			timing.decode += decode
+			timing.rowAttribution += attribution
+			timing.attributedRows += attributed
+		}
 		if resultErr != nil {
 			slog.Warn("logchain source read failed", "stage", stage, "elapsed_ms", time.Since(started).Milliseconds(),
-				"connection_ms", connectionMS, "execute_ms", executeMS, "receive_ms", receiveMS,
-				"decode_ms", decodeMS, "received_rows", received, "page_rows", s.Limit+1,
+				"connection_ms", connection.Milliseconds(), "execute_ms", execute.Milliseconds(), "receive_ms", receive.Milliseconds(),
+				"decode_ms", decode.Milliseconds(), "attribution_ms", attribution.Milliseconds(), "received_rows", received, "page_rows", s.Limit+1,
 				"deadline", errors.Is(resultErr, context.DeadlineExceeded), "cause", logChainFailureCause(resultErr))
 		}
 	}()
 	phase := time.Now()
 	conn, err := m.prodDB.Conn(ctx)
-	connectionMS = time.Since(phase).Milliseconds()
+	connection = time.Since(phase)
 	if err != nil {
 		return nil, false, fmt.Errorf("排障日志连接获取失败: %w", err)
 	}
 	defer conn.Close()
 	stage, phase = "query_execute", time.Now()
 	rows, err := conn.QueryContext(ctx, q, args...)
-	executeMS = time.Since(phase).Milliseconds()
+	execute = time.Since(phase)
 	if err != nil {
 		return nil, false, fmt.Errorf("排障日志查询失败: %w", err)
 	}
 	defer rows.Close()
 
-	packedMode := m.logChainCanSplit()
-	var packed []logChainWireRow
-	if packedMode {
-		stage, phase = "result_receive", time.Now()
-		var payload []byte
-		if !rows.Next() {
-			err = rows.Err()
-			if err == nil {
-				err = errors.New("packed log page aggregate is missing")
-			}
-		} else if err = rows.Scan(&payload); err == nil {
-			if rows.Next() {
-				err = errors.New("packed log query returned multiple pages")
-			} else {
-				err = rows.Err()
-			}
-		}
-		receiveMS += time.Since(phase).Milliseconds()
-		if err != nil {
-			return nil, false, fmt.Errorf("排障日志接收失败: %w", err)
-		}
-		stage, phase = "row_decode", time.Now()
-		packed, err = decodeLogChainPackedPage(payload, s.Limit+1, s.Asc)
-		decodeMS += time.Since(phase).Milliseconds()
-		if err != nil {
-			return nil, false, fmt.Errorf("排障日志解析失败: %w", err)
-		}
+	withUpstream := strings.Contains(q, " AS c_upreqid")
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, false, err
 	}
-	out = make([]LogChainRow, 0, s.Limit+1)
-	for i := 0; ; i++ {
-		if packedMode && i == len(packed) {
+	pageHasProtocol := len(columns) != 0 && columns[len(columns)-1] == "c_protocol"
+	out = make([]LogChainRow, 0, s.Limit)
+	for {
+		stage, phase = "result_receive", time.Now()
+		next := rows.Next()
+		receive += time.Since(phase)
+		if !next {
+			if err := rows.Err(); err != nil {
+				return nil, false, fmt.Errorf("排障日志接收失败: %w", err)
+			}
 			break
 		}
-		if !packedMode {
-			stage, phase = "result_receive", time.Now()
-			next := rows.Next()
-			receiveMS += time.Since(phase).Milliseconds()
-			if !next {
-				break
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
 		stage, phase = "row_decode", time.Now()
-		var r LogChainRow
-		var quota int64
-		var useTime sql.NullInt64
-		var isStream int
-		var content, other string
-		scan := rows.Scan
-		if packedMode {
-			scan = packed[i].scan
-		}
-		if err := scan(&r.ID, &r.CreatedAt, &r.Type, &r.UserID, &r.Member,
-			&r.Group, &r.TokenName, &r.ChannelID, &r.ModelName, &r.PromptTokens,
-			&r.CompletionTokens, &useTime, &isStream, &quota,
-			&content, &other, &r.RequestID); err != nil {
-			decodeMS += time.Since(phase).Milliseconds()
+		r, err := m.decodeLogChainSourceRow(rows.Scan, withUpstream, pageHasProtocol, 0)
+		decode += time.Since(phase)
+		if err != nil {
 			return nil, false, fmt.Errorf("排障日志解析失败: %w", err)
 		}
-		r.UseTime, r.UseTimeKnown = useTime.Int64, useTime.Valid
-		r.TypeName = logTypeName(r.Type)
-		r.IsStream = isStream != 0
-		// 同 LogRow：非消费类型 quota 恒为 0，折美元会得 $0.00 误导对账。
-		if r.Type == 2 {
-			r.CostUSD = float64(quota) / quotaPerUSD
+		received++
+		if len(out) == s.Limit {
+			more = true
+			continue // The lookahead is decoded; still read through EOF.
 		}
-		// 关键差异：不过 scrubContent。管理员面要看含"渠道 xxx"字样的上游错误原文。
-		r.Content = content
-		if o := parseLogOther(other); o != nil {
-			if r.IsStream && o.FRT > 0 {
-				r.FirstByteMs = int64(o.FRT)
+		phase = time.Now()
+		if s.deferListFaultRefresh && r.needsLogChainFaultRefresh() {
+			// Enrichment needs the same source facts as a directly attributed
+			// row, including a policy selected by an attempt in end_error.
+			r.refreshDiagnosticFacts()
+			decode += time.Since(phase)
+		} else {
+			if f := logChainAttributeFaultWithEvidence(r, r.AnomalyTags); f.Fault != "" {
+				logChainApplyFault(&r, f)
 			}
-			r.CacheReadTokens = int64(o.CacheTokens)
-			r.RequestPath = o.RequestPath
-			// 上游的失败分类只在错误行上有意义；消费行的 other 里没有这些键，
-			// 读了也是空。限定 type=5 是为了让"空值"只有一种含义：
-			// 上游这次没给分类，而不是"这行本来就不该有"。
-			if r.Type == 5 {
-				r.UpstreamErrorType = o.ErrorType
-				r.UpstreamErrorCode = o.ErrorCode
-				r.UpstreamStatusCode = o.UpstreamStatusCode
-			}
-			if o.IsModelMapped && o.UpstreamModelName != "" {
-				r.IsModelMapped = true
-				r.UpstreamModelName = o.UpstreamModelName
-			}
-			// 流结束状态原值直出，不归类不翻译：new-api 将来新增取值时，
-			// 归类写法会把它静默吞掉，而排障最怕"没见过的情况被吞了"。
-			r.EndReason = o.StreamStatus.EndReason
-			r.EndError = o.StreamStatus.EndError
-			r.StreamErrorCount = o.StreamStatus.ErrorCount
-			r.BillingSource = o.BillingSource
-		}
-		r.DiagnosticFacts = logChainParseDiagnosticFacts(content, other, "logs", r.CreatedAt)
-		if r.Type == 2 {
-			r.DiagnosticFacts = logChainParseDiagnosticAcquisitionFacts(content, other, "logs", r.CreatedAt)
-		}
-		r.DiagnosticRef = m.logChainDiagnosticReference(r)
-		r.DiagnosticFacts = logChainRowDiagnosticFacts(r)
-		r.AnomalyTags = logChainAnomalyTags(r, quota)
-		// 归因必须在标签算完之后：异常行的责任方依赖标签种类
-		// （client_gone 与 stream 的归因逻辑完全不同）。
-		if f := logChainAttributeFaultWithEvidence(r, r.AnomalyTags); f.Fault != "" {
-			logChainApplyFault(&r, f)
+			attribution += time.Since(phase)
+			attributed++
 		}
 		out = append(out, r)
-		received++
-		decodeMS += time.Since(phase).Milliseconds()
 	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("排障日志接收失败: %w", err)
+	return out, more, nil
+}
+
+func (m *Monitor) decodeLogChainSourceRow(scan func(...any) error, withUpstream, pageHasProtocol bool, packedColumns int) (LogChainRow, error) {
+	var r LogChainRow
+	var quota sql.NullInt64
+	var useTime sql.NullInt64
+	var isStream int
+	var content, other string
+	var upstreamID sql.NullString
+	dest := []any{&r.ID, &r.CreatedAt, &r.Type, &r.UserID, &r.Member,
+		&r.Group, &r.TokenName, &r.ChannelID, &r.ModelName, &r.PromptTokens,
+		&r.CompletionTokens, &useTime, &isStream, &quota,
+		&content, &other, &r.RequestID}
+	if withUpstream {
+		dest = append(dest, &upstreamID)
 	}
-	hasMore := len(out) > s.Limit
-	if hasMore {
-		out = out[:s.Limit]
+	var protocolJSON string
+	hasProtocol := pageHasProtocol || packedColumns == len(dest)+1
+	if hasProtocol {
+		dest = append(dest, &protocolJSON)
 	}
-	return out, hasMore, nil
+	if err := scan(dest...); err != nil {
+		return LogChainRow{}, err
+	}
+	r.UseTime, r.UseTimeKnown = useTime.Int64, useTime.Valid
+	if quota.Valid {
+		value := quota.Int64
+		r.Quota = &value
+		r.QuotaText = strconv.FormatInt(value, 10)
+		r.QuotaPresent = true
+	}
+	r.TypeName = logTypeName(r.Type)
+	r.IsStream = isStream != 0
+	// 同 LogRow：非消费类型 quota 恒为 0，折美元会得 $0.00 误导对账。
+	if r.Type == 2 && quota.Valid {
+		r.CostUSD = float64(quota.Int64) / quotaPerUSD
+	}
+	// 关键差异：不过 scrubContent。管理员面要看含"渠道 xxx"字样的上游错误原文。
+	r.Content = content
+	var projected *logChainPageProtocol
+	if hasProtocol {
+		projected = &logChainPageProtocol{}
+		if err := projected.decode(protocolJSON); err != nil {
+			return LogChainRow{}, err
+		}
+	}
+	r.DiagnosticFacts = logChainParseDiagnosticFactsMode(content, other, "logs", r.CreatedAt, true, projected)
+	if o := parseLogOther(other); o != nil {
+		if r.IsStream && o.FRT > 0 {
+			r.FirstByteMs = int64(o.FRT)
+		}
+		r.CacheReadTokens = int64(o.CacheTokens)
+		r.RequestPath = o.RequestPath
+		// 上游的失败分类只在错误行上有意义；消费行的 other 里没有这些键，
+		// 读了也是空。限定 type=5 是为了让"空值"只有一种含义：
+		// 上游这次没给分类，而不是"这行本来就不该有"。
+		if r.Type == 5 {
+			r.UpstreamErrorType = o.ErrorType
+			r.UpstreamErrorCode = o.ErrorCode
+			r.UpstreamStatusCode = o.UpstreamStatusCode
+		}
+		if o.IsModelMapped && o.UpstreamModelName != "" {
+			r.IsModelMapped = true
+			r.UpstreamModelName = o.UpstreamModelName
+		}
+		// 流结束状态原值直出，不归类不翻译：new-api 将来新增取值时，
+		// 归类写法会把它静默吞掉，而排障最怕"没见过的情况被吞了"。
+		r.EndReason = o.StreamStatus.EndReason
+		r.EndError = o.StreamStatus.EndError
+		r.StreamErrorCount = o.StreamStatus.ErrorCount
+		r.BillingSource = o.BillingSource
+	}
+	if upstreamID.Valid && upstreamID.String != "" {
+		r.DiagnosticFacts.addRequestID(upstreamID.String, "upstream", "logs.upstream_request_id", r.CreatedAt, r.DiagnosticFacts.value("attempt_id"), true)
+	}
+	r.DiagnosticRef = m.logChainDiagnosticReference(r)
+	r.diagnosticInputHash = m.logChainDiagnosticInput(r, other+"\x00"+upstreamID.String)
+	r.refreshDiagnosticFacts()
+	// SQL NULL is not an observed zero and must not enter the quota=0 billing
+	// anomaly buckets. Keep protocol tags even when quota is unavailable.
+	r.AnomalyTags = logChainAnomalyTagsKnown(r, quota.Int64, quota.Valid)
+	return r, nil
 }
 
 // attachChannelSnaps 用本地 channel_snaps 补全渠道名/厂商/上游主域名。
@@ -1692,6 +1983,31 @@ func (m *Monitor) attachChannelSnaps(ctx context.Context, rows []LogChainRow) er
 	for _, s := range snaps {
 		byID[int64(s.ID)] = s
 	}
+	// A registration is descriptive. It is never an operand for diagnosing an
+	// earlier request. Only look up exact channel/group pairs on this page.
+	type registrationKey struct {
+		channel int64
+		group   string
+	}
+	registry := map[registrationKey]ChannelFinanceChannelCost{}
+	var pairs [][]any
+	for _, row := range rows {
+		key := registrationKey{row.ChannelID, row.Group}
+		if _, exists := registry[key]; exists || row.Group == "" || row.ChannelID <= 0 {
+			continue
+		}
+		registry[key] = ChannelFinanceChannelCost{}
+		pairs = append(pairs, []any{row.ChannelID, row.Group})
+	}
+	var registrationErr error
+	if len(pairs) > 0 {
+		var rates []ChannelFinanceChannelCost
+		registrationErr = m.storeDB.WithContext(ctx).Select("channel_id", "grp", "upstream_group_name", "effective_at", "updated_at").
+			Where("(channel_id,grp) IN ?", pairs).Find(&rates).Error
+		for _, rate := range rates {
+			registry[registrationKey{int64(rate.ChannelID), rate.Grp}] = rate
+		}
+	}
 	for i := range rows {
 		if rows[i].ChannelID <= 0 {
 			continue
@@ -1706,12 +2022,16 @@ func (m *Monitor) attachChannelSnaps(ctx context.Context, rows []LogChainRow) er
 		rows[i].UpstreamDomain = s.BaseDomain
 		rows[i].ChannelStatus = s.Status
 		rows[i].ChannelDeleted = s.DeletedAt > 0
+		rate := registry[registrationKey{rows[i].ChannelID, rows[i].Group}]
+		if rate.EffectiveAt > 0 && rate.EffectiveAt <= rows[i].CreatedAt && rate.UpdatedAt <= rows[i].CreatedAt {
+			rows[i].RegisteredUpstreamGroup = strings.TrimSpace(rate.UpstreamGroupName)
+		}
 		rows[i].DiagnosticFacts = logChainRowDiagnosticFacts(rows[i])
 		rows[i].DiagnosticFacts.put("current_channel_host", s.BaseHost, "channel_snaps.base_host", s.UpdatedAt, "current_config")
 		rows[i].DiagnosticFacts.put("current_channel_models", s.Models, "channel_snaps.models", s.UpdatedAt, "current_config")
 		rows[i].DiagnosticFacts.put("current_channel_groups", s.Groups, "channel_snaps.groups", s.UpdatedAt, "current_config")
 	}
-	return nil
+	return registrationErr
 }
 
 // attachNginxEvidence performs bounded local batch lookups for the whole page.
@@ -1732,10 +2052,7 @@ func (m *Monitor) attachNginxEvidence(ctx context.Context, rows []LogChainRow) e
 		sets = append(sets, keySet{id: m.cfg.NginxEvidencePreviousHMACKeyID, key: m.cfg.NginxEvidencePreviousHMACKey})
 	}
 	seen := make(map[string]struct{}, len(rows))
-	requestRows := make(map[string]int, len(rows))
-	for _, row := range rows {
-		requestRows[row.RequestID]++
-	}
+	requestRows := logChainIndexRoots(rows)
 	for _, row := range rows {
 		if row.RequestID == "" {
 			continue
@@ -1794,14 +2111,14 @@ func (m *Monitor) attachNginxEvidence(ctx context.Context, rows []LogChainRow) e
 	}
 	unique := readDB.Model(&NginxRequestEvidence{})
 	uniqueRows := 0
-	for _, row := range rows {
-		if row.RequestID == "" || requestRows[row.RequestID] != 1 {
+	for requestID, info := range requestRows {
+		if requestID == "" || info.customerConflict {
 			continue
 		}
 		var total int64
 		var matchedKey, matchedHash string
 		for _, set := range sets {
-			h := nginxEvidenceIDHMAC(set.key, "oneapi-request-id", row.RequestID)
+			h := nginxEvidenceIDHMAC(set.key, "oneapi-request-id", requestID)
 			if n := countByKey[set.id+"\x00"+h]; n > 0 {
 				total += n
 				matchedKey, matchedHash = set.id, h
@@ -1833,7 +2150,7 @@ func (m *Monitor) attachNginxEvidence(ctx context.Context, rows []LogChainRow) e
 		}
 	}
 	for i := range rows {
-		if rows[i].RequestID == "" || requestRows[rows[i].RequestID] != 1 {
+		if rows[i].RequestID == "" {
 			continue
 		}
 		for _, set := range sets {
@@ -1842,33 +2159,13 @@ func (m *Monitor) attachNginxEvidence(ctx context.Context, rows []LogChainRow) e
 			if !ok {
 				continue
 			}
-			// Same Request ID can be retried. An event outside this attempt's
-			// lifetime cannot supply timings, bytes or a fault for this row.
-			if rows[i].CreatedAt > 0 && (item.EventMS < rows[i].CreatedAt*1000-2000 ||
-				item.EventMS > (rows[i].CreatedAt+rows[i].UseTime+2)*1000) {
-				continue
-			}
+			logChainAttachRootIngress(&rows[i], item, mode)
 			rows[i].EdgeEvidenceMode = mode
-			rows[i].EdgeEvidenceVerified = mode == "verified"
-			rows[i].EdgeEvidence = &LogChainEdgeEvidence{EventMS: item.EventMS, Node: item.Node, Route: item.Route, Status: item.Status,
+			rows[i].RootEdgeEvidence = &LogChainEdgeEvidence{EventMS: item.EventMS, Node: item.Node, Route: item.Route, Status: item.Status,
 				UpstreamStatus: item.UpstreamStatus, UpstreamAttempts: item.UpstreamAttempts, UpstreamStatuses: item.UpstreamStatuses,
 				RequestMS: item.RequestMS, UpstreamMS: item.UpstreamMS, UpstreamPresent: item.UpstreamPresent,
 				ConnectMS: item.ConnectMS, HeaderMS: item.HeaderMS, BytesSent: item.BytesSent, Completion: item.Completion,
 				RequestLength: item.RequestLength, RequestLengthSemantics: "nginx_request_length_headers_and_body"}
-			rows[i].DiagnosticFacts = logChainRowDiagnosticFacts(rows[i])
-			if mode == "verified" && item.UpstreamAttempts <= 1 {
-				f := rows[i].DiagnosticFacts
-				f.put("request_path", item.Route, "nginx_evidence.route", item.EventMS/1000, "request")
-				f.put("request_method", item.Method, "nginx_evidence.method", item.EventMS/1000, "request")
-				f.put("total_ms", strconv.FormatInt(item.RequestMS, 10), "nginx_evidence.request_ms", item.EventMS/1000, "request")
-				f.put("node", item.Node, "nginx_evidence", item.EventMS/1000, "request")
-				f.put("layer_statuses", fmt.Sprintf("nginx=%d,newapi=%d", item.Status, item.UpstreamStatus), "nginx_evidence", item.EventMS/1000, "request")
-				f.put("connect_ms", strconv.FormatInt(item.ConnectMS, 10), "nginx_evidence", item.EventMS/1000, "request")
-				f.put("first_byte_ms", strconv.FormatInt(item.HeaderMS, 10), "nginx_evidence.header_ms", item.EventMS/1000, "request")
-				if item.RequestLength != nil {
-					f.put("request_length", strconv.FormatInt(*item.RequestLength, 10), "nginx_evidence:headers_and_body", item.EventMS/1000, "request")
-				}
-			}
 			break
 		}
 	}
@@ -2003,24 +2300,33 @@ func (m *Monitor) logChainNginxEvidenceCoverage(now time.Time) gin.H {
 	}
 }
 
+func (m *Monitor) parseLogChainRequestScope(c *gin.Context, now time.Time) (logChainScope, error) {
+	scope, err := parseLogChainScope(c, now)
+	if err == nil && scope.MeterLogID > 0 && (m.cfg.UsageFactsHistorySourceEpoch == "" || c.Query("meter_epoch") != m.cfg.UsageFactsHistorySourceEpoch) {
+		return logChainScope{}, errors.New("此消费身份属于不同的日志来源")
+	}
+	if err == nil && m.cfg.LogChainOnDemandOnly && scope.RequestID == "" && scope.ToTs-scope.FromTs > logChainOnDemandMaxMinutes*60 {
+		return logChainScope{}, fmt.Errorf("纯按需模式的列表查询最多 %d 分钟。较长范围请填写精确 Request ID", logChainOnDemandMaxMinutes)
+	}
+	return scope, err
+}
+
 // serveLogChainRequests GET /logchain/requests
 // 管理员排障：按客户/渠道/上游域名/模型筛请求，看上游返回的错误原文。
 func (m *Monitor) serveLogChainRequests(c *gin.Context) {
-	scope, err := parseLogChainScope(c, time.Now())
+	scope, err := m.parseLogChainRequestScope(c, time.Now())
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	ctx := c.Request.Context()
+	timing := new(logChainListTiming)
+	ctx := context.WithValue(c.Request.Context(), logChainListTimingKey{}, timing)
 	generatedAt := time.Now()
 	// The requested day often ends at the next midnight. That is the user's
 	// requested boundary, not a statement that production logs already exist
 	// through that instant. Read only through the instant at which this request
 	// was made and expose the unserved tail explicitly.
-	queryThrough := generatedAt.Unix() + 1
-	if queryThrough > scope.ToTs {
-		queryThrough = scope.ToTs
-	}
+	queryThrough := min(generatedAt.Unix()+1, scope.ToTs)
 	coverageComplete := queryThrough >= scope.ToTs
 	coverageStatus := "complete"
 	coverageNote := ""
@@ -2033,9 +2339,8 @@ func (m *Monitor) serveLogChainRequests(c *gin.Context) {
 	// tail is represented by coverage_complete/coverage_note.
 	lagSeconds := int64(0)
 	queryScope := scope
-	if queryThrough < queryScope.ToTs {
-		queryScope.ToTs = queryThrough
-	}
+	queryScope.ToTs = queryThrough
+	queryScope.deferListFaultRefresh = scope.Anomaly == anomalyErrAnom
 	writeMeta := func(resp gin.H) gin.H {
 		resp["generated_at"] = generatedAt.Unix()
 		resp["through_ts"] = queryThrough
@@ -2116,23 +2421,22 @@ func (m *Monitor) serveLogChainRequests(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	phase := time.Now()
 	channelEnrichErr := m.attachChannelSnaps(ctx, rows)
 	edgeEvidenceErr := m.attachNginxEvidence(ctx, rows)
 	var upstreamCorrelationErr error
 	if channelEnrichErr == nil && m.cfg.UpstreamErrorLogSyncEnabled {
-		var matches map[int64]LogChainUpstreamMatch
-		matches, upstreamCorrelationErr = m.correlateUpstreamErrors(ctx, rows)
-		if upstreamCorrelationErr == nil {
-			for i := range rows {
-				if match, ok := matches[rows[i].ID]; ok {
-					rows[i].UpstreamMatch = &match
-				}
-			}
-		}
+		upstreamCorrelationErr = m.attachLogChainUpstreamMatches(ctx, rows)
 	}
 	// 归因必须在上游关联和已验证入口证据补齐后再刷新；否则主表会把
 	// “确实找到上游对应请求”的记录错误地留在待判。
-	logChainRefreshFaults(rows)
+	timing.enrichment = time.Since(phase)
+	phase = time.Now()
+	timing.refreshedRows = logChainRefreshFaults(rows)
+	timing.faultRefresh = time.Since(phase)
+	phase = time.Now()
+	savedDiagnosisErr := m.attachSavedLogChainDiagnoses(ctx, rows)
+	timing.savedDiagnosis = time.Since(phase)
 	resp := gin.H{
 		"ok": true, "rows": rows, "has_more": hasMore,
 		"attribution": logChainAttributionSummaryForRows(rows),
@@ -2155,6 +2459,9 @@ func (m *Monitor) serveLogChainRequests(c *gin.Context) {
 	if upstreamCorrelationErr != nil {
 		resp["upstream_correlation_error"] = upstreamCorrelationErr.Error()
 	}
+	if savedDiagnosisErr != nil {
+		resp["diagnosis_cache_error"] = "已读取源日志，但本地补证结论暂不可读取"
+	}
 	// 影响面只描述当前页，不额外查生产库。渠道补全失败时
 	// 维度不可信，宁可不给结论，也不返回假的 blast radius。
 	if channelEnrichErr == nil {
@@ -2171,6 +2478,7 @@ func (m *Monitor) serveLogChainRequests(c *gin.Context) {
 		resp["note"] = fmt.Sprintf("该域名下渠道数超过 %d，仅取前 %d 个渠道的请求，结果不完整",
 			logChainMaxDomainChans, logChainMaxDomainChans)
 	}
+	c.Header("Server-Timing", timing.header())
 	c.JSON(http.StatusOK, resp)
 }
 

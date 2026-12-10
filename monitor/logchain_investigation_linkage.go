@@ -125,7 +125,7 @@ func (m *Monitor) associateInvestigationEvidence(result *logChainInvestigationRe
 					}
 				}
 			case cwSourceWorkerNginx, cwSourceWorkerNewAPI:
-				if e.OneAPIIDHMAC != "" && e.HMACKeyID == m.cfg.CloudWatchEvidenceHMACKeyID && requestRefs[e.OneAPIIDHMAC] {
+				if !e.WorkerRootConflict && e.OneAPIIDHMAC != "" && e.HMACKeyID == m.cfg.CloudWatchEvidenceHMACKeyID && requestRefs[e.OneAPIIDHMAC] {
 					e.EvidenceLevel = "exact"
 				}
 			case cwSourceMaster, cwSourceRDSError, cwSourceRDSSlowQuery:

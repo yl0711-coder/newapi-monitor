@@ -2,11 +2,11 @@ package monitor
 
 import (
 	"encoding/json"
-	"github.com/yl0711-coder/newapi-monitor/internal/metering"
-
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/yl0711-coder/newapi-monitor/internal/metering"
 )
 
 var cwNginxErrorPrefix = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[([A-Za-z]+)\]`)
@@ -64,6 +64,7 @@ func (p *cloudWatchEvidenceParser) parseNginxAccess(in cloudWatchEvidenceInput, 
 	}
 	out.RequestLength, out.RequestLengthState = parseCloudWatchRequestLength(in)
 	out.RequestLengthVersion = "request-length-v1"
+	out.Transport = cwNginxTransport(in)
 	out.Completion = cwCompletion(cwField(fields, "request_completion"))
 	nginxHMAC, ok := p.optionalOpaqueHMAC("nginx-request-id", cwField(fields, "nginx_request_id", "request_id"))
 	if !ok {
@@ -196,4 +197,26 @@ func parseCloudWatchRequestLength(in cloudWatchEvidenceInput) (*int64, string) {
 		return nil, "invalid"
 	}
 	return metering.RequestLength(fields["request_length"])
+}
+
+func cwNginxTransport(in cloudWatchEvidenceInput) metering.Transport {
+	if in.Fields == nil {
+		fields, err := metering.Object([]byte(in.Message), 1<<20, 12)
+		if err != nil {
+			return metering.Transport{ContentLengthState: "invalid", ContentEncoding: "unknown"}
+		}
+		return metering.ParseTransport(fields["content_length"], fields["content_encoding"])
+	}
+	field := func(key string) json.RawMessage {
+		value, ok := in.Fields[key]
+		if !ok {
+			return nil
+		}
+		if value == "null" {
+			return json.RawMessage("null")
+		}
+		data, _ := json.Marshal(value)
+		return data
+	}
+	return metering.ParseTransport(field("content_length"), field("content_encoding"))
 }

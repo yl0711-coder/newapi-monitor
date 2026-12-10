@@ -60,11 +60,12 @@ func saveNginxEvidenceRows(tx *gorm.DB, rows []NginxRequestEvidence) error {
 			} else if old.RequestLengthVersion == "" && old.RequestLength != nil && row.RequestLength != nil && *old.RequestLength == *row.RequestLength {
 				old.RequestLengthVersion = row.RequestLengthVersion
 			}
+			old.Transport = old.Transport.Merge(row.Transport)
 			row = old
 		}
 		rows[i], byID[row.EventID] = row, row
 	}
-	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoUpdates: clause.AssignmentColumns([]string{"route", "method", "hmac_key_id", "oneapi_id_hmac", "oneapi_request_id", "request_length", "request_length_state", "request_length_version"})}).CreateInBatches(rows, 200).Error
+	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoUpdates: clause.AssignmentColumns([]string{"route", "method", "hmac_key_id", "oneapi_id_hmac", "oneapi_request_id", "request_length", "request_length_state", "request_length_version", "content_length", "content_length_state", "content_encoding"})}).CreateInBatches(rows, 200).Error
 }
 
 // Keep one compact change identity per retained event. Updating an event moves
@@ -88,6 +89,11 @@ func initNginxEvidenceChanges(db *gorm.DB) error {
 		 SELECT NEW.event_id,generation FROM nginx_evidence_change_clock_v1 WHERE id=1
 		 ON CONFLICT(event_id) DO UPDATE SET generation=excluded.generation;`
 		if err := tx.Exec(`CREATE TRIGGER IF NOT EXISTS nginx_evidence_change_insert_v1 AFTER INSERT ON nginx_request_evidences BEGIN ` + body + ` END`).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`CREATE TRIGGER IF NOT EXISTS nginx_evidence_transport_update_v1 AFTER UPDATE OF content_length,content_length_state,content_encoding ON nginx_request_evidences
+		 WHEN OLD.content_length IS NOT NEW.content_length OR OLD.content_length_state IS NOT NEW.content_length_state
+		 OR OLD.content_encoding IS NOT NEW.content_encoding BEGIN ` + body + ` END`).Error; err != nil {
 			return err
 		}
 		if err := tx.Exec(`CREATE TRIGGER IF NOT EXISTS nginx_evidence_change_update_v1 AFTER UPDATE ON nginx_request_evidences

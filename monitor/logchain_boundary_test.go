@@ -12,10 +12,91 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
+
+func TestLogChainHTTPFilteredAndPagedRoot499(t *testing.T) {
+	day := customerHealthDayStart(time.Now().Unix()) - 86400
+	date := time.Unix(day, 0).In(cstLocation).Format("2006-01-02")
+	const rootID = "same-root-two-attempts"
+	failed := logChainSeedRow{ID: 1, CreatedAt: day + 100, Type: 2, UserID: 7, ChannelID: 11, IsStream: 1, RequestID: rootID, CompletionTokens: 8, Quota: 12,
+		Other: `{"attempt_id":"one","cancel_source":"platform","stream_status":{"response_status":"failed","end_reason":"eof"}}`}
+	retry := failed
+	retry.ID, retry.ChannelID, retry.Other = 2, 12, `{"attempt_id":"two","stream_status":{"response_status":"completed","end_reason":"eof"}}`
+	m := newLogChainExecMonitor(t, []logChainSeedRow{failed, retry})
+	enableTestNginxEvidence(t, m)
+	m.cfg.NginxEvidenceMode = "verified"
+	event := NginxRequestEvidence{EventID: "root-499", EventMS: failed.CreatedAt * 1000, Status: 499, UpstreamStatus: 200, UpstreamAttempts: 1,
+		HMACKeyID: m.cfg.NginxEvidenceHMACKeyID, OneAPIIDHMAC: nginxEvidenceIDHMAC(m.cfg.NginxEvidenceHMACKey, "oneapi-request-id", rootID)}
+	if err := m.nginxEvidenceDB.Create(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.GET("/logchain/requests", m.serveLogChainRequests)
+	base := "/logchain/requests?from=" + date + "&to=" + date + "&request_id=" + rootID
+	for _, tc := range []struct {
+		query string
+		count int
+	}{{"", 2}, {"&anomaly=response_failed", 1}, {"&limit=1&before_ts=" + strconv.FormatInt(failed.CreatedAt, 10) + "&before_id=2", 1}} {
+		out := httptest.NewRecorder()
+		r.ServeHTTP(out, httptest.NewRequest(http.MethodGet, base+tc.query, nil))
+		var result struct{ Rows []LogChainRow }
+		if err := json.Unmarshal(out.Body.Bytes(), &result); out.Code != 200 || err != nil || len(result.Rows) != tc.count {
+			t.Fatalf("scope=%q HTTP=%d rows=%d err=%v", tc.query, out.Code, len(result.Rows), err)
+		}
+		row := result.Rows[len(result.Rows)-1]
+		if row.ID != failed.ID || row.EdgeEvidence != nil || row.EdgeEvidenceVerified || row.ProtocolFacts == nil || row.ProtocolFacts.RootEdgeHTTPStatus != "499" || row.ProtocolFacts.EdgeHTTPStatus != "" ||
+			row.FaultEvidence == nil || row.FaultEvidence.Variant != "response_failed" || row.FaultEvidence.GovernanceEligible {
+			t.Fatalf("scope=%q edge=%+v fault=%+v", tc.query, row.ProtocolFacts, row.FaultEvidence)
+		}
+	}
+}
+
+func TestLogChainOnDemandHTTPBoundsListAndKeepsExactRequest(t *testing.T) {
+	day := customerHealthDayStart(time.Now().Unix()) - 86400
+	date := time.Unix(day, 0).In(cstLocation).Format("2006-01-02")
+	m := newLogChainExecMonitor(t, []logChainSeedRow{
+		{ID: 1, CreatedAt: day + 15*60 - 1, Type: 5, RequestID: "wanted", Content: "按需返回"},
+		{ID: 2, CreatedAt: day + 15*60, Type: 5, RequestID: "other"},
+	})
+	m.cfg.LogChainOnlySource = true
+	m.cfg.LogChainOnDemandOnly = true
+	r := gin.New()
+	r.GET("/", m.servePage)
+	r.GET("/logchain/requests", m.serveLogChainRequests)
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+	if page := get("/"); !strings.Contains(page.Body.String(), `data-logchain-on-demand-minutes="15"`) {
+		t.Fatal("the server did not signal on-demand mode to the page")
+	}
+	base := "/logchain/requests?from=" + date + "&to=" + date + "&from_time=00:00&to_time="
+	if w := get(base + "00:15"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "最多 15 分钟") {
+		t.Fatalf("wide request reached SQL: HTTP %d %s", w.Code, w.Body.String())
+	}
+	for _, query := range []string{"00:14", "23:59&request_id=wanted"} {
+		w := get(base + query)
+		var body struct{ Rows []LogChainRow }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Rows) != 1 || body.Rows[0].RequestID != "wanted" {
+			t.Fatalf("bounded list or exact query failed: %q HTTP %d %s (%v)", query, w.Code, w.Body.String(), err)
+		}
+	}
+	m.cfg.LogChainOnDemandOnly = false
+	if w := get(base + "23:59"); w.Code != http.StatusOK {
+		t.Fatalf("ordinary diagnosis unexpectedly narrowed: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
 
 // TestLogChainZeroAndSingleRowOnRealRows 0 条与 1 条必须都正常，且不谎报 has_more。
 // 0 条最关键：排障页查不到是常态（当天没错误就该是 0 条），不能因此 500。
