@@ -13,7 +13,7 @@ ARG RUNTIME_IMAGE=alpine:3.23
 # 产物是 CGO_ENABLED=0 的静态二进制，构建镜像的基础发行版不影响运行结果，
 # 因此 golang:1.26.12（Debian 基）编出的二进制同样能在 alpine 运行层跑。
 # 构建工具链必须为 1.26.12，与产物元数据和镜像标签一致。
-ARG BUILDER_IMAGE=golang:1.26.12-alpine3.23
+ARG BUILDER_IMAGE=golang:1.26.12-alpine3.24
 ARG ARTIFACT_STAGE=builder
 
 # ---- 构建阶段 ----

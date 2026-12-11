@@ -75,7 +75,10 @@ test('all production images use the same patched Go build version as CI', () => 
     const dockerfile = read(file);
     const builders = [...dockerfile.matchAll(/^(?:FROM |ARG BUILDER_IMAGE=)golang:([^\s]+)/gm)];
     assert.ok(builders.length > 0, `${file}: pinned default builder required`);
-    for (const [, image] of builders) assert.equal(image, `${patchedVersion}-alpine3.23`, file);
+    // Builders may track a newer Alpine than the runtime when the patched Go
+    // release has no image for it; outputs are static (CGO_ENABLED=0).
+    for (const [, image] of builders) assert.equal(image, `${patchedVersion}-alpine3.24`, file);
+    assert.match(dockerfile, /^FROM (?:alpine:3\.23|\$\{RUNTIME_IMAGE\}) AS runtime$/m, `${file}: runtime base`);
     if (file !== 'cmd/ecssynthetic/Dockerfile') assert.match(dockerfile, /FROM .* AS runtime/);
   }
   assert.match(job('image-security'), /labels: \$\{\{ steps.meta.outputs.labels \}\}/);
