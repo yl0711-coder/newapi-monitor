@@ -71,7 +71,7 @@ func TestManagedAWSDelegationFiltersSnapshotAndHistoricalAlerts(t *testing.T) {
 		{BucketTs: bucket, Resource: "alb/nexusapi", RType: "lb", Metric: "healthy", Value: 3},
 		{BucketTs: bucket, Resource: "ecs/cluster/worker", RType: "ecs_service", Metric: "cpu", Value: 15},
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	alerts := []AlertLog{{Ts: bucket, Kind: "infra_instance_cpu", Target: "Ubuntu-1", Detail: "lightsail"}}
@@ -131,7 +131,7 @@ func TestManagedAWSDelegationFiltersCapacityAndSeries(t *testing.T) {
 	m.cfg.InfraEnabled = true
 	m.cfg.InfraManagedAWSDisabled = true
 	const bucket = 1_700_000_000 / 60 * 60
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		{BucketTs: bucket, Resource: "Ubuntu-1", RType: "instance", Metric: "cpu", Value: 11},
 		{BucketTs: bucket, Resource: "ecs/cluster/worker", RType: "ecs_service", Metric: "cpu", Value: 22},
 		{BucketTs: bucket, Resource: "rds/nexusapi", RType: "database", Metric: "connections", Value: 18},

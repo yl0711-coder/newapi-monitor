@@ -491,7 +491,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		view.GET("/usage/cache-stats", m.serveUsageCacheStats)                               // 用户用量缓存:无敏感信息的运维计数
 		view.GET("/usage/facts-status", m.serveUsageFactsStatus)                             // 用户用量本地事实层:覆盖率/同步状态(只读 Monitor SQLite)
 		view.GET("/usage/facts-history", m.serveUsageFactHistoryStatus)                      // 全历史逐成员阶段/水位/失败原因(只读本地)
-		view.GET("/me", me)
+		view.GET("/me", m.serveMe)
 	}
 
 	// 仅超级管理员:报警配置(看 + 改)
@@ -580,6 +580,8 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		rootChannels.POST("/upstream/usage-sync", m.syncChannelUpstreamUsageHandler)
 		rootChannels.POST("/upstream/usage-history/preview", m.previewSub2HistoricalDayHandler)
 		rootChannels.POST("/upstream/usage-history/apply", m.applySub2HistoricalDayHandler)
+		rootChannels.POST("/upstream/usage-gaps/preview", m.previewUpstreamGapRepairHandler)
+		rootChannels.POST("/upstream/usage-gaps/apply", m.applyUpstreamGapRepairHandler)
 		rootChannels.GET("/upstream/funds", m.getChannelUpstreamFundsHandler)
 		rootChannels.POST("/upstream/funds-sync", m.syncChannelUpstreamFundsHandler)
 		rootChannels.GET("/cost/sources", m.listChannelCostSourcesHandler)

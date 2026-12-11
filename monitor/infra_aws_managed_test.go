@@ -149,7 +149,7 @@ func TestInfraSnapshotKeepsAllManagedResourcesAndLegacyPrimary(t *testing.T) {
 		managedRow(bucket, "alb/nexusapi-alb", "lb", "healthy", 5),
 		managedRow(bucket, "alb/nexusapi-alb", "lb", "unhealthy", 0),
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := m.computeInfraSnapshot(bucket + 30)

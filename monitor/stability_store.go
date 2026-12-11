@@ -1,8 +1,10 @@
 package monitor
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -284,9 +286,33 @@ func stabilityProblemHash(source, message string) string {
 
 // rollupStabilityHours 从分钟表生成分组×渠道×模型小时表。查询和写入都发生在
 // Monitor 本地 SQLite，调用频率不会增加 NewAPI 生产库压力。
+//
+// The upsert runs once per whole source hour (runLocalRollupChunks): rows are
+// grouped by hour and the completed-hour guard is per hour, so the result is
+// the same as one statement over all retained minutes, without holding the
+// write lock for the whole retention after a restart. The economics enqueue
+// compares current hour rows with publications, so running it once after the
+// last hour (in its own transaction) queues the same hours as before. It also
+// runs when a later hour fails: hours already rewritten by earlier chunks are
+// durable and must be queued even though the pass returns an error.
 func (m *Monitor) rollupStabilityHours(sinceTs int64) error {
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`INSERT INTO stability_hour_samples (
+	rollupErr := m.runLocalRollupChunks("metric_samples", sinceTs, m.rollupStabilityHourChunk)
+	enqueueErr := retryStabilityLocalWrite(context.Background(), func(ctx context.Context) error {
+		return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return m.enqueueChangedEconomicsLocalHoursTx(tx, sinceTs, time.Now().Unix(), 16)
+		})
+	})
+	if rollupErr != nil {
+		if enqueueErr != nil {
+			return errors.Join(rollupErr, fmt.Errorf("经营小时入队: %w", enqueueErr))
+		}
+		return rollupErr
+	}
+	return enqueueErr
+}
+
+func (m *Monitor) rollupStabilityHourChunk(fromTs, toTs int64) (int64, error) {
+	res := m.storeDB.Exec(`INSERT INTO stability_hour_samples (
 		hour_ts, channel_id, model_name, grp, success, anomaly, failed,
 		anomaly_billed, anomaly_free, anomaly_stream, anomaly_quota,
 		sum_use_time, max_use_time, tokens, quota, refund_records, refund_quota, err_4xx, err_5xx, err_timeout, err_other,
@@ -298,7 +324,7 @@ func (m *Monitor) rollupStabilityHours(sinceTs int64) error {
 		  SUM(sum_use_time), MAX(max_use_time), SUM(tokens), SUM(quota), SUM(refund_records), SUM(refund_quota),
 		  SUM(err_4xx), SUM(err_5xx), SUM(err_timeout), SUM(err_other),
 		  SUM(ttft_500), SUM(ttft_1k), SUM(ttft_2k), SUM(ttft_5k), SUM(ttft_10k), SUM(ttft_inf), MAX(ttft_max_ms), SUM(ttft_observed), SUM(ttft_over_3s), ?, MIN(COALESCE(ttft_semantics_version,0))
-		FROM metric_samples WHERE bucket_ts >= ? AND +traffic_class_version = ?
+		FROM metric_samples WHERE bucket_ts >= ? AND bucket_ts < ? AND +traffic_class_version = ?
 		  AND NOT EXISTS (
 		    SELECT 1 FROM stability_hour_ingest_states hs
 		    WHERE hs.hour_ts=(metric_samples.bucket_ts/3600)*3600 AND hs.status='complete'
@@ -319,33 +345,39 @@ func (m *Monitor) rollupStabilityHours(sinceTs int64) error {
 		  ttft_max_ms=excluded.ttft_max_ms, ttft_observed=excluded.ttft_observed, ttft_over_3s=excluded.ttft_over_3s,
 		  traffic_class_version=excluded.traffic_class_version,
 		  ttft_semantics_version=excluded.ttft_semantics_version`,
-			stabilityTrafficClassificationVersion, sinceTs, stabilityTrafficClassificationVersion, stabilityTrafficClassificationVersion).Error; err != nil {
-			return err
-		}
-		return m.enqueueChangedEconomicsLocalHoursTx(tx, sinceTs, time.Now().Unix(), 16)
+		stabilityTrafficClassificationVersion, fromTs, toTs, stabilityTrafficClassificationVersion, stabilityTrafficClassificationVersion)
+	return res.RowsAffected, res.Error
+}
+
+// rollupStabilityRejections upserts rejection hours one source hour at a time
+// (same rows as a single statement; see runLocalRollupChunks).
+func (m *Monitor) rollupStabilityRejections(sinceTs int64) error {
+	return m.runLocalRollupChunks("rejection_samples", sinceTs, func(fromTs, toTs int64) (int64, error) {
+		res := m.storeDB.Exec(`INSERT INTO stability_reject_hours (hour_ts, node, reason, model, grp, user_id, count)
+		SELECT (bucket_ts/3600)*3600 AS hour_ts, node, reason, model, grp, user_id, SUM(count)
+		FROM rejection_samples WHERE bucket_ts >= ? AND bucket_ts < ?
+		GROUP BY hour_ts, node, reason, model, grp, user_id
+		ON CONFLICT(hour_ts, node, reason, model, grp, user_id) DO UPDATE SET count=excluded.count`, fromTs, toTs)
+		return res.RowsAffected, res.Error
 	})
 }
 
-func (m *Monitor) rollupStabilityRejections(sinceTs int64) error {
-	return m.storeDB.Exec(`INSERT INTO stability_reject_hours (hour_ts, node, reason, model, grp, user_id, count)
-		SELECT (bucket_ts/3600)*3600 AS hour_ts, node, reason, model, grp, user_id, SUM(count)
-		FROM rejection_samples WHERE bucket_ts >= ?
-		GROUP BY hour_ts, node, reason, model, grp, user_id
-		ON CONFLICT(hour_ts, node, reason, model, grp, user_id) DO UPDATE SET count=excluded.count`, sinceTs).Error
-}
-
+// upsertStabilityProblems retries SQLite BUSY within the bounded local-write
+// budget; the rows are in memory and the upsert is idempotent.
 func (m *Monitor) upsertStabilityProblems(rows []StabilityProblemSample) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	return m.storeDB.Clauses(clause.OnConflict{
-		Columns: []clause.Column{
-			{Name: "bucket_ts"}, {Name: "source"}, {Name: "signature_hash"},
-			{Name: "channel_id"}, {Name: "model_name"}, {Name: "grp"},
-			{Name: "node"}, {Name: "path"},
-		},
-		UpdateAll: true,
-	}).CreateInBatches(rows, 200).Error
+	return retryStabilityLocalWrite(context.Background(), func(ctx context.Context) error {
+		return m.storeDB.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns: []clause.Column{
+				{Name: "bucket_ts"}, {Name: "source"}, {Name: "signature_hash"},
+				{Name: "channel_id"}, {Name: "model_name"}, {Name: "grp"},
+				{Name: "node"}, {Name: "path"},
+			},
+			UpdateAll: true,
+		}).CreateInBatches(rows, 200).Error
+	})
 }
 
 func upsertStabilityProblemStages(tx *gorm.DB, rows []StabilityProblemStage) error {

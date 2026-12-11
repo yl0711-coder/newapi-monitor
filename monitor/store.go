@@ -2146,14 +2146,43 @@ func (m *Monitor) storeTokensRange(since, until int64, windowSec float64) ([]Tok
 
 // rollupHours 把【还有分钟数据的近段时间】按小时汇总进 hour_samples(幂等 UPSERT)。
 // 关键:在分钟数据被清理前就已滚动写入小时表,故长期数据不丢失。
+//
+// It runs one INSERT ... SELECT per whole source hour (see
+// runLocalRollupChunks): rows are grouped by hour, so the result equals the
+// former single statement over [sinceTs, ∞), but the write lock is released
+// between hours instead of being held for the whole minute retention.
 func (m *Monitor) rollupHours(sinceTs int64) error {
-	return m.rollupHourRange(sinceTs, 0)
+	return m.runLocalRollupChunks("metric_samples", sinceTs, func(fromTs, toTs int64) (int64, error) {
+		query, args := hourRollupQuery(fromTs, toTs)
+		res := m.storeDB.Exec(query, args...)
+		return res.RowsAffected, res.Error
+	})
 }
 
 // rollupHourRange materializes only the requested half-open range. Historical
 // backfill uses this bounded form so each source hour is durable before its
 // temporary high-cardinality minute rows are discarded.
 func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
+	query, args := hourRollupQuery(fromTs, toTs)
+	if toTs <= 0 {
+		return m.storeDB.Exec(query, args...).Error
+	}
+	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+		// A reclassification can turn a formerly non-empty hour into a proven
+		// zero-traffic hour. Delete+rebuild atomically so that stale legacy totals
+		// cannot survive an INSERT ... SELECT that now returns no row.
+		hourFrom := fromTs / 3600 * 3600
+		hourTo := ((toTs + 3599) / 3600) * 3600
+		if err := tx.Where("hour_ts >= ? AND hour_ts < ?", hourFrom, hourTo).Delete(&HourSample{}).Error; err != nil {
+			return err
+		}
+		return tx.Exec(query, args...).Error
+	})
+}
+
+// hourRollupQuery is the upsert of hour_samples from current-version minute
+// rows in [fromTs, toTs); toTs <= 0 means unbounded.
+func hourRollupQuery(fromTs, toTs int64) (string, []any) {
 	query := `INSERT INTO hour_samples (hour_ts, success, anomaly, failed, tokens, quota, sum_use_time, traffic_class_version)
 		SELECT (bucket_ts/3600)*3600 AS hour_ts,
 		  SUM(success), SUM(anomaly), SUM(failed), SUM(tokens), SUM(quota), SUM(sum_use_time), ?
@@ -2170,20 +2199,7 @@ func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
 		  tokens=excluded.tokens, quota=excluded.quota, sum_use_time=excluded.sum_use_time,
 		  traffic_class_version=excluded.traffic_class_version`
 	args = append(args, stabilityTrafficClassificationVersion)
-	if toTs <= 0 {
-		return m.storeDB.Exec(query, args...).Error
-	}
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
-		// A reclassification can turn a formerly non-empty hour into a proven
-		// zero-traffic hour. Delete+rebuild atomically so that stale legacy totals
-		// cannot survive an INSERT ... SELECT that now returns no row.
-		hourFrom := fromTs / 3600 * 3600
-		hourTo := ((toTs + 3599) / 3600) * 3600
-		if err := tx.Where("hour_ts >= ? AND hour_ts < ?", hourFrom, hourTo).Delete(&HourSample{}).Error; err != nil {
-			return err
-		}
-		return tx.Exec(query, args...).Error
-	})
+	return query, args
 }
 
 func (m *Monitor) pruneMetricRange(fromTs, toTs int64) error {
@@ -2319,8 +2335,18 @@ func (m *Monitor) storeFreshness() (lastBucket int64) {
 // ---- 服务端健康(infra)存储 ----
 
 // upsertInfra 幂等写入一批 infra 采样(同键覆盖)。
-func (m *Monitor) upsertInfra(rows []InfraSample) error {
-	return upsertInfraWithDB(m.storeDB, rows)
+//
+// The batch is in memory and the upsert is idempotent, so a SQLite BUSY or
+// BUSY_SNAPSHOT (for example while a startup rollup holds the write lock) is
+// retried within the bounded local-write budget instead of dropping the sample.
+// ctx is the caller's lifecycle context so shutdown cancels the retry wait.
+func (m *Monitor) upsertInfra(ctx context.Context, rows []InfraSample) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	return retryStabilityLocalWrite(ctx, func(ctx context.Context) error {
+		return upsertInfraWithDB(m.storeDB.WithContext(ctx), rows)
+	})
 }
 
 func upsertInfraWithDB(db *gorm.DB, rows []InfraSample) error {

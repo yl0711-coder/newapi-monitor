@@ -5,6 +5,7 @@
     inited: false, loaded: false, abort: null, chart: null,
     stale: false, refreshTimer: null, refreshAttempts: 0,
     pending: false, requestSequence: 0, renderedQuery: null, updateState: '', refreshFailures: 0,
+    internalMounted: false,
   };
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
@@ -435,8 +436,7 @@
     });
     $('finThisMonth')?.addEventListener('click', () => setMonth(0));
     $('finLastMonth')?.addEventListener('click', () => setMonth(-1));
-    $('finInternalSave')?.addEventListener('click', saveInternalAccounts);
-    loadInternalAccounts();
+    mountInternalAccounts();
     $('finUnallocatedSourceRows')?.addEventListener('click', (event) => {
       const button = event.target.closest('[data-fin-cost-source]');
       if (!button) return;
@@ -447,6 +447,17 @@
     });
     window.addEventListener('resize', () => state.chart?.resize());
   }
+
+  // 内部账号配置独立于报表：经营核算关闭时页面把同一节点移到渠道管理页，
+  // 这里只负责一次性绑定和读取，不触发报表加载。
+  function mountInternalAccounts() {
+    if (!state.internalMounted) {
+      state.internalMounted = true;
+      $('finInternalSave')?.addEventListener('click', saveInternalAccounts);
+    }
+    loadInternalAccounts();
+  }
+  window.financeInternalAccountsMount = mountInternalAccounts;
 
   function internalSyncText(sync) {
     const status = String(sync?.status || 'not_configured');
@@ -486,6 +497,7 @@
       if (!response.ok) throw new Error(data.detail || data.error || `HTTP ${response.status}`);
       if (note) note.textContent = data.unchanged ? '配置未变更。' : '已保存；历史用量将在后台以只读方式回填，未补齐前报表不会假装成本已完整。';
       await loadInternalAccounts();
+      if (!state.inited) return;
       state.renderedQuery = null;
       await load(true);
     } catch (error) {

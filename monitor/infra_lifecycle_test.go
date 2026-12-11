@@ -36,7 +36,7 @@ func TestLightsailInventoryRequiresAllPages(t *testing.T) {
 func TestInfraRetirementNeedsConfirmedAbsenceAndKeepsHistory(t *testing.T) {
 	m := newTestMonitor(t)
 	now := int64(1800000000)
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		{BucketTs: now - 600, Resource: "old-node", RType: "instance", Metric: "cpu", Value: 70},
 		{BucketTs: now - 600, Resource: "old-node", RType: "host", Metric: "disk_used_pct", Value: 20},
 		{BucketTs: now - 600, Resource: "rds/live", RType: "database", Metric: "cpu", Value: 3},
@@ -54,7 +54,7 @@ func TestInfraRetirementNeedsConfirmedAbsenceAndKeepsHistory(t *testing.T) {
 	if len(rows) != 1 || rows[0].Resource != "old-node" || rows[0].Value != 0 {
 		t.Fatalf("retired a different platform: %+v", rows)
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snap := m.computeInfraSnapshot(now)
@@ -67,7 +67,7 @@ func TestInfraRetirementNeedsConfirmedAbsenceAndKeepsHistory(t *testing.T) {
 		t.Fatal("retirement deleted history")
 	}
 	rows = lightsailPresenceRows(now+60, []infraTarget{{name: "old-node", rtype: "instance"}}, m.storeInfraLatest(), map[string]bool{"instance": true})
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	if len(m.computeInfraSnapshot(now+60).Instances) != 1 {

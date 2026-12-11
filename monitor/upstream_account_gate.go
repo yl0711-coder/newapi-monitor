@@ -59,6 +59,18 @@ func (g *upstreamAccountGate) tryAcquireBackground() (func(), bool) {
 	}
 }
 
+// tryAcquireNow takes the token only when it is free right now. A manual
+// repair uses it so it fails fast as busy instead of queueing behind, or
+// starving, an in-flight sync of the same account.
+func (g *upstreamAccountGate) tryAcquireNow() (func(), bool) {
+	select {
+	case g.token <- struct{}{}:
+		return func() { <-g.token }, true
+	default:
+		return nil, false
+	}
+}
+
 func (m *Monitor) upstreamAccountGate(domain string) *upstreamAccountGate {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	m.upstreamAccountGatesMu.Lock()

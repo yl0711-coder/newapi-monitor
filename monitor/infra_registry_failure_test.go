@@ -105,7 +105,7 @@ func TestInfraRegistryFailureDoesNotSuppressIndependentAlerts(t *testing.T) {
 			for i := range rows {
 				rows[i].BucketTs = now / 60 * 60
 			}
-			if err := m.upsertInfra(rows); err != nil {
+			if err := m.upsertInfra(context.Background(), rows); err != nil {
 				t.Fatal(err)
 			}
 			if fail {

@@ -1,6 +1,9 @@
 package monitor
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // infra_test.go:服务端健康监控的存储与快照/状态逻辑测试(不需真 AWS,构造采样验证聚合链路)。
 
@@ -25,11 +28,11 @@ func TestInfraStoreAndSnapshot(t *testing.T) {
 		{BucketTs: bucket, Resource: "LB-X", RType: "lb", Metric: "healthy", Value: 1},
 		{BucketTs: bucket, Resource: "LB-X", RType: "lb", Metric: "unhealthy", Value: 1},
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	// 幂等:重复写同键不报错、不重复
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.storeInfraLatest(); len(got) != len(rows) {
@@ -142,7 +145,7 @@ func TestInfraSnapshotDoesNotPresentStaleMetricAsHealthy(t *testing.T) {
 	now := int64(1_800_000_000)
 	currentBucket := now / 60 * 60
 	oldBucket := currentBucket - 3600
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		{BucketTs: currentBucket, Resource: "Node-Stale", RType: "instance", Metric: "status_failed", Value: 0},
 		{BucketTs: oldBucket, Resource: "Node-Stale", RType: "instance", Metric: "cpu", Value: 5},
 	}); err != nil {
@@ -168,7 +171,7 @@ func TestInfraSnapshotDoesNotPresentNeverObservedRequiredMetricsAsHealthy(t *tes
 	m := newTestMonitor(t)
 	now := int64(1_800_000_000)
 	bucket := now / 60 * 60
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		// Discovery/static rows alone must not prove workload health.
 		{BucketTs: bucket, Resource: "Node-Only-Static", RType: "instance", Metric: "mem_total_mb", Value: 2048},
 		{BucketTs: bucket, Resource: "rds/prod", RType: "database", Metric: "available", Value: 1},
@@ -193,7 +196,7 @@ func TestOptionalStaleInfraMetricDoesNotDowngradeCompleteResource(t *testing.T) 
 	now := int64(1_800_000_000)
 	current := now / 60 * 60
 	old := current - 3600
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		{BucketTs: current, Resource: "alb/prod", RType: "lb", Metric: "status_failed", Value: 0},
 		{BucketTs: current, Resource: "alb/prod", RType: "lb", Metric: "healthy", Value: 5},
 		{BucketTs: current, Resource: "alb/prod", RType: "lb", Metric: "unhealthy", Value: 0},
@@ -219,7 +222,7 @@ func TestInfraDiscoveryFailureIsVisibleAndPropagatesToOverview(t *testing.T) {
 	now := int64(1_800_000_000)
 	bucket := now / 60 * 60
 	rows := append(managedDiscoveryRows(bucket, "ECS/Fargate", false, 0), managedDiscoveryRows(bucket, "RDS", true, 2)...)
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snap := m.computeInfraSnapshot(now)
@@ -247,7 +250,7 @@ func TestInfraExcludedResourceIsNotShown(t *testing.T) {
 	m := newTestMonitor(t)
 	m.cfg.InfraExcludeResources = []string{"Redis-NexusAPI-New"}
 	const bucket = 1_700_000_000 / 60 * 60
-	if err := m.upsertInfra([]InfraSample{
+	if err := m.upsertInfra(context.Background(), []InfraSample{
 		{BucketTs: bucket, Resource: "Ubuntu-1", RType: "instance", Metric: "cpu", Value: 5},
 		{BucketTs: bucket, Resource: "Redis-NexusAPI-New", RType: "instance", Metric: "cpu", Value: 5},
 		{BucketTs: bucket, Resource: "Redis-NexusAPI-New", RType: "host", Metric: "mem_avail_mb", Value: 512},
