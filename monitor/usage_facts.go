@@ -758,20 +758,28 @@ func (m *Monitor) usageFactSourceBackoffActive(now time.Time) bool {
 // recordUsageFactSourceResult 只记录实际来源查询结果。前台占槽、任务取消和本地
 // 租约冲突不会触发退避；连续 MySQL 错误按 5/10/20/40/60 分钟退避并再加
 // 0～20% 单向抖动。任一成功来源查询会立即清零。
+// usageFactSourceErrorSkipsBackoff reports errors that say nothing about the
+// source's health (gate busy/not ready, cancellation, gate or query deadline,
+// MySQL max_execution_time, range/control guards). They never extend a source
+// failure streak, shared or lane-local.
+func usageFactSourceErrorSkipsBackoff(err error) bool {
+	if errors.Is(err, errUsageFactSourceBusy) || errors.Is(err, errSourceNotReady) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, errUsageFactLeaseBusy) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUsageFactHourRangeTooLarge) ||
+		errors.Is(err, errUsageFactHistoryRangeTooLarge) || errors.Is(err, errUsageFactHistoryControl) {
+		return true
+	}
+	var my *mysqlDriver.MySQLError
+	return errors.As(err, &my) && my.Number == 3024
+}
+
 func (m *Monitor) recordUsageFactSourceResult(err error) {
 	if err == nil {
 		m.usageFactsSourceFailureStreak.Store(0)
 		m.usageFactsSourceBackoffUntil.Store(0)
 		return
 	}
-	if errors.Is(err, errUsageFactSourceBusy) || errors.Is(err, errSourceNotReady) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, errUsageFactLeaseBusy) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUsageFactHourRangeTooLarge) ||
-		errors.Is(err, errUsageFactHistoryRangeTooLarge) || errors.Is(err, errUsageFactHistoryControl) {
-		return
-	}
-	var my *mysqlDriver.MySQLError
-	if errors.As(err, &my) && my.Number == 3024 {
+	if usageFactSourceErrorSkipsBackoff(err) {
 		return
 	}
 	streak := m.usageFactsSourceFailureStreak.Add(1)

@@ -103,6 +103,9 @@ type StabilityBackfillJob struct {
 	UpdatedAt                 int64   `gorm:"index" json:"updated_at"`
 	FinishedAt                int64   `json:"finished_at,omitempty"`
 	LastError                 string  `gorm:"size:512;column:last_error" json:"last_error,omitempty"`
+	// Resolution records how a partial job became complete without its own
+	// retry, e.g. its failed hours were later completed by auto-repair.
+	Resolution string `gorm:"size:256;column:resolution" json:"resolution,omitempty"`
 }
 
 // RunBoundedStabilityBackfill synchronously reuses the production stability
@@ -1604,10 +1607,25 @@ func (m *Monitor) startStabilityClassificationMigration() bool {
 		slog.Warn("检查现有稳定性分类迁移任务失败", "err", err)
 		return false
 	}
+	// A partial job that was later completed by resolution (its own failed
+	// hours were repaired) is still the end of that migration's automatic
+	// run. Other incomplete hours in the window must not silently start a new
+	// source-reading job on this or any later restart; that stays an explicit
+	// operator action (root retry / manual backfill).
+	resolved, err := m.latestResolvedStabilityMigrationJob()
+	if err != nil {
+		slog.Warn("检查现有稳定性分类迁移任务失败", "err", err)
+		return false
+	}
 	to := finalizedStabilityHourTo(time.Now().Unix())
 	from := to - int64(m.cfg.stabilityStorageDays())*86400
 	coverage := m.stabilityDataCoverage(context.Background(), from, to, time.Now().Unix())
 	if coverage.Complete {
+		return false
+	}
+	if resolved != nil {
+		slog.Warn("稳定性分类迁移任务的失败小时已补齐，但留存窗口内仍有未完成小时；不自动新建迁移任务，需管理员显式补数",
+			"job_id", resolved.ID, "missing_hours", coverage.MissingHours)
 		return false
 	}
 	job, err := m.startStabilityBackfillKind(from, to, stabilityMigrationJobKind)
@@ -1642,12 +1660,18 @@ func (m *Monitor) repairOneStabilityHour(ctx context.Context) {
 		}
 		if err := m.backfillOneStabilityHour(ctx, hour, "auto-repair"); err != nil {
 			slog.Warn("稳定性小时自动修洞失败(等待下轮)", "hour", hour, "err", err)
+		} else {
+			m.resolveRepairedStabilityMigrationJobsLogged(ctx)
 		}
 		return
 	}
 }
 
 func (m *Monitor) startStabilityBackfillMaintenance(ctx context.Context) {
+	// Local only: a partial migration whose failed hours were since completed
+	// (auto-repair, a later manual job) is finished, not waiting for an
+	// operator. Run before the decision point below logs its warning.
+	m.resolveRepairedStabilityMigrationJobsLogged(ctx)
 	if !m.cfg.StabilityBackfillEnabled {
 		return
 	}

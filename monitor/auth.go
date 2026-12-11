@@ -379,11 +379,14 @@ func logout(c *gin.Context) {
 	c.Redirect(http.StatusFound, "/login")
 }
 
-// me 返回当前登录者(页面据此显示用户名、决定是否显示「报警设置」入口)。
-func me(c *gin.Context) {
+// serveMe 返回当前登录者(页面据此显示用户名、决定是否显示「报警设置」入口)，
+// 并附带页面入口开关（只含布尔值，不含配置细节）。经营核算报表关闭时，
+// 页面隐藏该入口并把内部账号配置放到渠道管理页。
+func (m *Monitor) serveMe(c *gin.Context) {
 	name := c.GetString("uname")
 	role := c.GetInt("urole")
-	c.JSON(http.StatusOK, gin.H{"name": name, "role": role, "is_root": role >= roleRoot})
+	c.JSON(http.StatusOK, gin.H{"name": name, "role": role, "is_root": role >= roleRoot,
+		"features": gin.H{"finance_report": m.cfg.FinanceEnabled}})
 }
 
 const noPermHTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">

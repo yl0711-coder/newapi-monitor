@@ -1218,8 +1218,13 @@ func validateFinanceSettings(s Settings) error {
 	if s.FinanceFastSnapshotEnabled && (!s.FinanceEnabled || !s.FinanceReportSnapshotReadEnabled || !s.FinanceReportSnapshotShadowEnabled) {
 		return errors.New("经营核算快速快照需要同时开启经营核算、快照影子写入和快照读取")
 	}
-	if s.FinanceFactsReadIsolationEnabled && !s.FinanceEnabled {
-		return errors.New("经营核算事实只读隔离需要 MONITOR_FINANCE_ENABLED=true")
+	// 只读隔离连接同时服务内部账号事实（渠道管理页读取），因此只要求经营核算
+	// 报表或事实同步其一开启；经营核算暂停时仍可保留该连接。
+	if s.FinanceFactsReadIsolationEnabled && !s.FinanceEnabled && !s.FinanceFactsSyncEnabled {
+		return errors.New("经营核算事实只读隔离需要 MONITOR_FINANCE_ENABLED=true 或 MONITOR_FINANCE_FACTS_SYNC_ENABLED=true")
+	}
+	if s.FinanceGiftFactsSyncEnabled && !s.FinanceFactsSyncEnabled {
+		return errors.New("注册赠送事实同步需要 MONITOR_FINANCE_FACTS_SYNC_ENABLED=true")
 	}
 	if !s.FinanceEnabled && !s.FinanceFactsSyncEnabled && !s.FinanceCURArtifactEnabled {
 		return nil

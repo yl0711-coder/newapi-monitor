@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"testing"
@@ -85,7 +86,7 @@ func TestProbeSnapshot(t *testing.T) {
 		{BucketTs: bucket, Resource: "b.example", RType: "probe", Metric: "status_code", Value: 0},
 		{BucketTs: bucket, Resource: "b.example", RType: "probe", Metric: "latency_ms", Value: 0},
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snap := m.computeInfraSnapshot(bucket + 30)
@@ -172,7 +173,7 @@ func TestLockSnapshot(t *testing.T) {
 		{BucketTs: bucket, Resource: "172.26.10.97:80", RType: "lock", Metric: "locked", Value: 0},
 		{BucketTs: bucket, Resource: "172.26.10.97:80", RType: "lock", Metric: "status_code", Value: 200},
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snap := m.computeInfraSnapshot(bucket + 30)
@@ -226,7 +227,7 @@ func TestInfraOverviewWorstBubbles(t *testing.T) {
 		{BucketTs: bucket, Resource: "w.example", RType: "probe", Metric: "status_code", Value: 200},
 		{BucketTs: bucket, Resource: "w.example", RType: "probe", Metric: "latency_ms", Value: 900},
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	snap := m.computeInfraSnapshot(bucket + 30)

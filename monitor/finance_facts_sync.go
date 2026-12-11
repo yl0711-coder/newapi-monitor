@@ -56,6 +56,7 @@ type financeHourSnapshot struct {
 type syncFinanceStatus struct {
 	ReportRefresh     financeReportQueueStats `json:"report_refresh"`
 	Enabled           bool                    `json:"enabled"`
+	FactsSyncEnabled  bool                    `json:"facts_sync_enabled"`
 	ReportEnabled     bool                    `json:"report_enabled"`
 	Status            string                  `json:"status"`
 	SourceEpoch       string                  `json:"source_epoch,omitempty"`
@@ -135,6 +136,9 @@ func NewFinanceFactBackfill(s Settings) (*Monitor, error) {
 	if s.LocalSnapshotOnly || !s.FinanceFactsSyncEnabled {
 		return nil, errors.New("finance backfill requires explicit online read-only sync settings")
 	}
+	if !s.FinanceGiftFactsSyncEnabled {
+		return nil, errors.New("finance backfill requires MONITOR_FINANCE_GIFT_FACTS_SYNC_ENABLED=true")
+	}
 	exists, err := preflightStoreIntegrity(factsPath)
 	if err != nil {
 		return nil, fmt.Errorf("finance facts integrity preflight: %w", err)
@@ -171,11 +175,43 @@ func (m *Monitor) financeFactsSyncEnabled() bool {
 	return m.cfg.FinanceFactsSyncEnabled && m.usageFactsEnabled() && m.prodDB != nil
 }
 
+// financeGiftFactsSyncEnabled gates only the main/gift lane. The internal
+// account lane keeps using financeFactsSyncEnabled.
+func (m *Monitor) financeGiftFactsSyncEnabled() bool {
+	return m.cfg.FinanceGiftFactsSyncEnabled && m.financeFactsSyncEnabled()
+}
+
+// financeGiftLaneRetryDelay is lane-local: gift failures (for example a row
+// cap) back off only this lane and never arm the shared usage-facts source
+// backoff that every other facts reader honors.
+func financeGiftLaneRetryDelay(failureStreak int64) time.Duration {
+	if failureStreak <= 0 {
+		return 0
+	}
+	shift := min(failureStreak-1, 4)
+	return min(usageFactSourceBackoffBase*time.Duration(int64(1)<<shift), usageFactSourceBackoffMax)
+}
+
+// withFinanceGiftSourceQuery honors the shared gates, the per-query timeout and
+// an already-active shared backoff, but never records its own result into the
+// shared failure streak.
+func (m *Monitor) withFinanceGiftSourceQuery(ctx context.Context, fn func(context.Context) error) error {
+	if m.usageFactSourceBackoffActive(time.Now()) {
+		return errUsageFactSourceBusy
+	}
+	return m.withUsageFactSourceRead(ctx, func() error {
+		cctx, cancel := context.WithTimeout(ctx, m.usageFactQueryTimeout())
+		defer cancel()
+		return fn(cctx)
+	})
+}
+
 // financeFactSyncStatus is a local-only projection for the data-sync page.
 // Reading it never claims a source lease, advances the cursor or queries
 // NewAPI.
 func (m *Monitor) financeFactSyncStatus(ctx context.Context, now time.Time) (syncFinanceStatus, error) {
-	status := syncFinanceStatus{Enabled: m.cfg.FinanceFactsSyncEnabled, ReportEnabled: m.cfg.FinanceEnabled, ReportRefresh: m.financeAsyncQueue.stats()}
+	status := syncFinanceStatus{Enabled: m.cfg.FinanceFactsSyncEnabled && m.cfg.FinanceGiftFactsSyncEnabled,
+		FactsSyncEnabled: m.cfg.FinanceFactsSyncEnabled, ReportEnabled: m.cfg.FinanceEnabled, ReportRefresh: m.financeAsyncQueue.stats()}
 	status.ReportRefresh.Enabled = m.cfg.FinanceFastSnapshotEnabled
 	startDate := strings.TrimSpace(m.cfg.FinanceStartDate)
 	if startDate == "" {
@@ -231,7 +267,8 @@ func (m *Monitor) financeFactSyncStatus(ctx context.Context, now time.Time) (syn
 	}
 	switch {
 	case !status.Enabled:
-		status.Status = "disabled"
+		// A stopped lane must not keep advertising the last historical failure.
+		status.Status, status.FailureStreak, status.LastError = "disabled", 0, ""
 	case state.StartHourTs != startHour:
 		status.Status = "start_changed"
 	case epoch == "" || state.SourceEpoch != epoch:
@@ -315,7 +352,7 @@ func (m *Monitor) collectFinanceHourSnapshot(ctx context.Context, hourTs int64, 
 	if m.prodDB == nil || hourTs < 0 || hourTs%usageFactHourSeconds != 0 {
 		return snapshot, nil, errors.New("invalid finance source snapshot request")
 	}
-	err := m.withUsageFactSourceQuery(ctx, func(queryCtx context.Context) error {
+	err := m.withFinanceGiftSourceQuery(ctx, func(queryCtx context.Context) error {
 		tx, err := m.prodDB.BeginTx(queryCtx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if err != nil {
 			return fmt.Errorf("begin finance read snapshot: %w", err)
@@ -408,10 +445,15 @@ func (m *Monitor) recordFinanceFactFailure(ctx context.Context, state FinanceFac
 		return
 	}
 	state.ID = financeFactSyncStateID
-	state.Status = "error"
-	state.FailureStreak++
-	state.LastAttemptAt = now
 	state.UpdatedAt = now
+	// The streak drives the lane-local retry delay. Errors that the shared
+	// source backoff also ignores (gate busy, gate-wait timeout, cancellation,
+	// ...) are not lane failures: keep the streak and its delay anchor as is.
+	if !usageFactSourceErrorSkipsBackoff(err) {
+		state.Status = "error"
+		state.FailureStreak++
+		state.LastAttemptAt = now
+	}
 	state.LastError = err.Error()
 	if len(state.LastError) > 512 {
 		state.LastError = state.LastError[:512]
@@ -454,7 +496,13 @@ func (m *Monitor) financeFactSyncState(ctx context.Context, sourceEpoch string) 
 }
 
 func (m *Monitor) syncNextFinanceFactHour(ctx context.Context) (bool, error) {
-	if !m.financeFactsSyncEnabled() {
+	return m.syncNextFinanceFactHourMode(ctx, false)
+}
+
+// syncNextFinanceFactHourMode skips the lane-local retry delay only for the
+// operator-invoked bounded backfill command.
+func (m *Monitor) syncNextFinanceFactHourMode(ctx context.Context, ignoreRetryDelay bool) (bool, error) {
+	if !m.financeGiftFactsSyncEnabled() {
 		return false, nil
 	}
 	epoch := strings.TrimSpace(m.cfg.UsageFactsHistorySourceEpoch)
@@ -464,6 +512,10 @@ func (m *Monitor) syncNextFinanceFactHour(ctx context.Context) (bool, error) {
 	}
 	finalized := m.usageFactFinalizedHour(time.Now())
 	if state.NextHourTs >= finalized {
+		return false, nil
+	}
+	if !ignoreRetryDelay && state.FailureStreak > 0 &&
+		time.Now().Before(time.Unix(state.LastAttemptAt, 0).Add(financeGiftLaneRetryDelay(state.FailureStreak))) {
 		return false, nil
 	}
 	hourTs := state.NextHourTs
@@ -503,8 +555,8 @@ func (m *Monitor) syncNextFinanceFactHour(ctx context.Context) (bool, error) {
 // source query remains read-only and rate-limited by the shared source gate.
 func (m *Monitor) RunFinanceFactBackfill(ctx context.Context, maxHours int) (FinanceFactBackfillResult, error) {
 	result := FinanceFactBackfillResult{RequestedHours: maxHours}
-	if m == nil || !m.financeFactsSyncEnabled() {
-		return result, errors.New("finance facts sync is not enabled")
+	if m == nil || !m.financeGiftFactsSyncEnabled() {
+		return result, errors.New("finance gift facts sync is not enabled")
 	}
 	if maxHours < 1 || maxHours > 168 {
 		return result, errors.New("finance backfill max hours must be between 1 and 168")
@@ -537,7 +589,7 @@ func (m *Monitor) RunFinanceFactBackfill(ctx context.Context, maxHours int) (Fin
 	}
 	result.RunFromHour = initialState.NextHourTs
 	for result.CompletedHours < maxHours {
-		progressed, syncErr := m.syncNextFinanceFactHour(ctx)
+		progressed, syncErr := m.syncNextFinanceFactHourMode(ctx, true)
 		if syncErr != nil {
 			return result, syncErr
 		}
@@ -622,6 +674,17 @@ func (m *Monitor) waitFinanceFactsSync(ctx context.Context, delay time.Duration)
 	}
 }
 
+// syncNextFinanceGiftHourIsolated keeps a gift-lane failure inside that lane:
+// it is logged and persisted with a lane-local retry delay, and the internal
+// account lane still runs in the same iteration.
+func (m *Monitor) syncNextFinanceGiftHourIsolated(ctx context.Context) bool {
+	progressed, err := m.syncNextFinanceFactHour(ctx)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("注册赠送事实同步暂停，不影响内部账号事实", "err", err)
+	}
+	return err == nil && progressed
+}
+
 // runFinanceFactsSync is intentionally single-threaded and alternates the two
 // backfill lanes while both have work. A long main-ledger backlog therefore
 // cannot starve an internal-account configuration rebuild, and saving a new
@@ -629,36 +692,47 @@ func (m *Monitor) waitFinanceFactsSync(ctx context.Context, delay time.Duration)
 // concurrency.
 func (m *Monitor) runFinanceFactsSync(ctx context.Context) {
 	for {
-		preferInternal := m.financeFactsPreferInternal.Load()
-		var progressed bool
-		var err error
-		if preferInternal {
-			progressed, err = m.syncNextFinanceInternalAccountBatch(ctx)
-			if err == nil && !progressed {
-				progressed, err = m.syncNextFinanceFactHour(ctx)
-			}
-		} else {
-			progressed, err = m.syncNextFinanceFactHour(ctx)
-			if err == nil && !progressed {
-				progressed, err = m.syncNextFinanceInternalAccountBatch(ctx)
-			}
-		}
-		m.financeFactsPreferInternal.Store(!preferInternal)
+		delay := m.runFinanceFactsSyncPass(ctx)
 		if ctx.Err() != nil {
 			return
-		}
-		delay := m.usageFactBackfillDelay()
-		if err != nil {
-			slog.Warn("经营核算事实同步暂停", "err", err)
-			delay = time.Minute
-		} else if !progressed {
-			delay = time.Duration(m.cfg.UsageFactsSyncMinutes) * time.Minute
-			if delay < time.Minute {
-				delay = time.Minute
-			}
 		}
 		if !m.waitFinanceFactsSync(ctx, delay) {
 			return
 		}
 	}
+}
+
+// runFinanceFactsSyncPass runs one alternating pass over both lanes and
+// returns the wait before the next pass. A gift-lane failure never skips the
+// internal lane and never selects the internal-error delay.
+func (m *Monitor) runFinanceFactsSyncPass(ctx context.Context) time.Duration {
+	preferInternal := m.financeFactsPreferInternal.Load()
+	var progressed bool
+	var err error
+	if preferInternal {
+		progressed, err = m.syncNextFinanceInternalAccountBatch(ctx)
+		if err == nil && !progressed {
+			progressed = m.syncNextFinanceGiftHourIsolated(ctx)
+		}
+	} else {
+		progressed = m.syncNextFinanceGiftHourIsolated(ctx)
+		if !progressed {
+			progressed, err = m.syncNextFinanceInternalAccountBatch(ctx)
+		}
+	}
+	m.financeFactsPreferInternal.Store(!preferInternal)
+	if ctx.Err() != nil {
+		return 0
+	}
+	delay := m.usageFactBackfillDelay()
+	if err != nil {
+		slog.Warn("内部账号事实同步暂停", "err", err)
+		delay = time.Minute
+	} else if !progressed {
+		delay = time.Duration(m.cfg.UsageFactsSyncMinutes) * time.Minute
+		if delay < time.Minute {
+			delay = time.Minute
+		}
+	}
+	return delay
 }

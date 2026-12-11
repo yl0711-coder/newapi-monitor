@@ -125,7 +125,7 @@ func (m *Monitor) runProbe(ctx context.Context, domains, locks []string) {
 			lockOK++
 		}
 	}
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(ctx, rows); err != nil {
 		slog.Warn("端到端探活入库失败(忽略)", "err", err)
 		return
 	}
