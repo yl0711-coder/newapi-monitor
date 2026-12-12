@@ -582,6 +582,8 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		rootChannels.POST("/upstream/usage-history/apply", m.applySub2HistoricalDayHandler)
 		rootChannels.POST("/upstream/usage-gaps/preview", m.previewUpstreamGapRepairHandler)
 		rootChannels.POST("/upstream/usage-gaps/apply", m.applyUpstreamGapRepairHandler)
+		rootChannels.POST("/upstream/previous-bills/preview", m.previewUpstreamCarryoverHandler)
+		rootChannels.POST("/upstream/previous-bills/apply", m.applyUpstreamCarryoverHandler)
 		rootChannels.GET("/upstream/funds", m.getChannelUpstreamFundsHandler)
 		rootChannels.POST("/upstream/funds-sync", m.syncChannelUpstreamFundsHandler)
 		rootChannels.GET("/cost/sources", m.listChannelCostSourcesHandler)

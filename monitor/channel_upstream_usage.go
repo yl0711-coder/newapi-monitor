@@ -2841,12 +2841,20 @@ func persistUpstreamUsageWindowTx(tx *gorm.DB, domain string, from, to int64, ho
 	if err := tx.Where("domain = ? AND hour_ts >= ? AND hour_ts < ?", domain, from, to).Find(&existing).Error; err != nil {
 		return err
 	}
+	hours, carriedFetchedAt := retainPreviousAccountSpend(existing, hours)
 	retainedFetchedAt, err := retainSub2OmittedUsageHours(existing, hours)
 	if err != nil {
 		return err
 	}
+	for hour, fetchedAt := range carriedFetchedAt {
+		retainedFetchedAt[hour] = fetchedAt
+	}
 	existingUnit := make(map[int64]float64, len(existing))
 	for _, old := range existing {
+		if _, kept := carriedFetchedAt[old.HourTs]; old.SourceKind == upstreamUsageSourcePreviousAccount && !kept {
+			// The replaced account's unit says nothing about this account.
+			continue
+		}
 		existingUnit[old.HourTs] = old.UnitPerUSD
 	}
 	var account ChannelUpstreamAccount

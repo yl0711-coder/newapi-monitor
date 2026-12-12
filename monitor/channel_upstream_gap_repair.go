@@ -7,8 +7,11 @@ package monitor
 //
 // The repair follows the Sub2API prefix repair's safety model: preview reads
 // the upstream and returns a per-day digest; apply re-reads, re-derives the
-// digest and only then commits. It inserts hours that have no stored row,
-// never overwrites or deletes a stored hour, never touches the live tail or
+// digest and only then commits. It inserts hours that have no stored row and
+// completes hours whose stored row covers only the first part of the hour (the
+// sync stopped mid-hour); such a row is replaced only when the full hour is at
+// least as large in every metric, and its old values are archived first. It
+// never changes any other stored hour, never touches the live tail or
 // history cursors and watermarks, and writes one immutable receipt per
 // applied day. An empty or partial upstream answer is never treated as proof
 // of zero spend.
@@ -48,6 +51,8 @@ const (
 	// prefix repair. The adapter prefix marks the "missing hours only"
 	// semantics; the provider column tells the two apart as well.
 	upstreamGapRepairReceiptPrefix = "missing_hours:"
+	// Archive reason of a partial hour replaced by the complete one.
+	upstreamArchiveReasonPartialHour = "partial_hour_completed"
 )
 
 const (
@@ -86,6 +91,7 @@ type upstreamGapRepairDayView struct {
 	Reason           string  `json:"reason,omitempty"`
 	ExistingHours    int     `json:"existing_hours"`
 	MissingHours     []int   `json:"missing_hours"`
+	PartialHours     []int   `json:"partial_hours,omitempty"`
 	FetchedHours     int     `json:"fetched_hours"`
 	NonzeroHours     int     `json:"nonzero_hours"`
 	Requests         int64   `json:"requests"`
@@ -97,6 +103,7 @@ type upstreamGapRepairDayView struct {
 
 	dayTs    int64
 	existing []int64
+	partial  []ChannelUpstreamUsageHour
 	hours    []ChannelUpstreamUsageHour
 }
 
@@ -340,41 +347,46 @@ func (r *upstreamGapRepairRun) verifyAnchor(ctx context.Context, from, to int64)
 	return stored.HourTs, nil
 }
 
-// loadUpstreamGapRepairDay returns the stored hour starts of one CST day, or a
-// rejection reason when local evidence forbids an hourly gap fill.
-func loadUpstreamGapRepairDay(ctx context.Context, db *gorm.DB, domain string, dayTs int64) ([]int64, string, error) {
-	var stored []ChannelUpstreamUsageHour
-	if err := db.WithContext(ctx).Select("hour_ts", "bucket_seconds").Where("domain = ? AND hour_ts >= ? AND hour_ts < ?", domain, dayTs, dayTs+86400).
+// loadUpstreamGapRepairDay returns the stored full hours and the stored partial
+// hours of one closed CST day, or a rejection reason when local evidence
+// forbids an hourly gap fill.
+func loadUpstreamGapRepairDay(ctx context.Context, db *gorm.DB, domain string, dayTs int64) ([]int64, []ChannelUpstreamUsageHour, string, error) {
+	var stored, partial []ChannelUpstreamUsageHour
+	if err := db.WithContext(ctx).Where("domain = ? AND hour_ts >= ? AND hour_ts < ?", domain, dayTs, dayTs+86400).
 		Order("hour_ts ASC").Find(&stored).Error; err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	existing := make([]int64, 0, len(stored))
 	for _, hour := range stored {
+		if hour.HourTs%3600 == 0 && hour.BucketSeconds > 0 && hour.BucketSeconds < 3600 {
+			partial = append(partial, hour)
+			continue
+		}
 		if hour.BucketSeconds != 3600 || hour.HourTs%3600 != 0 {
-			return nil, "该日已存账单不是整点小时粒度，不能按小时补缺", nil
+			return nil, nil, "该日已存账单不是整点小时粒度，不能按小时补缺", nil
 		}
 		existing = append(existing, hour.HourTs)
 	}
 	var archived, receipts int64
-	if err := db.WithContext(ctx).Model(&ChannelUpstreamUsageArchive{}).Where("domain = ? AND hour_ts >= ? AND hour_ts < ?", domain, dayTs, dayTs+86400).Count(&archived).Error; err != nil {
-		return nil, "", err
+	if err := db.WithContext(ctx).Model(&ChannelUpstreamUsageArchive{}).Where("domain = ? AND hour_ts >= ? AND hour_ts < ? AND archive_reason <> ?", domain, dayTs, dayTs+86400, upstreamArchiveReasonPartialHour).Count(&archived).Error; err != nil {
+		return nil, nil, "", err
 	}
 	if archived != 0 {
-		return nil, "该日存在旧账户归档账单，不能作为当前账户缺口补入", nil
+		return nil, nil, "该日存在旧账户归档账单，不能作为当前账户缺口补入", nil
 	}
 	if err := db.WithContext(ctx).Model(&ChannelUpstreamHistoricalRepair{}).Where("domain = ? AND day_ts = ?", domain, dayTs).Count(&receipts).Error; err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	if receipts != 0 {
-		return nil, "该日已有补采回执，不重复补采", nil
+		return nil, nil, "该日已有补采回执，不重复补采", nil
 	}
-	return existing, "", nil
+	return existing, partial, "", nil
 }
 
 func (r *upstreamGapRepairRun) inspectDay(ctx context.Context, day string) upstreamGapRepairDayView {
 	dayTs, _, _ := parseClosedHistoricalDay(day, time.Now())
 	view := upstreamGapRepairDayView{Day: day, dayTs: dayTs, MissingHours: []int{}}
-	existing, reject, err := loadUpstreamGapRepairDay(ctx, r.m.storeDB, r.row.Domain, dayTs)
+	existing, partial, reject, err := loadUpstreamGapRepairDay(ctx, r.m.storeDB, r.row.Domain, dayTs)
 	if err != nil || reject != "" {
 		view.Status, view.Reason = upstreamGapDayRejected, reject
 		if err != nil {
@@ -382,12 +394,21 @@ func (r *upstreamGapRepairRun) inspectDay(ctx context.Context, day string) upstr
 		}
 		return view
 	}
-	view.existing, view.ExistingHours = existing, len(existing)
+	view.existing, view.partial, view.ExistingHours = existing, partial, len(existing)
+	for _, hour := range partial {
+		if hour.Provider != r.row.Provider || hour.SourceKind != r.sourceKind {
+			view.Status, view.Reason = upstreamGapDayRejected, "该日有不完整的小时来自其他账户或其他读取方式，不能补全"
+			return view
+		}
+		view.PartialHours = append(view.PartialHours, int((hour.HourTs-dayTs)/3600))
+	}
 	var missing []int64
 	for hour := dayTs; hour < dayTs+86400; hour += 3600 {
 		if !slices.Contains(existing, hour) {
 			missing = append(missing, hour)
-			view.MissingHours = append(view.MissingHours, int((hour-dayTs)/3600))
+			if h := int((hour - dayTs) / 3600); !slices.Contains(view.PartialHours, h) {
+				view.MissingHours = append(view.MissingHours, h)
+			}
 		}
 	}
 	if len(missing) == 0 {
@@ -451,6 +472,33 @@ func upstreamGapRepairPlannedCost(row ChannelUpstreamAccount, hour ChannelUpstre
 	return hour.Quota / unit, true
 }
 
+// upstreamGapRepairCoversPartial proves the complete hour still contains
+// everything the partial row had already recorded.
+func upstreamGapRepairCoversPartial(old ChannelUpstreamUsageHour, hours []ChannelUpstreamUsageHour) bool {
+	for _, hour := range hours {
+		if hour.HourTs == old.HourTs {
+			return hour.Requests >= old.Requests && hour.Tokens >= old.Tokens && hour.Quota >= old.Quota-1e-6*math.Max(1, math.Abs(old.Quota))
+		}
+	}
+	return false
+}
+
+// archivePartialHoursTx keeps the replaced values as immutable evidence.
+func archivePartialHoursTx(tx *gorm.DB, epoch, batchID string, partial []ChannelUpstreamUsageHour, now int64) error {
+	for _, old := range partial {
+		archive := ChannelUpstreamUsageArchive{
+			SourceKind: old.SourceKind, Provisional: old.Provisional, SourceCostUnits: old.SourceCostUnits, UnitPerUSD: old.UnitPerUSD,
+			ArchiveBatchID: batchID, Domain: old.Domain, AccountEpoch: epoch, ArchivedAt: now, ArchiveReason: upstreamArchiveReasonPartialHour,
+			HourTs: old.HourTs, BucketSeconds: old.BucketSeconds, Requests: old.Requests, Tokens: old.Tokens, Quota: old.Quota,
+			CostUSD: old.CostUSD, FetchedAt: old.FetchedAt, Provider: old.Provider,
+		}
+		if err := tx.Create(&archive).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *upstreamGapRepairRun) finalizeDay(view *upstreamGapRepairDayView, hours []ChannelUpstreamUsageHour) {
 	view.FetchedHours = len(hours)
 	for _, hour := range hours {
@@ -476,11 +524,18 @@ func (r *upstreamGapRepairRun) finalizeDay(view *upstreamGapRepairDayView, hours
 		view.Status, view.Reason = upstreamGapDayEmpty, "上游对缺失小时返回零用量，不能据此补成零消费"
 		return
 	}
+	for _, old := range view.partial {
+		if !upstreamGapRepairCoversPartial(old, hours) {
+			view.Status, view.Reason = upstreamGapDayRejected, "上游返回的完整小时少于已存的部分小时，不能覆盖，未写入"
+			return
+		}
+	}
 	canonical, err := json.Marshal(struct {
 		Epoch, Domain, Day, Adapter, SourceKind, Anchor string
 		Existing                                        []int64
+		Partial                                         []ChannelUpstreamUsageHour
 		Hours                                           []ChannelUpstreamUsageHour
-	}{r.epoch, r.row.Domain, view.Day, r.adapter, r.sourceKind, r.anchorDigest, view.existing, hours})
+	}{r.epoch, r.row.Domain, view.Day, r.adapter, r.sourceKind, r.anchorDigest, view.existing, view.partial, hours})
 	if err != nil {
 		view.Status, view.Reason = upstreamGapDayIncomplete, "无法生成预览摘要"
 		return
@@ -515,8 +570,8 @@ func (r *upstreamGapRepairRun) applyDay(ctx context.Context, view *upstreamGapRe
 // commitDayTx re-proves, inside the write transaction, that the account
 // identity, the stored hours of the day and the absence of archives/receipts
 // are exactly what the preview saw, then inserts each missing hour through the
-// same persist function the tail uses. Each one-hour window is empty, so the
-// function's replace step deletes nothing.
+// same persist function the tail uses. Each one-hour window is empty or
+// holds only the archived partial row, so the replace step deletes nothing else.
 func (r *upstreamGapRepairRun) commitDayTx(ctx context.Context, tx *gorm.DB, view *upstreamGapRepairDayView, actor string, now int64) error {
 	var current ChannelUpstreamAccount
 	if err := tx.First(&current, "domain = ?", r.row.Domain).Error; err != nil {
@@ -525,12 +580,15 @@ func (r *upstreamGapRepairRun) commitDayTx(ctx context.Context, tx *gorm.DB, vie
 	if newAPIUpstreamAccountEpoch(current) != r.epoch || !current.Enabled || !current.UsageSyncEnabled {
 		return errUpstreamHistoricalDayConflict
 	}
-	existing, reject, err := loadUpstreamGapRepairDay(ctx, tx, r.row.Domain, view.dayTs)
+	existing, partial, reject, err := loadUpstreamGapRepairDay(ctx, tx, r.row.Domain, view.dayTs)
 	if err != nil {
 		return err
 	}
-	if reject != "" || !slices.Equal(existing, view.existing) {
+	if reject != "" || !slices.Equal(existing, view.existing) || !slices.Equal(partial, view.partial) {
 		return errUpstreamHistoricalDayConflict
+	}
+	if err := archivePartialHoursTx(tx, r.epoch, view.Digest, partial, now); err != nil {
+		return err
 	}
 	for i := range view.hours {
 		hour := view.hours[i]

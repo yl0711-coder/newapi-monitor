@@ -936,8 +936,14 @@ func TestChannelUpstreamNewAPIHandlersProtectSecretsAndPreserveLastBalance(t *te
 		t.Fatalf("new account inherited old error-log evidence: count=%d err=%v", evidenceCount, err)
 	}
 	var usageCount, usageArchiveCount, errorArchiveCount int64
-	if err := m.storeDB.Model(&ChannelUpstreamUsageHour{}).Where("domain = ?", domain).Count(&usageCount).Error; err != nil || usageCount != 0 {
-		t.Fatalf("new account inherited old usage rows: count=%d err=%v", usageCount, err)
+	// The domain's earlier spend stays in its ledger, but only as rows marked
+	// as coming from the previous account.
+	if err := m.storeDB.Model(&ChannelUpstreamUsageHour{}).Where("domain = ?", domain).Count(&usageCount).Error; err != nil || usageCount != 1 {
+		t.Fatalf("previous account bill was not carried exactly once: count=%d err=%v", usageCount, err)
+	}
+	var carriedUsage ChannelUpstreamUsageHour
+	if err := m.storeDB.First(&carriedUsage, "domain = ?", domain).Error; err != nil || carriedUsage.SourceKind != upstreamUsageSourcePreviousAccount || carriedUsage.CostUSD != legacyUsage.CostUSD {
+		t.Fatalf("carried bill is unmarked or changed: %+v err=%v", carriedUsage, err)
 	}
 	if err := m.storeDB.Model(&ChannelUpstreamUsageArchive{}).Where("domain = ?", domain).Count(&usageArchiveCount).Error; err != nil || usageArchiveCount != 1 {
 		t.Fatalf("old account usage was not archived exactly once: count=%d err=%v", usageArchiveCount, err)
