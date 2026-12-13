@@ -7,7 +7,8 @@ package monitor
 //
 // The repair follows the Sub2API prefix repair's safety model: preview reads
 // the upstream and returns a per-day digest; apply re-reads, re-derives the
-// digest and only then commits. It inserts hours that have no stored row and
+// digest and only then commits. An Orion hour is read twice into staging, across
+// several previews if it is busy, and apply re-derives the digest from that. It inserts hours that have no stored row and
 // completes hours whose stored row covers only the first part of the hour (the
 // sync stopped mid-hour); such a row is replaced only when the full hour is at
 // least as large in every metric, and its old values are archived first. It
@@ -28,6 +29,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,7 +44,9 @@ const (
 	// (upstreamUsageMaxRequestsPerRun). Days beyond the budget are reported as
 	// not read, never as zero.
 	upstreamGapRepairMaxRequestsPerCall = 300
-	upstreamGapRepairCallTimeout        = 150 * time.Second
+	// Below the HTTP server's two-minute write timeout: a longer call would
+	// finish its work but lose its answer.
+	upstreamGapRepairCallTimeout = 100 * time.Second
 	// The identity anchor is a stored non-zero hour that closed long enough ago
 	// for the tail overlap to have re-read it; it must match the upstream now.
 	upstreamGapRepairAnchorMinAge = int64(6 * 3600)
@@ -53,6 +57,10 @@ const (
 	upstreamGapRepairReceiptPrefix = "missing_hours:"
 	// Archive reason of a partial hour replaced by the complete one.
 	upstreamArchiveReasonPartialHour = "partial_hour_completed"
+	// Orion hours are staged page by page, one lane per hour, so a busy hour
+	// continues in the next call. Older staging is read again from scratch.
+	orionGapLanePrefix        = "gap"
+	orionGapStagingMaxSeconds = int64(86400)
 )
 
 const (
@@ -68,6 +76,7 @@ const (
 var (
 	errUpstreamGapRepairRefused = errors.New("该上游账户当前不允许缺失小时补采")
 	errUpstreamGapRepairPartial = errors.New("上游返回的小时账单不完整，未写入")
+	errUpstreamGapRepairPaused  = errors.New("本次调用的上游请求预算或时间已用完，读取进度已保存，再次预览会接着读")
 	// The same pace as a normal sync run; a variable only so tests can run
 	// dense fixtures without real waiting.
 	upstreamGapRepairRequestInterval = upstreamUsageRequestInterval
@@ -100,6 +109,8 @@ type upstreamGapRepairDayView struct {
 	CostUSD          float64 `json:"cost_usd"`
 	UnitUnknownHours int     `json:"unit_unknown_hours"`
 	Digest           string  `json:"digest,omitempty"`
+	// Resumable: progress is saved; the same preview continues the read.
+	Resumable bool `json:"resumable,omitempty"`
 
 	dayTs    int64
 	existing []int64
@@ -126,6 +137,7 @@ type upstreamGapRepairRun struct {
 	sourceKind   string
 	secrets      []string
 	fetch        func(context.Context, int64, int64, *upstreamUsageRequestPacer) (upstreamUsageResult, error)
+	orion        *orionCredential // set for Orion: hours are read through staging
 	budget       *upstreamUsageRequestPacer
 	anchorDigest string
 	stopReason   string
@@ -252,7 +264,10 @@ func (m *Monitor) prepareUpstreamGapRepair(ctx context.Context, domain string) (
 			return m.syncNewAPIUsage(callCtx, row, cred, from, to, pacer)
 		}
 	case orionCredential:
-		run.adapter, run.sourceKind = upstreamUsageAdapterOrion, upstreamUsageAdapterOrion
+		run.adapter, run.sourceKind, run.orion = upstreamUsageAdapterOrion, upstreamUsageAdapterOrion, &cred
+		if err := m.discardStaleOrionGapStaging(ctx, row.Domain, now); err != nil {
+			return nil, err
+		}
 		run.fetch = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			return fetchOrionUsageWindow(callCtx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
 		}
@@ -278,6 +293,10 @@ func (r *upstreamGapRepairRun) readWindow(ctx context.Context, from, to int64) (
 	if err != nil {
 		return nil, err
 	}
+	return r.checkWindow(result, from, to)
+}
+
+func (r *upstreamGapRepairRun) checkWindow(result upstreamUsageResult, from, to int64) ([]ChannelUpstreamUsageHour, error) {
 	if result.Adapter != r.adapter || result.DataUntil != to || int64(len(result.Hours)) != (to-from)/3600 {
 		return nil, errUpstreamGapRepairPartial
 	}
@@ -290,6 +309,51 @@ func (r *upstreamGapRepairRun) readWindow(ctx context.Context, from, to int64) (
 		result.Hours[i].FetchedAt = 0
 	}
 	return result.Hours, nil
+}
+
+func orionGapLane(hour int64) string { return orionGapLanePrefix + strconv.FormatInt(hour, 10) }
+
+// readStagedOrionHour reads one hour through the same resumable, twice-read
+// staging the normal Orion sync uses. An hour may need more requests than one
+// call allows; its pages stay staged and the next call continues. A finished
+// hour is answered from staging, so apply sees exactly what preview saw.
+func (r *upstreamGapRepairRun) readStagedOrionHour(ctx context.Context, hour int64) ([]ChannelUpstreamUsageHour, error) {
+	for {
+		result, yielded, err := r.m.syncOrionUsageCheckpoint(ctx, r.row, *r.orion, orionGapLane(hour), hour, hour+3600, r.budget)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			return nil, err
+		case err == nil && !yielded:
+			return r.checkWindow(result, hour, hour+3600)
+		case ctx.Err() != nil || r.budget.calls >= r.budget.maxRequests:
+			return nil, errUpstreamGapRepairPaused
+		}
+	}
+}
+
+// discardStaleOrionGapStaging drops staging left by an abandoned repair.
+func (m *Monitor) discardStaleOrionGapStaging(ctx context.Context, domain string, now int64) error {
+	var stale []OrionUsageCheckpoint
+	if err := m.storeDB.WithContext(ctx).Where("domain = ? AND lane LIKE ? AND updated_at < ?", domain, orionGapLanePrefix+"%", now-orionGapStagingMaxSeconds).Find(&stale).Error; err != nil {
+		return err
+	}
+	for _, cp := range stale {
+		if err := m.resetOrionCheckpoint(ctx, cp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearOrionGapStagingTx(tx *gorm.DB, domain string, hours []ChannelUpstreamUsageHour) error {
+	lanes := make([]string, 0, len(hours))
+	for _, hour := range hours {
+		lanes = append(lanes, orionGapLane(hour.HourTs))
+	}
+	if err := tx.Where("domain = ? AND lane IN ?", domain, lanes).Delete(&OrionUsagePage{}).Error; err != nil {
+		return err
+	}
+	return tx.Where("domain = ? AND lane IN ?", domain, lanes).Delete(&OrionUsageCheckpoint{}).Error
 }
 
 func upstreamGapRepairCapHit(err error) bool {
@@ -311,9 +375,15 @@ func (r *upstreamGapRepairRun) readSpan(ctx context.Context, from, to int64) ([]
 	}
 	var out []ChannelUpstreamUsageHour
 	for hour := from; hour < to; hour += 3600 {
-		hours, err := r.readWindow(ctx, hour, hour+3600)
+		read := r.readStagedOrionHour
+		if r.orion == nil {
+			read = func(ctx context.Context, hour int64) ([]ChannelUpstreamUsageHour, error) {
+				return r.readWindow(ctx, hour, hour+3600)
+			}
+		}
+		hours, err := read(ctx, hour)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		out = append(out, hours...)
 	}
@@ -391,6 +461,9 @@ func (r *upstreamGapRepairRun) inspectDay(ctx context.Context, day string) upstr
 		view.Status, view.Reason = upstreamGapDayRejected, reject
 		if err != nil {
 			view.Reason = "读取本地账单失败"
+			if r.stopReason != "" { // the call ran out of time on an earlier day
+				view.Status, view.Reason = upstreamGapDayNotRead, r.stopReason
+			}
 		}
 		return view
 	}
@@ -427,6 +500,7 @@ func (r *upstreamGapRepairRun) inspectDay(ctx context.Context, day string) upstr
 		}
 		span, readErr := r.readSpan(ctx, missing[start], missing[end-1]+3600)
 		if readErr != nil {
+			view.FetchedHours = len(hours) + len(span)
 			r.classifyReadError(&view, readErr)
 			return view
 		}
@@ -440,6 +514,9 @@ func (r *upstreamGapRepairRun) inspectDay(ctx context.Context, day string) upstr
 func (r *upstreamGapRepairRun) classifyReadError(view *upstreamGapRepairDayView, err error) {
 	view.Status, view.Reason = upstreamGapDayIncomplete, sanitizeUpstreamErrorWithSecrets(err, r.secrets...)
 	switch {
+	case errors.Is(err, errUpstreamGapRepairPaused):
+		r.stopReason = err.Error()
+		view.Status, view.Reason, view.Resumable = upstreamGapDayNotRead, r.stopReason, true
 	case r.budget.calls >= r.budget.maxRequests:
 		r.stopReason = "本次调用的上游请求预算已用完，请缩小范围后重新预览"
 		view.Reason = r.stopReason
@@ -617,6 +694,11 @@ func (r *upstreamGapRepairRun) commitDayTx(ctx context.Context, tx *gorm.DB, vie
 		}
 	}
 	view.CostUSD = receipt.CostUSD
+	if r.orion != nil {
+		if err := clearOrionGapStagingTx(tx, r.row.Domain, view.hours); err != nil {
+			return err
+		}
+	}
 	return tx.Create(&receipt).Error
 }
 

@@ -281,7 +281,7 @@ func TestUpstreamGapRepairOrionFillsMissingHoursOfClosedDay(t *testing.T) {
 	}
 	got := preview.Days[0]
 	if got.Status != upstreamGapDayReady || got.ExistingHours != 10 || len(got.MissingHours) != 14 || got.MissingHours[0] != 10 ||
-		got.FetchedHours != 14 || got.NonzeroHours != 13 || got.Requests != 13 || got.CostUSD != 6.5 || calls.Load() != 15 {
+		got.FetchedHours != 14 || got.NonzeroHours != 13 || got.Requests != 13 || got.CostUSD != 6.5 || calls.Load() != 29 { // anchor, then every hour read twice
 		t.Fatalf("orion preview=%+v calls=%d", got, calls.Load())
 	}
 	applied, err := m.runUpstreamGapRepair(t.Context(), domain, []string{day}, map[string]string{day: got.Digest}, "test-operator")
