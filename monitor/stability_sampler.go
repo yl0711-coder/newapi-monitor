@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -439,15 +440,24 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 		}
 		return 0, err
 	}
-	defer release()
 	// The server-side hint is 8s; begin a fresh client deadline only after the
 	// source slot is acquired so scheduler wait cannot steal query runtime.
 	cctx, cancel := context.WithTimeout(ctx, 9*time.Second)
 	defer cancel()
 	queryStarted := time.Now()
-	if lowPriority {
-		defer func() { m.deferBackgroundSourceStart(m.stabilitySourceCooldown(time.Since(queryStarted))) }()
+	// finishSource records the low-lane cooldown for the source time actually
+	// spent, then frees the slot (same order as before). It runs once: early
+	// before the local window write, otherwise on return.
+	var finishOnce sync.Once
+	finishSource := func() {
+		finishOnce.Do(func() {
+			if lowPriority {
+				m.deferBackgroundSourceStart(m.stabilitySourceCooldown(time.Since(queryStarted)))
+			}
+			release()
+		})
 	}
+	defer finishSource()
 
 	if pending, err := m.pendingStabilityProblemStateInRange(fromTs, toTs); err != nil {
 		return 0, err
@@ -474,6 +484,12 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 		m.reportSourceQueryError(scanErr)
 		return 0, scanErr
 	}
+	// The source read is over. Free the slot and fix the cooldown before the
+	// local write so a SQLite BUSY retry neither blocks other source readers
+	// nor lengthens the source-duty cooldown. Each lane is sequential and the
+	// window is recorded only by the local commit below, so cursor and window
+	// ordering are unchanged.
+	finishSource()
 	now := time.Now().Unix()
 	if len(batch) > maxStabilityProblemRowsPerRun {
 		if err := m.ensureProblemWindowPending(windowFrom, windowTo, now); err != nil {
@@ -482,63 +498,82 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 		// 本轮探测已经达到读取预算；下一轮从最老分钟开始分页，不额外压生产库。
 		return 0, nil
 	}
-	if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
-		return m.markProblemWindowComplete(tx, windowFrom, windowTo, now, batch)
+	// The fetched batch is in memory and the replace is rollback-safe, so a
+	// local BUSY is retried instead of discarding an already paid source read.
+	if err := retryStabilityLocalWrite(ctx, func(attempt context.Context) error {
+		return m.storeDB.WithContext(attempt).Transaction(func(tx *gorm.DB) error {
+			return m.markProblemWindowComplete(tx, windowFrom, windowTo, now, batch)
+		})
 	}); err != nil {
 		return 0, fmt.Errorf("保存稳定性问题窗口: %w", err)
 	}
 	return len(aggregateStabilityProblemRows(batch)), nil
 }
 
-func (m *Monitor) loadOrExtendStabilityProblemLiveCursor(requestedFrom, requestedTo, now int64) (*StabilityProblemLiveCursor, error) {
+func (m *Monitor) loadOrExtendStabilityProblemLiveCursor(ctx context.Context, requestedFrom, requestedTo, now int64) (*StabilityProblemLiveCursor, error) {
 	var result StabilityProblemLiveCursor
 	migrationActive := m.stabilityProblemClassificationMigrationActive()
-	err := m.storeDB.Transaction(func(tx *gorm.DB) error {
-		err := tx.First(&result, 1).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && result.TrafficClassVersion != stabilityTrafficClassificationVersion {
-			next := requestedFrom
-			// Before a classification migration existed, the minute table was the
-			// only live cursor. Import that one legacy watermark once. During a raw
-			// migration it is unsafe because cold work writes the same table.
-			if !migrationActive {
-				var last struct{ Max int64 }
-				if err := tx.Raw("SELECT COALESCE(MAX(bucket_ts),0) max FROM stability_problem_ingest_states WHERE complete = ? AND traffic_class_version = ?",
-					true, stabilityTrafficClassificationVersion).Scan(&last).Error; err != nil {
-					return err
-				}
-				if last.Max > 0 && last.Max+60 < requestedFrom {
-					next = last.Max + 60
-				}
-			}
-			result = StabilityProblemLiveCursor{ID: 1, TrafficClassVersion: stabilityTrafficClassificationVersion,
-				NextTs: next, TargetThroughTs: requestedTo, Status: "running", UpdatedAt: now}
-			return tx.Save(&result).Error
-		}
-		if err != nil {
-			return err
-		}
-		changed := false
-		if result.NextTs <= 0 {
-			result.NextTs = requestedFrom
-			changed = true
-		}
-		if requestedTo > result.TargetThroughTs {
-			result.TargetThroughTs = requestedTo
-			changed = true
-		}
-		if result.NextTs < result.TargetThroughTs && result.Status != "running" {
-			result.Status = "running"
-			changed = true
-		}
-		if changed {
-			result.UpdatedAt = now
-			return tx.Save(&result).Error
-		}
-		return nil
+	// Read-then-write: a WAL upgrade conflict returns BUSY_SNAPSHOT without
+	// honoring busy_timeout. Re-run the whole local transaction (nothing from
+	// the source is replayed) within the bounded local-write budget.
+	err := retryStabilityLocalWrite(ctx, func(attempt context.Context) error {
+		result = StabilityProblemLiveCursor{}
+		return m.storeDB.WithContext(attempt).Transaction(func(tx *gorm.DB) error {
+			return loadOrExtendStabilityProblemLiveCursorTx(tx, &result, migrationActive, requestedFrom, requestedTo, now)
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
+	m.publishStabilityProblemLiveCursor(&result, requestedFrom, requestedTo)
+	return &result, nil
+}
+
+func loadOrExtendStabilityProblemLiveCursorTx(tx *gorm.DB, result *StabilityProblemLiveCursor, migrationActive bool, requestedFrom, requestedTo, now int64) error {
+	err := tx.First(result, 1).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && result.TrafficClassVersion != stabilityTrafficClassificationVersion {
+		next := requestedFrom
+		// Before a classification migration existed, the minute table was the
+		// only live cursor. Import that one legacy watermark once. During a raw
+		// migration it is unsafe because cold work writes the same table.
+		if !migrationActive {
+			var last struct{ Max int64 }
+			if err := tx.Raw("SELECT COALESCE(MAX(bucket_ts),0) max FROM stability_problem_ingest_states WHERE complete = ? AND traffic_class_version = ?",
+				true, stabilityTrafficClassificationVersion).Scan(&last).Error; err != nil {
+				return err
+			}
+			if last.Max > 0 && last.Max+60 < requestedFrom {
+				next = last.Max + 60
+			}
+		}
+		*result = StabilityProblemLiveCursor{ID: 1, TrafficClassVersion: stabilityTrafficClassificationVersion,
+			NextTs: next, TargetThroughTs: requestedTo, Status: "running", UpdatedAt: now}
+		return tx.Save(result).Error
+	}
+	if err != nil {
+		return err
+	}
+	changed := false
+	if result.NextTs <= 0 {
+		result.NextTs = requestedFrom
+		changed = true
+	}
+	if requestedTo > result.TargetThroughTs {
+		result.TargetThroughTs = requestedTo
+		changed = true
+	}
+	if result.NextTs < result.TargetThroughTs && result.Status != "running" {
+		result.Status = "running"
+		changed = true
+	}
+	if changed {
+		result.UpdatedAt = now
+		return tx.Save(result).Error
+	}
+	return nil
+}
+
+func (m *Monitor) publishStabilityProblemLiveCursor(result *StabilityProblemLiveCursor, requestedFrom, requestedTo int64) {
 	// Keep the request window visible to /ready.  The durable cursor supplies
 	// the actual through watermark; the requested bounds are not treated as
 	// proof of coverage until the cursor advances to them.
@@ -553,7 +588,6 @@ func (m *Monitor) loadOrExtendStabilityProblemLiveCursor(requestedFrom, requeste
 	if result.LastFailureAt > 0 {
 		m.problemLastFailure.Store(result.LastFailureAt)
 	}
-	return &result, nil
 }
 
 func (m *Monitor) advanceStabilityProblemLiveCursor(cursor *StabilityProblemLiveCursor, span, now int64, markSuccess bool) error {
@@ -843,7 +877,7 @@ func (m *Monitor) sampleStabilityProblemsTurn(ctx context.Context, fromTs, toTs,
 		maxWindows = 1
 	}
 	now := time.Now().Unix()
-	cursor, err := m.loadOrExtendStabilityProblemLiveCursor(requestedFrom, requestedTo, now)
+	cursor, err := m.loadOrExtendStabilityProblemLiveCursor(ctx, requestedFrom, requestedTo, now)
 	if err != nil {
 		return 0, err
 	}

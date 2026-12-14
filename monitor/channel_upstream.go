@@ -3069,6 +3069,9 @@ func (m *Monitor) persistUpstreamAccountIdentityChange(ctx context.Context, row 
 			if err := tx.Where("domain = ?", row.Domain).Delete(&NewAPIUsageBackfillSegment{}).Error; err != nil {
 				return err
 			}
+			if err := carryUpstreamUsageAfterIdentityChangeTx(tx, *row); err != nil {
+				return err
+			}
 		}
 		if err := reconcileUpstreamErrorLogAccountChange(tx, row.Domain, clearUsage, recoverErrorLogAuth, row.UpdatedAt); err != nil {
 			return err

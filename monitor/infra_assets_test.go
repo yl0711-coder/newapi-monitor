@@ -38,7 +38,7 @@ func TestInfraAssetArchiveRestoreRemoveAndNewIncarnation(t *testing.T) {
 	if m.assetView(a, now).Status != "awaiting_report" {
 		t.Fatal("AWS presence was confused with host telemetry")
 	}
-	if err := m.upsertInfra([]InfraSample{{BucketTs: now / 60 * 60, Resource: "worker", RType: "host", Metric: "cpu", Value: 12}}); err != nil {
+	if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: now / 60 * 60, Resource: "worker", RType: "host", Metric: "cpu", Value: 12}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.changeInfraAsset(ctx, a.ID, "archive", "root", a.Revision, now+1); err != nil {

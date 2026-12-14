@@ -1,6 +1,9 @@
 package monitor
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestRecentInfraAlertsUsesLiteralPrefix(t *testing.T) {
 	m := newTestMonitor(t)
@@ -22,7 +25,7 @@ func TestRetiredOriginProbesDisappearWithoutDeletingHistory(t *testing.T) {
 	m := newTestMonitor(t)
 	const target = "retired.example:80"
 	const now = int64(1800000000)
-	if err := m.upsertInfra([]InfraSample{{BucketTs: now, Resource: target, RType: "lock", Metric: "locked", Value: 0}}); err != nil {
+	if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: now, Resource: target, RType: "lock", Metric: "locked", Value: 0}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.storeDB.Create(&AlertLog{Ts: now, Kind: "infra_origin_lock", Target: target, Detail: "historical"}).Error; err != nil {

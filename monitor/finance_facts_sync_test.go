@@ -171,6 +171,7 @@ func TestSyncNextFinanceFactHourAdvancesOnlyAfterAtomicPublication(t *testing.T)
 	m.prodDB = source
 	m.cfg.FinanceEnabled = true
 	m.cfg.FinanceFactsSyncEnabled = true
+	m.cfg.FinanceGiftFactsSyncEnabled = true
 	m.cfg.UsageFactsEnabled = true
 	m.cfg.UsageFactsHistorySourceEpoch = "source-v1"
 	m.cfg.FinanceStartDate = "2026-09-01"
@@ -208,6 +209,7 @@ func TestSyncNextFinanceFactHourKeepsCursorOnIncompleteCredit(t *testing.T) {
 	m.prodDB = source
 	m.cfg.FinanceEnabled = true
 	m.cfg.FinanceFactsSyncEnabled = true
+	m.cfg.FinanceGiftFactsSyncEnabled = true
 	m.cfg.UsageFactsEnabled = true
 	m.cfg.UsageFactsHistorySourceEpoch = "source-v1"
 	m.cfg.FinanceStartDate = "2026-09-01"
@@ -247,6 +249,7 @@ func TestRunFinanceFactBackfillIsBoundedAndAdvancesChronologically(t *testing.T)
 	m.prodDB = source
 	m.cfg.FinanceEnabled = true
 	m.cfg.FinanceFactsSyncEnabled = true
+	m.cfg.FinanceGiftFactsSyncEnabled = true
 	m.cfg.UsageFactsEnabled = true
 	m.cfg.UsageFactsHistorySourceEpoch = "source-v1"
 	m.cfg.FinanceStartDate = "2026-09-01"
@@ -292,6 +295,7 @@ func TestRunFinanceFactBackfillRejectsUnsafeInvocation(t *testing.T) {
 		t.Fatal("disabled finance sync must be rejected")
 	}
 	m.cfg.FinanceFactsSyncEnabled = true
+	m.cfg.FinanceGiftFactsSyncEnabled = true
 	m.cfg.UsageFactsEnabled = true
 	m.prodDB = financeSyncSource(t)
 	if _, err := m.RunFinanceFactBackfill(context.Background(), 169); err == nil {
@@ -333,6 +337,7 @@ func TestNewFinanceFactBackfillRejectsMainStoreAndMissingFactsStore(t *testing.T
 		UsageFactsHistorySourceEpoch:       "source-v1",
 		FinanceEnabled:                     true,
 		FinanceFactsSyncEnabled:            true,
+		FinanceGiftFactsSyncEnabled:        true,
 		FinanceStartDate:                   "2026-09-01",
 		UsageFactsFullHistoryEnabled:       true,
 		UsageFactsReadEnabled:              true,
@@ -352,6 +357,7 @@ func TestFinanceFactSyncStatusIsLocalAndReportsDurableProgress(t *testing.T) {
 	m := newStabilityTestMonitor(t)
 	m.cfg.FinanceEnabled = false
 	m.cfg.FinanceFactsSyncEnabled = true
+	m.cfg.FinanceGiftFactsSyncEnabled = true
 	m.cfg.FinanceStartDate = "2026-09-01"
 	m.cfg.UsageFactsHistorySourceEpoch = "source-v1"
 	start, err := financeStartHour(m.cfg.FinanceStartDate)

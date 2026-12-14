@@ -194,7 +194,10 @@ type Settings struct {
 	// 不建财务流程、不写 NewAPI、不在页面请求中抓取上游或 AWS。
 	FinanceEnabled          bool   // MONITOR_FINANCE_ENABLED，默认 false
 	FinanceStartDate        string // MONITOR_FINANCE_START_DATE，北京时间 YYYY-MM-DD
-	FinanceFactsSyncEnabled bool   // MONITOR_FINANCE_FACTS_SYNC_ENABLED，默认 false；仅后台只读采集
+	FinanceFactsSyncEnabled bool   // MONITOR_FINANCE_FACTS_SYNC_ENABLED，默认 false；仅后台只读采集（内部账号小时事实等）
+	// 全站消费/额度调整/注册赠送小时事实（赠送主账本）单独开关。经营核算暂停期间
+	// 保持关闭：不再读取来源库，已有事实原样保留；内部账号事实不受影响。
+	FinanceGiftFactsSyncEnabled bool // MONITOR_FINANCE_GIFT_FACTS_SYNC_ENABLED，默认 false；需同时开启 FINANCE_FACTS_SYNC
 	// 持久化报表快照先只做影子写入：默认关闭，不参与读取、不改变页面结果。
 	FinanceReportSnapshotShadowEnabled bool // MONITOR_FINANCE_REPORT_SNAPSHOT_SHADOW_ENABLED，默认 false
 	FinanceReportSnapshotReadEnabled   bool // MONITOR_FINANCE_REPORT_SNAPSHOT_READ_ENABLED，默认 false；独立灰度读取闸门
@@ -516,6 +519,7 @@ func LoadSettings() Settings {
 		FinanceEnabled:                           env("MONITOR_FINANCE_ENABLED", "false") == "true",
 		FinanceStartDate:                         strings.TrimSpace(env("MONITOR_FINANCE_START_DATE", "2026-05-01")),
 		FinanceFactsSyncEnabled:                  env("MONITOR_FINANCE_FACTS_SYNC_ENABLED", "false") == "true",
+		FinanceGiftFactsSyncEnabled:              env("MONITOR_FINANCE_GIFT_FACTS_SYNC_ENABLED", "false") == "true",
 		FinanceReportSnapshotShadowEnabled:       env("MONITOR_FINANCE_REPORT_SNAPSHOT_SHADOW_ENABLED", "false") == "true",
 		FinanceReportSnapshotReadEnabled:         env("MONITOR_FINANCE_REPORT_SNAPSHOT_READ_ENABLED", "false") == "true",
 		FinanceFastSnapshotEnabled:               env("MONITOR_FINANCE_FAST_SNAPSHOT_ENABLED", "false") == "true",

@@ -129,7 +129,7 @@ func (m *Monitor) sampleInfra(ctx context.Context) {
 	if err != nil {
 		slog.Warn("infra: Lightsail 客户端初始化失败", "err", err)
 		rows := append(append(managedDiscoveryRows(bucket, "Lightsail/实例", false, 0), managedDiscoveryRows(bucket, "Lightsail/数据库", false, 0)...), managedDiscoveryRows(bucket, "Lightsail/负载均衡", false, 0)...)
-		if storeErr := m.upsertInfra(rows); storeErr != nil {
+		if storeErr := m.upsertInfra(ctx, rows); storeErr != nil {
 			slog.Warn("infra: Lightsail 发现失败状态入库失败", "err", storeErr)
 		}
 	} else {
@@ -153,7 +153,7 @@ func (m *Monitor) sampleInfra(ctx context.Context) {
 				rows = append(rows, InfraSample{BucketTs: bucket, Resource: t.name, RType: t.rtype, Metric: "disk_total_gb", Value: t.diskTotalGB})
 			}
 		}
-		if err := m.upsertInfra(rows); err != nil {
+		if err := m.upsertInfra(ctx, rows); err != nil {
 			slog.Warn("infra: Lightsail 采样入库失败(忽略)", "err", err)
 		} else if len(targets) > 0 {
 			slog.Info("infra Lightsail 采样完成", "targets", len(targets), "rows", len(rows))
@@ -162,7 +162,7 @@ func (m *Monitor) sampleInfra(ctx context.Context) {
 	// ECS/Fargate、RDS、ALB 可统一交给 CloudWatch。关闭托管资源采样时
 	// 仍保留 Lightsail、域名探活与源站锁检查，不改变 ECS 日志链路。
 	if !m.cfg.InfraManagedAWSDisabled {
-		m.sampleManagedAWSInfra(cctx, time.Now().Unix()/60*60)
+		m.sampleManagedAWSInfra(cctx, ctx, time.Now().Unix()/60*60)
 	}
 }
 

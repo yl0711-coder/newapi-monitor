@@ -74,12 +74,14 @@ func ecsServiceTaskState(ctx context.Context, client ecsTaskHealthAPI, clusterAR
 	return summarizeECSTasks(tasks), nil
 }
 
-func (m *Monitor) sampleManagedAWSInfra(ctx context.Context, bucket int64) {
+// ctx bounds the read-only AWS collection; writeCtx is the caller's lifecycle
+// context so a collection that used most of its budget can still store rows.
+func (m *Monitor) sampleManagedAWSInfra(ctx, writeCtx context.Context, bucket int64) {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(m.cfg.AWSRegion))
 	if err != nil {
 		slog.Warn("infra managed: AWS 客户端初始化失败", "err", err)
 		rows := append(append(managedDiscoveryRows(bucket, "ECS/Fargate", false, 0), managedDiscoveryRows(bucket, "RDS", false, 0)...), managedDiscoveryRows(bucket, "ALB", false, 0)...)
-		if storeErr := m.upsertInfra(rows); storeErr != nil {
+		if storeErr := m.upsertInfra(writeCtx, rows); storeErr != nil {
 			slog.Warn("infra managed: AWS 发现失败状态入库失败", "err", storeErr)
 		}
 		return
@@ -117,7 +119,7 @@ func (m *Monitor) sampleManagedAWSInfra(ctx context.Context, bucket int64) {
 	}
 
 	rows = m.filterManagedInfraRows(rows)
-	if err := m.upsertInfra(rows); err != nil {
+	if err := m.upsertInfra(writeCtx, rows); err != nil {
 		slog.Warn("infra managed: 采样入库失败(忽略本轮)", "err", err)
 		return
 	}

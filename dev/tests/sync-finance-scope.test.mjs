@@ -44,3 +44,16 @@ test('finance collection and report failures remain visible independently', () =
   assert.equal(renderFacts({ enabled: false, status: 'disabled' }).level, 'neutral');
   assert.equal(renderFacts({ enabled: true, status: 'backfilling' }).level, 'warn');
 });
+
+test('paused gift lane is neutral and says internal facts keep running', () => {
+  const result = renderFacts({ enabled: false, facts_sync_enabled: true, status: 'disabled', failure_streak: 0 });
+  assert.equal(result.level, 'neutral');
+  assert.match(result.text, /采集闸门: 注册赠送已暂停/);
+  assert.match(result.text, /内部账号事实照常只读采集/);
+  assert.match(result.text, /采集状态: 未启用/);
+  assert.match(result.text, /最近错误: 无/);
+  // The finance tab is hidden while the report is off: no dead pointer to it.
+  assert.match(result.text, /报表完整性: 经营核算已暂停/);
+  assert.match(result.text, /内部账号配置见渠道管理页/);
+  assert.doesNotMatch(result.text, /另见经营核算页/);
+});

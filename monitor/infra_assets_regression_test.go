@@ -94,7 +94,7 @@ func TestInfraAssetNewGenerationExcludesBoundaryMetricsAndContainers(t *testing.
 	if err := m.observeInfraAssets(ctx, "ls", []infraAssetObservation{row}, base+5); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.upsertInfra([]InfraSample{{BucketTs: base, Resource: "worker", RType: "host", Metric: "cpu", Value: 77}}); err != nil {
+	if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: base, Resource: "worker", RType: "host", Metric: "cpu", Value: 77}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.replaceHostContainerSnapshots("worker", []HostContainerSnapshot{{Node: "worker", Name: "old-container", State: "running", LastSeen: base + 5}}); err != nil {
@@ -108,7 +108,7 @@ func TestInfraAssetNewGenerationExcludesBoundaryMetricsAndContainers(t *testing.
 	if len(snap.Instances) != 1 || len(snap.Instances[0].Metrics) != 0 {
 		t.Fatalf("boundary metric reused: %+v", snap.Instances)
 	}
-	if err := m.upsertInfra([]InfraSample{{BucketTs: base + 60, Resource: "worker", RType: "instance", Metric: "cpu", Value: 2}}); err != nil {
+	if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: base + 60, Resource: "worker", RType: "instance", Metric: "cpu", Value: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	snap = m.computeInfraSnapshot(base + 60)

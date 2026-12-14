@@ -132,7 +132,7 @@ func TestInfraHTTPStorageFailureIsNotEmptySuccess(t *testing.T) {
 			m := newTestMonitor(t)
 			t.Cleanup(m.Close)
 			m.cfg.InfraEnabled = true
-			if err := m.upsertInfra([]InfraSample{{BucketTs: time.Now().Unix() / 60 * 60, Resource: "node", RType: "instance", Metric: "cpu", Value: 30}}); err != nil {
+			if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: time.Now().Unix() / 60 * 60, Resource: "node", RType: "instance", Metric: "cpu", Value: 30}}); err != nil {
 				t.Fatal(err)
 			}
 			if err := m.storeDB.Migrator().DropTable(table); err != nil {
@@ -169,7 +169,7 @@ func TestInfraAlertEvaluationDoesNotRequireDisplayHistory(t *testing.T) {
 	m := newTestMonitor(t)
 	t.Cleanup(m.Close)
 	now := time.Now().Unix()
-	if err := m.upsertInfra([]InfraSample{{BucketTs: now / 60 * 60, Resource: "node", RType: "instance", Metric: "cpu", Value: 99}}); err != nil {
+	if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: now / 60 * 60, Resource: "node", RType: "instance", Metric: "cpu", Value: 99}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.storeDB.Migrator().DropTable(&AlertLog{}); err != nil {
