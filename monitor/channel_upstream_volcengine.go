@@ -439,13 +439,13 @@ var errVolcengineCredentialMismatch = errors.New("火山引擎凭据与供应商
 // is still repaired.
 const volcengineSettlementLookbackDays = 35
 
-// prioritizeVolcengineSettlement re-reads a day left provisional. A day is
+// prioritizeCloudBillSettlement re-reads a day left provisional. A day is
 // final only when read at least volcengineSettleSeconds after it ends, which
 // the tail does only while the day is still in its window; if every tail read
 // on that last day failed, the day would stay provisional forever. The history
 // lane re-reads the oldest such day without moving its own cursor.
-func (m *Monitor) prioritizeVolcengineSettlement(ctx context.Context, row ChannelUpstreamAccount, now int64, plan upstreamUsageSyncPlan) (upstreamUsageSyncPlan, error) {
-	if row.Provider != upstreamProviderVolcengine || plan.backfillTo > plan.backfillFrom ||
+func (m *Monitor) prioritizeCloudBillSettlement(ctx context.Context, row ChannelUpstreamAccount, now int64, plan upstreamUsageSyncPlan) (upstreamUsageSyncPlan, error) {
+	if (row.Provider != upstreamProviderVolcengine && row.Provider != upstreamProviderTencent) || plan.backfillTo > plan.backfillFrom ||
 		(row.UsageBackfillNextSyncAt > 0 && row.UsageBackfillNextSyncAt > now) {
 		return plan, nil
 	}
