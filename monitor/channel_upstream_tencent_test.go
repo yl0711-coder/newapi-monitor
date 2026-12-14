@@ -39,7 +39,7 @@ type tencentFixture struct {
 
 func (f *tencentFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.Header.Get("X-TC-Version") != tencentBillingVersion || r.Header.Get("X-TC-Timestamp") != "1796000000" ||
-		!strings.HasPrefix(r.Header.Get("Authorization"), "TC3-HMAC-SHA256 Credential=AKIDfixture/") {
+		!strings.HasPrefix(r.Header.Get("Authorization"), "TC3-HMAC-SHA256 Credential="+tencentFixtureCred.SecretID+"/") {
 		f.t.Errorf("unsigned or malformed request: %v", r.Header)
 	}
 	if f.status != 0 {
