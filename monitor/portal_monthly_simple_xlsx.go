@@ -167,7 +167,7 @@ func simpleStatementXLSX(p monthlyStatement, sub *simpleSubscriptionBill) ([]byt
 	}
 	sheets = append(sheets,
 		simpleXLSXSheet{"账号收支", simpleAccountsSheet(p, members, ix.any, len(sheets) == 0)},
-		simpleXLSXSheet{"月度账单", simpleSummarySheet(p, opening, recharge, gift, adjustment, amount, refund, closing, sum.subConsume-sum.subRefund, ix)},
+		simpleXLSXSheet{billTerms(p).name, simpleSummarySheet(p, opening, recharge, gift, adjustment, amount, refund, closing, sum.subConsume-sum.subRefund, ix)},
 		simpleXLSXSheet{"令牌消费", simpleTokenSheet(p, ix)},
 	)
 	return simpleZipWorkbook(sheets)
@@ -292,16 +292,18 @@ func (t *tplSheet) xml(widths []float64, frozen, selected bool) string {
 }
 
 func simpleAccountsSheet(p monthlyStatement, members []simpleMemberCents, withSub, selected bool) string {
-	titles := []string{"账号", "月初余额（元）", "充值总数（元）", "消费总数（元）", "月末余额（元）", "本月支付账单"}
+	w := billTerms(p)
+	openTitle, closeTitle, payTitle := w.opening+"余额（元）", w.closing+"余额（元）", w.now+"支付账单"
+	titles := []string{"账号", openTitle, "充值总数（元）", "消费总数（元）", closeTitle, payTitle}
 	widths := []float64{17, 19, 23, 19, 18.7, 20.6}
 	if withSub {
-		titles = []string{"账号", "月初余额（元）", "充值总数（元）", "消费总数（元）", "其中套餐内（元）", "其中余额支付（元）", "月末余额（元）", "本月支付账单"}
+		titles = []string{"账号", openTitle, "充值总数（元）", "消费总数（元）", "其中套餐内（元）", "其中余额支付（元）", closeTitle, payTitle}
 		widths = []float64{17, 19, 19, 19, 19, 19, 18.7, 20.6}
 	}
 	last := rune('A' + len(titles) - 1)
 	t := &tplSheet{width: last}
 	// The approved workbook merges the title and period over A..E (not F).
-	t.row(44, span('A', last, tplTitle, tplCell{text: p.Account + " · 账号收支 · " + p.Month})...)
+	t.row(44, span('A', last, tplTitle, tplCell{text: p.Account + " · 账号收支 · " + billTitleText(p)})...)
 	t.merge('A', last-1)
 	t.row(32, cat(span('A', last-1, tplSubtitle, tplCell{text: "账单期间：" + p.From + " 至 " + p.To + "（北京时间）"}))...)
 	t.merge('A', last-1)
@@ -348,9 +350,10 @@ func simpleAccountsSheet(p monthlyStatement, members []simpleMemberCents, withSu
 
 func simpleSummarySheet(p monthlyStatement, opening, recharge, gift, adjustment, amount, refund, closing, subNet int64, ix simpleSubIndex) string {
 	withSub := ix.any
+	w := billTerms(p)
 	cr, cs := p.Credits, *p.Consumption
 	t := &tplSheet{width: 'F'}
-	t.row(44, span('A', 'F', tplTitle, tplCell{text: p.Account + " · 月度消费账单"})...)
+	t.row(44, span('A', 'F', tplTitle, tplCell{text: p.Account + " · " + w.title})...)
 	t.merge('A', 'F')
 	t.row(30, cat(span('A', 'B', tplInfo, tplCell{text: "组织名称"}), span('C', 'F', tplInfo, tplCell{text: p.Account}))...)
 	t.merge('A', 'B')
@@ -370,8 +373,8 @@ func simpleSummarySheet(p monthlyStatement, opening, recharge, gift, adjustment,
 		return r
 	}
 	money := func(c int64) tplCell { return tplCell{num: tplMoneyNum(c)} }
-	section("本月收支汇总", tplSection, 32)
-	rOpen := line("月初余额（元）", tplLabel, tplMoney, money(opening), 29)
+	section(w.now+"收支汇总", tplSection, 32)
+	rOpen := line(w.opening+"余额（元）", tplLabel, tplMoney, money(opening), 29)
 	rRecharge := line("充值合计（"+strconv.Itoa(*cr.RechargeCount)+" 次）", tplLabel, tplMoney, money(recharge), 29)
 	rGift := line("赠送合计", tplLabel, tplMoney, money(gift), 29)
 	rKnown := line("到账合计", tplKnownLabel, tplKnownMoney, tplCell{num: tplMoneyNum(recharge + gift), formula: fmt.Sprintf("ROUND(SUM(D%d:D%d),2)", rRecharge, rGift)}, 29)
@@ -402,7 +405,7 @@ func simpleSummarySheet(p monthlyStatement, opening, recharge, gift, adjustment,
 	}
 	rRefund := line("消费退款（元）", tplLabel, tplMoney, money(refund), 29)
 	rAdj := line("余额调整（元）", tplLabel, tplMoney, money(adjustment), 29)
-	line("月末余额（元）", tplSection, tplClosing, tplCell{num: tplMoneyNum(closing), formula: fmt.Sprintf("ROUND(D%d+D%d+D%d-%s+D%d,2)", rOpen, rKnown, rAdj, walletRef, rRefund)}, 38)
+	line(w.closing+"余额（元）", tplSection, tplClosing, tplCell{num: tplMoneyNum(closing), formula: fmt.Sprintf("ROUND(D%d+D%d+D%d-%s+D%d,2)", rOpen, rKnown, rAdj, walletRef, rRefund)}, 38)
 	section("额度变动记录", tplFundingBand, 32)
 	var hdr []tplCell
 	for i, title := range []string{"序号", "时间（北京时间）", "被操作账号", "金额（元）", "操作类型", "备注"} {
@@ -420,7 +423,7 @@ func simpleSummarySheet(p monthlyStatement, opening, recharge, gift, adjustment,
 			tplCell{col: 'F', style: tplText, text: note})
 	}
 	if len(cr.Rows) == 0 {
-		t.row(38, span('A', 'F', tplText, tplCell{text: "本月无额度变动"})...)
+		t.row(38, span('A', 'F', tplText, tplCell{text: w.now + "无额度变动"})...)
 		t.merge('A', 'F')
 	}
 	return t.xml([]float64{7, 23, 19, 23, 18, 19}, false, false)
@@ -475,7 +478,7 @@ func simpleTokenSheet(p monthlyStatement, ix simpleSubIndex) string {
 	}
 	last := rune('A' + len(titles) - 1)
 	t := &tplSheet{width: last}
-	t.row(44, span('A', last, tplTitle, tplCell{text: p.Account + " · 令牌消费 · " + p.Month})...)
+	t.row(44, span('A', last, tplTitle, tplCell{text: p.Account + " · 令牌消费 · " + billTitleText(p)})...)
 	t.merge('A', last)
 	t.row(32, span('A', last, tplSubtitle, tplCell{text: "账单期间：" + p.From + " 至 " + p.To + "（北京时间）"})...)
 	t.merge('A', last)

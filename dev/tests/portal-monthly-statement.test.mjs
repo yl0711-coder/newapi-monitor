@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 const html=readFileSync(new URL('../../monitor/portal.html',import.meta.url),'utf8');
 function context(extra={}){
   const ctx=vm.createContext({esc:v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),fmtNum:n=>String(n),fmtLogTime:n=>String(n),...extra});
-  for(const name of ['monthlyMoney','monthlySummaryPrecision','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','monthlyTokens','renderMonthlyMembers','renderMonthlyTokenRows','monthlyCentsOf','monthlyCentsMoney','monthlySubNet','renderMonthlySubscription','renderMonthlyStatement','renderMonthlyList','monthlyBillFilename'])vm.runInContext(html.match(new RegExp(`^function ${name}\\([^]*?^}`,'m'))[0],ctx);
+  for(const name of ['billTerms','monthlyMoney','monthlySummaryPrecision','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','monthlyTokens','renderMonthlyMembers','renderMonthlyTokenRows','monthlyCentsOf','monthlyCentsMoney','monthlySubNet','renderMonthlySubscription','renderMonthlyStatement','renderMonthlyList','monthlyBillFilename'])vm.runInContext(html.match(new RegExp(`^function ${name}\\([^]*?^}`,'m'))[0],ctx);
   return ctx;
 }
 const sample={account:'sample',published:true,publication:'a'.repeat(64),month:'2026-09',from:'2026-09-01',to:'2026-09-30',as_of:1,current_month:false,credits:{available:true,rows:[{at:2,amount:'20000.000000',method:'后台充值',kind:'recharge'}],recharge_count:1,recharge_total:'20000.000000',gift_total:'0.000000',known_total:'20000.000000',unknown:0,adjustment:'0.000000'},consumption:{requests:100,tokens:20000,amount:'0.000002',refund:'0.000000',net:'0.000002'},current_balance:'8000.000000',month_end_balance:'19999.999998'};
@@ -325,4 +325,17 @@ test('subscription bill: 总消费 − 退款 = 净消费, subscription shown ne
  assert.equal(cell('退款金额（元）'),'¥10.00');
  assert.equal(cell('净消费（元）'),'¥130.00');
  assert.doesNotMatch(out,/净消费舍入尾差/);
+});
+
+test('bills for other periods say 期初/期末/本期, monthly wording is unchanged',()=>{
+ const d={...sample,month_opening_balance:'10.000000',member_details_version:1,members:[{user_id:1,opening:'10.000000',credit_total:'20000.000000',adjustment:'0.000000',consumption:sample.consumption,closing:'20009.999998'}]};
+ const render=period=>vm.runInContext('renderMonthlyStatement(d)',context({d:{...d,...(period?{period}:{})}}));
+ for(const [period,title] of [['day:2026-12-13','日消费账单'],['week:2026-12-07','周消费账单'],['quarter:2026-Q3','季度消费账单'],['half:2026-H2','半年消费账单'],['year:2026','年度消费账单']]){
+  const out=render(period);
+  for(const text of [title,'期初余额（元）','期末余额（元）','本期收支汇总'])assert.ok(out.includes(text),period+text);
+  assert.doesNotMatch(out,/月初|月末|本月|月度/);
+ }
+ const month=render('');
+ for(const text of ['月度消费账单','月初余额（元）','月末余额（元）','本月收支汇总'])assert.ok(month.includes(text),text);
+ assert.doesNotMatch(month,/期初|期末|本期/);
 });

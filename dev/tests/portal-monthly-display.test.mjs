@@ -21,7 +21,7 @@ test('monthly summary has white content rows and restrained consistent emphasis'
 function setup(members){
  const root={contains:n=>n.attached};
  const ctx=vm.createContext({esc:v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),$:()=>root});
- for(const name of ['monthlyMoney','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','renderMonthlyMembers','renderMonthlyTokenRows','expandMonthlyTokens']){
+ for(const name of ['billTerms','monthlyMoney','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','renderMonthlyMembers','renderMonthlyTokenRows','expandMonthlyTokens']){
   vm.runInContext(source.match(new RegExp(`^function ${name}\\([^]*?^}`,'m'))[0],ctx);
  }
  ctx.monthlyDetail={member_details_version:1,token_details_version:1,credits:{},members};
