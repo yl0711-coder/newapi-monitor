@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -347,6 +348,12 @@ func TestTokenMeterNoticeStartupGraceAndSharedWait(t *testing.T) {
 // Spawn only the TLS client test with a temporary trust anchor. Production's
 // verified TLS and SMTP sender are exercised without any system trust change.
 func TestTokenMeterLocalSMTP(t *testing.T) {
+	// The client trusts the fixture certificate through SSL_CERT_FILE, which
+	// Go honours only on Linux (macOS and Windows use the system verifier).
+	// CI runs this on Linux; elsewhere the first dial fails verification.
+	if runtime.GOOS != "linux" {
+		t.Skip("SSL_CERT_FILE trust injection is supported on Linux only")
+	}
 	certServer := httptest.NewTLSServer(nil)
 	cert := certServer.TLS.Certificates[0]
 	certServer.Close()
