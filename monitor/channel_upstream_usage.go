@@ -105,9 +105,10 @@ func upstreamUsageRequestBudget(provider string, lane upstreamUsageLane) int {
 	if provider == upstreamProviderOpenOx {
 		return openOxMaxPages + 1
 	}
-	if provider == upstreamProviderOrion {
+	if provider == upstreamProviderOrion || provider == upstreamProviderTencent {
 		// One closed Orion hour must be read whole (cursor pages, no partial
 		// publish); a busy hour needs more than the shared 20-request budget.
+		// The same holds for a Tencent bill month.
 		return upstreamUsageMaxRequestsPerRun
 	}
 	return upstreamUsageHistoryMaxRequestsPerRun
@@ -146,6 +147,9 @@ func nextUpstreamUsageSyncAtForProvider(s Settings, provider, domain string, now
 	// 适配器提速到 20 分钟，也为该提供方保留至少 30 分钟的 Tail 间隔。
 	if provider == upstreamProviderAICodeWith && upstreamUsageSyncMinutes(s) < 30 {
 		s.UpstreamUsageSyncMinutes = 30
+	}
+	if provider == upstreamProviderTencent && upstreamUsageSyncMinutes(s) < tencentUsageSyncMinutes {
+		s.UpstreamUsageSyncMinutes = tencentUsageSyncMinutes
 	}
 	return nextUpstreamUsageSyncAt(s, domain, now, failures)
 }
@@ -309,7 +313,7 @@ func upstreamUsageOperationTimeout(s Settings) time.Duration {
 // cannot finish inside the 45-second history lane deadline and would fail on
 // every retry. Other providers keep the short history deadline.
 func upstreamUsageOperationTimeoutForAccount(s Settings, lane upstreamUsageLane, provider string) time.Duration {
-	if lane == upstreamUsageLaneHistory && (provider == upstreamProviderTokenForce || provider == upstreamProviderOrion) {
+	if lane == upstreamUsageLaneHistory && (provider == upstreamProviderTokenForce || provider == upstreamProviderOrion || provider == upstreamProviderTencent) {
 		return upstreamUsageOperationTimeout(s)
 	}
 	if lane == upstreamUsageLaneHistory {
@@ -2989,7 +2993,7 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			// earlier day(s) unread for good. Continue from the watermark hour;
 			// the hourly incremental path moves forward within each run's budget.
 			plan.tailFrom = row.UsageDataUntil - row.UsageDataUntil%3600
-		} else if row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderVolcengine && row.UsageDataUntil > today {
+		} else if row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderVolcengine && row.Provider != upstreamProviderTencent && row.UsageDataUntil > today {
 			overlap := int64(upstreamUsageTailOverlap / time.Second)
 			plan.tailFrom = row.UsageDataUntil - overlap
 			if plan.tailFrom < today {
@@ -3001,6 +3005,9 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			// Daily bills only, rated after the fact: always re-read whole recent
 			// China days (never hour-aligned partial days).
 			plan.tailFrom = today - volcengineTailDays*86400
+		}
+		if row.Provider == upstreamProviderTencent {
+			plan.tailFrom = today - tencentTailDays*86400
 		}
 		if row.Provider == upstreamProviderOrion && plan.tailTo-plan.tailFrom > orionTailMaxSeconds {
 			// Cursor pages are capped per run; a busy day read from midnight
@@ -3040,6 +3047,9 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			// One history run may request only a few cursor pages; import one
 			// closed hour at a time so a busy day still completes.
 			plan.backfillTo = backfill + 3600
+		}
+		if row.Provider == upstreamProviderTencent {
+			plan.backfillTo = tencentBackfillEnd(backfill, today)
 		}
 		if row.Provider == upstreamProviderAICodeWith {
 			plan.backfillTo = backfill + aiCodeWithUsageMaxDays*86400
@@ -3311,7 +3321,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	now := time.Now().Unix()
 	normalizeLegacyNewAPIBackfillBudgetState(&row, now)
 	selectNewAPIUsageAdapter(m.cfg, &row)
-	if row.Provider != upstreamProviderNewAPI && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderTokenForce && row.Provider != upstreamProviderOpenOx && row.Provider != upstreamProviderOrion && row.Provider != upstreamProviderVolcengine {
+	if row.Provider != upstreamProviderNewAPI && row.Provider != upstreamProviderSub2API && row.Provider != upstreamProviderAICodeWith && row.Provider != upstreamProviderTokenForce && row.Provider != upstreamProviderOpenOx && row.Provider != upstreamProviderOrion && row.Provider != upstreamProviderVolcengine && row.Provider != upstreamProviderTencent {
 		err := fmt.Errorf("%s 暂未验证公开使用日志接口，未自动读取日志", upstreamProviderName(row.Provider))
 		row.UsageStatus = upstreamStatusUnsupported
 		row.UsageLastAttemptAt = now
@@ -3350,12 +3360,10 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 			return fetchOrionUsageWindow(callCtx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
 		}
-	case volcengineCredential:
-		if row.Provider != upstreamProviderVolcengine {
-			return row, errVolcengineCredentialMismatch
-		}
-		syncUsage = func(callCtx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
-			return fetchVolcengineUsageWindow(callCtx, m.channelUpstreamUsageHTTPClient(), row, cred, from, to, pacer)
+	case volcengineCredential, tencentCredential:
+		syncUsage, err = m.cloudBillUsageSync(row, cred)
+		if err != nil {
+			return row, err
 		}
 	case openOxCredential:
 		if row.Provider != upstreamProviderOpenOx {
@@ -3427,7 +3435,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 	planNewAPIQuotaDataWindows(row, &plan, now)
 	plan, err = m.prioritizeSub2RecentUsage(ctx, row, now, plan)
 	if err == nil {
-		plan, err = m.prioritizeVolcengineSettlement(ctx, row, now, plan)
+		plan, err = m.prioritizeCloudBillSettlement(ctx, row, now, plan)
 	}
 	if err != nil {
 		if hasSub2PendingCloseout(row) && !errors.Is(err, context.Canceled) {

@@ -1403,7 +1403,7 @@ function resetUpstreamDiagnostic(clearRecovery=true){
 function renderUpstreamDiagnostic(data){
   const box=$('cmUpstreamDiagnostic');if(!box)return;
   const labels={ok:'通过',warning:'需确认',error:'异常',skipped:'未检测'};
-  const providers={newapi:'NewAPI',sub2api:'Sub2API',aicodewith:'AICodeWith（春秋）',tokenforce:'海南海纳（TokenForce MaaS）',openox:'OpenOx',orion:'Orion',volcengine:'火山引擎（方舟）',unknown:'尚未识别'};
+  const providers={newapi:'NewAPI',sub2api:'Sub2API',aicodewith:'AICodeWith（春秋）',tokenforce:'海南海纳（TokenForce MaaS）',openox:'OpenOx',orion:'Orion',volcengine:'火山引擎（方舟）',tencent:'腾讯云（TokenHub）',unknown:'尚未识别'};
   const confidence={configured:'按已保存类型测试',compatible:'兼容接口特征',suspected:'仅疑似，需确认',unknown:'信息不足'};
   box.hidden=false;
   box.innerHTML=`<h3>检测结果：${esc(providers[data.provider]||'尚未识别')}</h3><small>${esc(confidence[data.confidence]||'信息不足')}</small>
@@ -1502,11 +1502,15 @@ function syncUpstreamFields(){
   if(provider==='tokenforce'&&$('cmUpstreamUnitPerUSD'))$('cmUpstreamUnitPerUSD').value='1';
   document.querySelectorAll('.cm-upstream-openox').forEach(el=>el.hidden=provider!=='openox');
   document.querySelectorAll('.cm-upstream-orion').forEach(el=>el.hidden=provider!=='orion');
-  document.querySelectorAll('.cm-upstream-volcengine').forEach(el=>el.hidden=provider!=='volcengine');
+  document.querySelectorAll('.cm-upstream-volcengine').forEach(el=>el.hidden=provider!=='volcengine'&&provider!=='tencent');
+  document.querySelectorAll('.cm-upstream-volcengine-only').forEach(el=>el.hidden=provider!=='volcengine');
+  document.querySelectorAll('.cm-upstream-tencent-only').forEach(el=>el.hidden=provider!=='tencent');
+  if($('cmUpstreamVolcAKLabel'))$('cmUpstreamVolcAKLabel').textContent=provider==='tencent'?'SecretId':'AccessKey ID';
+  if($('cmUpstreamVolcSKLabel'))$('cmUpstreamVolcSKLabel').textContent=provider==='tencent'?'SecretKey':'Secret Access Key';
   const sub2AuthMode=$('cmUpstreamAuthMode')?.value||'password';
   document.querySelectorAll('.cm-upstream-sub2-password').forEach(el=>el.hidden=provider!=='sub2api'||sub2AuthMode!=='password');
   document.querySelectorAll('.cm-upstream-sub2-refresh').forEach(el=>el.hidden=provider!=='sub2api'||sub2AuthMode!=='refresh_token');
-  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine';
+  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine'||provider==='tencent';
   const usageOption=document.querySelector('.cm-upstream-usage-option');
   if(usageOption)usageOption.hidden=!usageSupported;
   if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent=provider==='aicodewith'?'同步按 Key 消费账单':provider==='sub2api'?'同步消费汇总（Sub2API）':provider==='tokenforce'?'同步调用明细（TokenForce）':'同步消费日志（NewAPI）';
@@ -1529,6 +1533,10 @@ function syncUpstreamFields(){
   if(provider==='volcengine'){
     if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent='同步按日账单（火山引擎）';
     if($('cmUpstreamUsageHelp'))$('cmUpstreamUsageHelp').textContent='读取费用中心账单明细的应付金额（人民币），按中国自然日汇总；最近三天反复复核，结算前标记待结算，不伪造小时明细';
+  }
+  if(provider==='tencent'){
+    if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent='同步按小时账单（腾讯云 TokenHub）';
+    if($('cmUpstreamUsageHelp'))$('cmUpstreamUsageHelp').textContent='每小时读取费用中心账单明细，只统计 TokenHub 的优惠后总价（人民币）；出账有延迟，最近约 6 小时不显示，24 小时内标记待结算';
   }
 }
 function upstreamState(status,enabled=true){
@@ -1713,7 +1721,7 @@ async function saveUpstream(){
   if(!cm.upstreamDomain||!cm.report?.finance?.can_edit)return;
   const provider=$('cmUpstreamProvider').value,baseURL=$('cmUpstreamBaseURL').value.trim();
   if(!baseURL){showUpstreamMessage('请填写站点地址。',true);return}
-  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine';
+  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine'||provider==='tencent';
   const payload={domain:cm.upstreamDomain.domain,provider,base_url:baseURL,cross_domain_base_url:!!$('cmUpstreamCrossDomain')?.checked,enabled:$('cmUpstreamEnabled').checked,usage_sync_enabled:usageSupported&&$('cmUpstreamUsageEnabled').checked};
   if(provider==='newapi'){
     payload.user_id=Number($('cmUpstreamUserID').value);payload.access_token=$('cmUpstreamAccessToken').value.trim();payload.session_id=$('cmUpstreamSessionID').value.trim();payload.clear_session_id=!!$('cmUpstreamClearSession')?.checked;
@@ -1724,6 +1732,10 @@ async function saveUpstream(){
   }else if(provider==='orion'){
     payload.access_token=$('cmUpstreamOrionKey').value.trim();
     if(!payload.access_token&&cm.upstreamConfig?.provider!=='orion'){showUpstreamMessage('首次连接请填写 Orion 管理密钥（smk_ 开头）。',true);return}
+  }else if(provider==='tencent'){
+    payload.access_key_id=$('cmUpstreamVolcAK').value.trim();payload.secret_access_key=$('cmUpstreamVolcSK').value.trim();
+    if(!!payload.access_key_id!==!!payload.secret_access_key){showUpstreamMessage('SecretId 和 SecretKey 需要一起填写。',true);return}
+    if(!payload.access_key_id&&cm.upstreamConfig?.provider!=='tencent'){showUpstreamMessage('首次连接请填写腾讯云账单只读子账号的 SecretId 和 SecretKey。',true);return}
   }else if(provider==='volcengine'){
     payload.access_key_id=$('cmUpstreamVolcAK').value.trim();payload.secret_access_key=$('cmUpstreamVolcSK').value.trim();
     if(!!payload.access_key_id!==!!payload.secret_access_key){showUpstreamMessage('AccessKey ID 和 Secret Access Key 需要一起填写。',true);return}
