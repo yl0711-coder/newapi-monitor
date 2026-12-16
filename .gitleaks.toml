@@ -37,6 +37,13 @@ regexTarget = "secret"
 regexes = ['''^(qrstuvwxyz012345|abcd1234567890wxyz)$''']
 
 [[rules.allowlists]]
+description = "Fake Tencent Cloud SecretId placeholder checked in a local HTTP fixture"
+condition = "AND"
+paths = ['''(^|/)monitor/channel_upstream_tencent_test\.go$''']
+regexTarget = "secret"
+regexes = ['''^AKIDfixture/$''']
+
+[[rules.allowlists]]
 description = "Documented local Docker image tag, not an API key"
 condition = "AND"
 paths = ['''(^|/)docs/channel-bill-freshness-20260908\.md$''']
