@@ -20,7 +20,7 @@ test('all release artifacts wait for secret, test and image gates', () => {
   // Reuse only for tags, only for a successful pull-request run of the same commit,
   // and only when main is an ancestor (the tested merge result is this commit).
   const reuse = job('reuse');
-  assert.match(reuse, /if \[ "\$GITHUB_REF_TYPE" = tag \]; then/);
+  assert.match(reuse, /if \[ "\$GITHUB_REF_TYPE" != tag \]; then\n\s+reason=/);
   assert.match(reuse, /head_sha=\$GITHUB_SHA&event=pull_request&status=success/);
   assert.match(reuse, /git merge-base --is-ancestor origin\/main "\$GITHUB_SHA"/);
   assert.match(reuse, /tested=false\n/);
@@ -37,6 +37,21 @@ test('all release artifacts wait for secret, test and image gates', () => {
   assert.match(job('test'), /test_ecs_cutover_preflight\.py/);
   assert.ok(job('test').includes("-p 'test_ecs_task*.py'"));
   assert.ok(job('test').includes("-p 'test_ecs_acceptance*.py'"));
+});
+
+test('manual verification cannot reuse or publish, while existing callers keep their defaults', () => {
+  assert.match(workflow, /workflow_dispatch:\s+inputs:\s+verify_only:\s+description:[^\n]*\s+type: boolean\s+default: false/);
+  const guard = "github.event_name != 'pull_request' && !inputs.verify_only";
+  assert.equal(job('image-security').split('if: ' + guard).length - 1, 2);
+  for (const name of ['build-push', 'build-nginx-ops-tools']) {
+    assert.ok(job(name).includes(guard + ' && !cancelled() &&'), name);
+  }
+  const reuse = job('reuse');
+  for (const predicate of ['[ "$VERIFY_ONLY" = true ]', '.base.ref == "main"', '.base.sha == $base',
+    '.head.sha == $sha', '.head_repository.id | tostring', 'git diff --quiet origin/main',
+    'git merge-base --is-ancestor origin/main', '(.pull_requests | length) == 1']) {
+    assert.ok(reuse.includes(predicate), predicate);
+  }
 });
 
 test('image scanner blocks unfixed high/critical findings before artifact upload; PR builds are scanned', () => {
