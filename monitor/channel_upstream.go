@@ -583,6 +583,8 @@ func upstreamProviderName(provider string) string {
 		return "Orion"
 	case upstreamProviderVolcengine:
 		return "火山引擎（方舟）"
+	case upstreamProviderTencent:
+		return "腾讯云（TokenHub）"
 	default:
 		return provider
 	}
@@ -611,6 +613,8 @@ func upstreamUsageAdapterName(provider, adapter string) string {
 		return "Orion 分页请求明细"
 	case upstreamUsageAdapterVolcengine:
 		return "火山引擎按日账单（应付金额）"
+	case upstreamUsageAdapterTencent:
+		return "腾讯云按小时账单（优惠后总价）"
 	}
 	switch provider {
 	case upstreamProviderNewAPI:
@@ -625,6 +629,8 @@ func upstreamUsageAdapterName(provider, adapter string) string {
 		return "Orion 分页请求明细"
 	case upstreamProviderVolcengine:
 		return "火山引擎按日账单（应付金额）"
+	case upstreamProviderTencent:
+		return "腾讯云按小时账单（优惠后总价）"
 	default:
 		return ""
 	}
@@ -1000,6 +1006,12 @@ func upstreamCredentialSecrets(credential any) []string {
 		if cred != nil {
 			return []string{cred.AccessKeyID, cred.SecretAccessKey}
 		}
+	case tencentCredential:
+		return []string{cred.SecretID, cred.SecretKey}
+	case *tencentCredential:
+		if cred != nil {
+			return []string{cred.SecretID, cred.SecretKey}
+		}
 	case openOxCredential:
 		return []string{cred.AccessToken}
 	case *openOxCredential:
@@ -1074,6 +1086,11 @@ func maskUpstreamAccount(provider, account string, userID int64) string {
 			return fmt.Sprintf("火山账号 ID %d · 费用中心只读 AK", userID)
 		}
 		return "费用中心只读 AK"
+	case upstreamProviderTencent:
+		if userID > 0 {
+			return fmt.Sprintf("腾讯云账号 ID %d · 账单只读密钥", userID)
+		}
+		return "账单只读密钥"
 	}
 	return "已配置"
 }
@@ -1245,6 +1262,10 @@ func upstreamAccountView(row ChannelUpstreamAccount) ChannelUpstreamAccountView 
 func decorateUpstreamUsageHealth(view *ChannelUpstreamAccountView, row ChannelUpstreamAccount, s Settings, now int64) {
 	view.UsageWorkerEnabled = s.UpstreamUsageSyncEnabled
 	limit := int64((2*upstreamUsageSyncMinutes(s) + 5) * 60)
+	if row.Provider == upstreamProviderTencent {
+		// The watermark stops before hours still waiting for their charge.
+		limit = int64((2*max(upstreamUsageSyncMinutes(s), tencentUsageSyncMinutes)+5)*60) + tencentBillDelaySeconds + 3600
+	}
 	view.UsageFreshnessLimitSeconds = limit
 	if row.UsageDataUntil > 0 && now > row.UsageDataUntil {
 		view.UsageLagSeconds = now - row.UsageDataUntil
@@ -2791,6 +2812,13 @@ func (m *Monitor) syncUpstreamCredential(ctx context.Context, row ChannelUpstrea
 		}
 		result, _, err := readVolcengineBalance(ctx, client, cred)
 		return result, cred, err
+	case upstreamProviderTencent:
+		cred, ok := credential.(tencentCredential)
+		if !ok {
+			return upstreamBalanceResult{}, credential, fmt.Errorf("腾讯云凭据格式无效")
+		}
+		result, _, err := readTencentBalance(ctx, client, cred)
+		return result, cred, err
 	default:
 		return upstreamBalanceResult{}, credential, fmt.Errorf("不支持的中转站类型")
 	}
@@ -2895,6 +2923,9 @@ func (m *Monitor) credentialForAccount(row ChannelUpstreamAccount) (any, error) 
 		return cred, m.openUpstreamCredential(row, &cred)
 	case upstreamProviderVolcengine:
 		var cred volcengineCredential
+		return cred, m.openUpstreamCredential(row, &cred)
+	case upstreamProviderTencent:
+		var cred tencentCredential
 		return cred, m.openUpstreamCredential(row, &cred)
 	default:
 		return nil, fmt.Errorf("不支持的中转站类型")
@@ -3005,7 +3036,7 @@ func reconcileUpstreamEconomicUnitTx(tx *gorm.DB, previous ChannelUpstreamAccoun
 // upstreamProviderUsesCNYLedger marks providers whose balance and bills are
 // CNY face values with unit 1 (no panel quota conversion).
 func upstreamProviderUsesCNYLedger(provider string) bool {
-	return provider == upstreamProviderTokenForce || provider == upstreamProviderVolcengine
+	return provider == upstreamProviderTokenForce || provider == upstreamProviderVolcengine || provider == upstreamProviderTencent
 }
 
 func upstreamEconomicUnitAt(row ChannelUpstreamAccount, ts int64) (float64, bool) {
@@ -3303,8 +3334,8 @@ func validateChannelUpstreamInput(in *channelUpstreamSaveInput) error {
 	in.RefreshToken = strings.TrimSpace(in.RefreshToken)
 	in.AccessKeyID = strings.TrimSpace(in.AccessKeyID)
 	in.SecretAccessKey = strings.TrimSpace(in.SecretAccessKey)
-	if in.Provider != upstreamProviderVolcengine && (in.AccessKeyID != "" || in.SecretAccessKey != "") {
-		return fmt.Errorf("AccessKey ID / Secret Access Key 只适用于火山引擎")
+	if in.Provider != upstreamProviderVolcengine && in.Provider != upstreamProviderTencent && (in.AccessKeyID != "" || in.SecretAccessKey != "") {
+		return fmt.Errorf("AccessKey ID / Secret Access Key 只适用于火山引擎和腾讯云")
 	}
 	if in.Provider != upstreamProviderNewAPI && in.SessionID != "" {
 		return fmt.Errorf("NewAPI 会话 SID 不适用于当前中转站类型")
@@ -3328,6 +3359,8 @@ func validateChannelUpstreamInput(in *channelUpstreamSaveInput) error {
 		return validateOrionInput(in)
 	case upstreamProviderVolcengine:
 		return validateVolcengineInput(in)
+	case upstreamProviderTencent:
+		return validateTencentInput(in)
 	case upstreamProviderNewAPI:
 		if in.UserID <= 0 {
 			return fmt.Errorf("NewAPI 用户 ID 必须大于 0")
@@ -3490,7 +3523,7 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	requestSecrets := []string{in.AccessToken, in.SessionID, in.APIKey, in.Password, in.RefreshToken}
+	requestSecrets := []string{in.AccessToken, in.SessionID, in.APIKey, in.Password, in.RefreshToken, in.AccessKeyID, in.SecretAccessKey}
 	requestSecrets = append(requestSecrets, in.APIKeys...)
 	requestSecrets = append(requestSecrets, in.AddAPIKeys...)
 	for _, addition := range in.AddAPIKeySlots {
@@ -3597,14 +3630,11 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 			err = fmt.Errorf("首次连接或变更 Orion 站点时必须填写管理密钥")
 		}
 		row.Account = strconv.FormatInt(row.UserID, 10)
-	case upstreamProviderVolcengine:
+	case upstreamProviderVolcengine, upstreamProviderTencent:
 		if in.AccessKeyID != "" {
-			cred := volcengineCredential{AccessKeyID: in.AccessKeyID, SecretAccessKey: in.SecretAccessKey}
-			// The balance call proves the AK/SK and returns the account ID.
 			var accountID int64
-			_, accountID, err = readVolcengineBalance(ctx, m.channelUpstreamHTTPClient(), cred)
+			credential, accountID, err = connectCloudBill(ctx, m.channelUpstreamHTTPClient(), in)
 			row.UserID = accountID
-			credential = cred
 			sameIdentity = sameIdentity && accountID == existing.UserID
 		} else if sameIdentity {
 			row.UserID = existing.UserID
@@ -3615,9 +3645,9 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 				credential, err = m.credentialForAccount(existing)
 			}
 		} else {
-			err = fmt.Errorf("首次连接火山引擎时必须填写费用中心只读子用户的 AK/SK")
+			err = fmt.Errorf("首次连接%s时必须填写账单只读子用户的密钥对", upstreamProviderName(in.Provider))
 		}
-		row.Account = "volc:" + strconv.FormatInt(row.UserID, 10)
+		row.Account = cloudBillAccountPrefix(in.Provider) + strconv.FormatInt(row.UserID, 10)
 	case upstreamProviderNewAPI:
 		row.UserID = in.UserID
 		row.Account = strconv.FormatInt(in.UserID, 10)

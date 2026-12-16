@@ -68,6 +68,9 @@ type monthlyStatement struct {
 	Members              []monthlyMemberStatement `json:"members,omitempty"`
 	TokenDetailsVersion  int                      `json:"token_details_version,omitempty"`
 	DisplayBalances      *monthlyDisplayBalances  `json:"display_balances,omitempty"`
+	// Set only on bills for other periods (portal_period_bill.go).
+	Period      string `json:"period,omitempty"` // e.g. "quarter:2026-Q3"
+	PeriodLabel string `json:"period_label,omitempty"`
 }
 
 type monthlyMemberStatement struct {

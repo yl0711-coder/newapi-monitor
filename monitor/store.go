@@ -1877,7 +1877,10 @@ func percentile(hist []int64, edges []int, maxVal int, p float64) float64 {
 	if total == 0 {
 		return 0
 	}
-	target := p / 100 * float64(total)
+	// The explicit conversion rounds the product: without it the compiler may
+	// fuse it with the subtraction below (FMA on arm64) and results would
+	// differ by platform at bucket edges.
+	target := float64(p / 100 * float64(total))
 	var cum, lower float64
 	for i, c := range hist {
 		upper := float64(maxVal)
