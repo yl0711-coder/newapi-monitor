@@ -1369,6 +1369,47 @@ func writePreMigrationRestoreReady(targetDir, manifestHash string) (bool, error)
 	return true, errors.Join(writeErr, syncErr, closeErr)
 }
 
+type preMigrationRestoreStore struct {
+	store          preMigrationSnapshotStore
+	tmp, final     string
+	staged, linked bool
+}
+
+func (item *preMigrationRestoreStore) stageAndVerify(ctx context.Context, snapshotDir string, timer *startupTimer) error {
+	store := item.store
+	if err := runStoreStage(ctx, "restore_copy_hash_sync", item.final, func() (err error) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		item.staged = true
+		defer func() { err = errors.Join(err, dst.Close()) }()
+		if err := copyVerifiedRestoreMember(ctx, dst, filepath.Join(snapshotDir, store.SnapshotFile), store); err != nil {
+			return err
+		}
+		return dst.Sync()
+	}); err != nil {
+		return fmt.Errorf("复制或校验 %s 快照失败: %w", store.Role, err)
+	}
+	inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
+	if err := runStoreStage(ctx, "restore_target_verify", item.final, func() error {
+		fileHash, size, err := verifySQLiteSnapshotFileTimed(ctx, item.tmp, inventory, timer, store.Role)
+		if err != nil {
+			return err
+		}
+		if fileHash != store.FileSHA256 || size != store.SizeBytes {
+			return errors.New("恢复文件哈希/大小不一致")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
+	}
+	return nil
+}
+
 // RestorePreMigrationSnapshot verifies and restores a set into an empty target.
 // The source digest is checked in the copy pass; the staged files get full
 // SQLite and byte verification. READY is written only after both files are durable.
@@ -1381,12 +1422,7 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 		return err
 	}
 
-	type stagedStore struct {
-		store          preMigrationSnapshotStore
-		tmp, final     string
-		staged, linked bool
-	}
-	stores := make([]stagedStore, 0, len(manifest.Stores))
+	stores := make([]preMigrationRestoreStore, 0, len(manifest.Stores))
 	targetNames := map[string]bool{preMigrationRestoreReadyName: true}
 	for _, store := range manifest.Stores {
 		if !store.Present {
@@ -1397,7 +1433,7 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 			return errors.New("store 恢复文件名冲突")
 		}
 		targetNames[store.SourceFile], targetNames[tmp] = true, true
-		stores = append(stores, stagedStore{
+		stores = append(stores, preMigrationRestoreStore{
 			store: store, tmp: filepath.Join(targetDir, tmp), final: filepath.Join(targetDir, store.SourceFile),
 		})
 	}
@@ -1446,37 +1482,8 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 	}()
 	timer := newStartupTimer()
 	for i := range stores {
-		item := &stores[i]
-		store := item.store
-		if err := runStoreStage(ctx, "restore_copy_hash_sync", item.final, func() (err error) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				return err
-			}
-			item.staged = true
-			defer func() { err = errors.Join(err, dst.Close()) }()
-			if err := copyVerifiedRestoreMember(ctx, dst, filepath.Join(snapshotDir, store.SnapshotFile), store); err != nil {
-				return err
-			}
-			return dst.Sync()
-		}); err != nil {
-			return fmt.Errorf("复制或校验 %s 快照失败: %w", store.Role, err)
-		}
-		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
-		if err := runStoreStage(ctx, "restore_target_verify", item.final, func() error {
-			fileHash, size, err := verifySQLiteSnapshotFileTimed(ctx, item.tmp, inventory, timer, store.Role)
-			if err != nil {
-				return err
-			}
-			if fileHash != store.FileSHA256 || size != store.SizeBytes {
-				return errors.New("恢复文件哈希/大小不一致")
-			}
-			return nil
-		}); err != nil {
-			return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
+		if err := stores[i].stageAndVerify(ctx, snapshotDir, timer); err != nil {
+			return err
 		}
 	}
 	if err := syncDirectory(targetDir); err != nil {
