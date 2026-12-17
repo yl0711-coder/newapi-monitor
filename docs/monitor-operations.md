@@ -300,7 +300,11 @@ docker volume ls
 docker inspect nexusapi-monitor --format '{{range .Mounts}}{{println .Name .Destination}}{{end}}'
 ```
 
-运行期 main/facts 备份已在同一应用 barrier 中执行，只有两库都通过 hash/`quick_check`、成员 revision 和 published signature 交叉校验后才发布共同 `backup-set` manifest。这仍只是“本地成套恢复点”；生产 DR 另外要求把已验证备份集复制到实例外加密不可变存储，并定期恢复到全新卷。卷外备份年龄和最近恢复演练时间必须进入外部监控；未完成前不能把 `backup_set_verified=true` 写成“DR 已绿”。
+运行期 main/facts 备份已在同一应用 barrier 中执行。成员 revision 和 published signature 仍在两库之间交叉校验；启用独立 Token 计量库后，V2 清单同时要求 `token_meter`，三份成员均须通过 hash/`quick_check`。这仍只是“本地成套恢复点”；生产 DR 另外要求把已验证备份集复制到实例外加密不可变存储，并定期恢复到全新卷。卷外备份年龄和最近恢复演练时间必须进入外部监控；未完成前不能把 `backup_set_verified=true` 写成“DR 已绿”。
+
+卷外上传先用 `python3 deploy/monitor_offsite_runtime_set.py stage <已发布清单> <不存在的暂存目录>`。V1 只有主库和事实库，V2 必须同时包含 `monitor-token-meter.db.zst`。该命令核对原始 SHA-256，生成既有命名的压缩件和 `backup-set.json`，不访问 S3。
+
+上传候选 `python3 deploy/monitor_offsite_publish.py <运行期暂存目录> <其他业务归档暂存目录> <新的 S3 尝试前缀>` 沿用产线的 `evaluator-data.tar.zst`、`monthly-statements.tar.zst` 与 `MANIFEST.sha256`。前缀末尾须为 `backup-set-<清单 set_id>-<8 至 48 字符的一次性标识>/`，不得复用旧前缀或旧完成标记。用既有上传身份，上传时配置 SHA-256，逐对象核对远端确切名称和大小，再最后上传包含各压缩件 SHA-256 的完成标记。不要靠对象总数判断，不需要扩大写入身份到 `GetObject` 或 `DeleteObject`；拉回验收需要独立授权的恢复身份。接入前请核对下游对现有 `daily/` 目录的读取逻辑、S3 策略与保留规则，并在隔离前缀完成上传、缺第三库故障和拉回新卷验收，不要直接改正式 timer。
 
 ## 恢复演练
 
@@ -309,6 +313,8 @@ docker inspect nexusapi-monitor --format '{{range .Mounts}}{{println .Name .Dest
 ### 运行期 backup-set 新卷恢复
 
 日常灾备使用 `restore-backup-set`。来源必须是独立备份卷或已下载的卷外不可变备份，不是运行中的 `/data`：
+
+从对象存储拉回时，先选同一恢复点的已完成前缀，核对 `MANIFEST.sha256` 只列出本协议允许的文件名（不含子路径或绝对路径），下载同一前缀的对象并校验压缩文件的 SHA-256，再用 `python3 deploy/monitor_offsite_runtime_set.py unpack <下载目录> <不存在的解包目录>` 核对原始 SHA-256 并恢复为 Monitor 认识的文件名。不能混用不同前缀的三份数据库；解包成功后仍需走下方的完整恢复和首次启动门禁。
 
 ```bash
 set -euo pipefail
@@ -348,6 +354,8 @@ Monitor、确认 source lease 释放，并把已验收的新卷交给目标镜�
 审计必须从受控文件注入与备份来源相同的**现用 Session Secret**和固定的
 **dedicated upstream credential secret**；不得使用假密钥。恢复库中若有旧上游
 密文，启动会在恢复副本上完成事务换钥；任一密文无法验证都必须拒绝激活。
+
+下面的审计启动块是 **V1 双库**用法。**V2 三库不得直接运行这段 V1 启动块**：V2 激活要求 `/data/token-meter.db`，并拒绝 `MONITOR_LOCAL_SNAPSHOT_ONLY=true`。V2 应在同样新建、无对外端口的 `--network none` 容器中启动，设置 `MONITOR_TOKEN_METER_STORE_PATH=/data/token-meter.db`、`MONITOR_LOCAL_SNAPSHOT_ONLY=false`、`MONITOR_USAGE_FACTS_LOCAL_READ_ONLY=false`；保留关闭来源 worker/lease 的设置并关闭 `MONITOR_LOGCHAIN_ONLY_SOURCE`、`MONITOR_LOGCHAIN_ON_DEMAND_ONLY`、真实上游/告警/邮件/AWS 采集。 `NEWAPI_LOG_DSN` 只能使用下面的不可达环回示例。若备份主库已绑定 ECS 收集身份，受控配置须沿用其接收器身份和授权配置，不能用关闭所有权闸门绕开；不启动外部采集，不发布任何端口。V2 同样验证 `/ready`、门禁已原子激活，并首次读取 `/anomalies/token/health` 成功后再签收。
 
 ```bash
 set -euo pipefail

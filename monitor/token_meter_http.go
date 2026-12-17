@@ -135,6 +135,11 @@ func (m *Monitor) tokenMeterSourceHealth(h gin.H, states map[string]TokenMeterSt
 	h["failed_windows"], h["last_error"] = failed, lastError
 }
 
+const tokenMeterIngestHealthLinkSQL = `SELECT link_status, count(*) AS n,
+ count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active
+ FROM token_meter_observations INDEXED BY idx_tm_ingest_health_cover
+ WHERE source_epoch = ? GROUP BY link_status`
+
 // tokenMeterIngestHealth fills h for /anomalies/token/health.
 func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string]TokenMeterState, epoch string, now int64) error {
 	s := states["ingest"]
@@ -143,8 +148,7 @@ func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string
 		N, Active  int64
 	}
 	var byLink []n
-	if err := db.Model(&TokenMeterObservation{}).Select("link_status, count(*) AS n, count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active", int64(math.MaxInt64)).
-		Where("source_epoch = ?", epoch).Group("link_status").Scan(&byLink).Error; err != nil {
+	if err := db.Raw(tokenMeterIngestHealthLinkSQL, int64(math.MaxInt64), epoch).Scan(&byLink).Error; err != nil {
 		return err
 	}
 	var nobs, waiting, active int64
