@@ -491,7 +491,6 @@ func verifySQLiteSnapshotFileTimed(ctx context.Context, path string, want sqlite
 		return "", 0, err
 	}
 	db.SetMaxOpenConns(1)
-	warmStartupSQLite(ctx, path, timer, role)
 	if err := timer.snapshotOperation(ctx, "snapshot_integrity", role, func() error {
 		return sqliteQuickCheckQuery(ctx, db)
 	}); err != nil {
@@ -1354,39 +1353,55 @@ func verifyPreMigrationSnapshotMember(ctx context.Context, path string, store pr
 	return nil
 }
 
-// RestorePreMigrationSnapshot restores a verified set into an empty target
-// directory. It never overwrites an existing file. Database files are copied to
-// hidden staging names and verified again; the READY marker is written last, so
-// an interrupted restore is visibly incomplete and must never be started.
 // writePreMigrationRestoreReady creates (never overwrites) and fsyncs the
-// restore-ready marker naming the manifest that was restored.
-func writePreMigrationRestoreReady(targetDir, manifestHash string) error {
+// restore-ready marker naming the manifest that was restored. Ownership is
+// reported even if writing or syncing fails, so cleanup removes only its own marker.
+func writePreMigrationRestoreReady(targetDir, manifestHash string) (bool, error) {
 	readyPath := filepath.Join(targetDir, preMigrationRestoreReadyName)
 	readyData := []byte("snapshot_manifest_sha256:" + manifestHash + "\n")
 	readyFile, err := os.OpenFile(readyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, writeErr := readyFile.Write(readyData)
 	syncErr := readyFile.Sync()
 	closeErr := readyFile.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return true, errors.Join(writeErr, syncErr, closeErr)
 }
 
+// RestorePreMigrationSnapshot verifies and restores a set into an empty target.
+// The source digest is checked in the copy pass; the staged files get full
+// SQLite and byte verification. READY is written only after both files are durable.
 func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir string) error {
 	parent = storeOperationContext(parent, "offline_restore")
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
-	manifest, manifestHash, err := loadAndVerifyPreMigrationSnapshot(ctx, snapshotDir)
+	manifest, manifestHash, err := verifyPreMigrationSnapshotMode(ctx, snapshotDir, "", false)
 	if err != nil {
 		return err
 	}
+
+	type stagedStore struct {
+		store          preMigrationSnapshotStore
+		tmp, final     string
+		staged, linked bool
+	}
+	stores := make([]stagedStore, 0, len(manifest.Stores))
+	targetNames := map[string]bool{preMigrationRestoreReadyName: true}
+	for _, store := range manifest.Stores {
+		if !store.Present {
+			continue
+		}
+		tmp := "." + store.SourceFile + ".restore-tmp"
+		if targetNames[store.SourceFile] || targetNames[tmp] {
+			return errors.New("store 恢复文件名冲突")
+		}
+		targetNames[store.SourceFile], targetNames[tmp] = true, true
+		stores = append(stores, stagedStore{
+			store: store, tmp: filepath.Join(targetDir, tmp), final: filepath.Join(targetDir, store.SourceFile),
+		})
+	}
+
 	createdTarget := false
 	info, err := os.Lstat(targetDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1409,94 +1424,90 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 		return errors.New("恢复目标必须是全新的空目录/空数据卷；拒绝覆盖现有文件")
 	}
 
-	type stagedStore struct {
-		store preMigrationSnapshotStore
-		tmp   string
-		final string
-	}
-	staged := make([]stagedStore, 0, len(manifest.Stores))
-	cleanup := true
+	cleanup, readyCreated := true, false
 	defer func() {
 		if !cleanup {
 			return
 		}
-		for _, item := range staged {
-			_ = os.Remove(item.tmp)
-			_ = os.Remove(item.final)
+		if readyCreated {
+			_ = os.Remove(filepath.Join(targetDir, preMigrationRestoreReadyName))
 		}
-		_ = os.Remove(filepath.Join(targetDir, preMigrationRestoreReadyName))
+		for _, item := range stores {
+			if item.staged {
+				_ = os.Remove(item.tmp)
+			}
+			if item.linked {
+				_ = os.Remove(item.final)
+			}
+		}
 		if createdTarget {
 			_ = os.Remove(targetDir)
 		}
 	}()
-	targetNames := make(map[string]bool)
-	for _, store := range manifest.Stores {
-		if !store.Present {
-			continue
-		}
-		if targetNames[store.SourceFile] {
-			return fmt.Errorf("两个 store 的恢复文件名冲突: %s", store.SourceFile)
-		}
-		targetNames[store.SourceFile] = true
-		item := stagedStore{
-			store: store,
-			tmp:   filepath.Join(targetDir, "."+store.SourceFile+".restore-tmp"),
-			final: filepath.Join(targetDir, store.SourceFile),
-		}
-		src, err := os.Open(filepath.Join(snapshotDir, store.SnapshotFile))
-		if err != nil {
-			return err
-		}
-		dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			_ = src.Close()
-			return err
-		}
-		// Register the staging path immediately so copy/fsync/verification errors
-		// cannot leave a plausible-looking partial database behind.
-		staged = append(staged, item)
-		copyErr := copyMigrationSnapshot(ctx, dst, src, store)
-		syncErr := dst.Sync()
-		dstCloseErr := dst.Close()
-		srcCloseErr := src.Close()
-		if copyErr != nil {
-			return fmt.Errorf("复制 %s 快照失败: %w", store.Role, copyErr)
-		}
-		if syncErr != nil {
-			return fmt.Errorf("恢复 %s 快照落盘失败: %w", store.Role, syncErr)
-		}
-		if dstCloseErr != nil {
-			return dstCloseErr
-		}
-		if srcCloseErr != nil {
-			return srcCloseErr
+	timer := newStartupTimer()
+	for i := range stores {
+		item := &stores[i]
+		store := item.store
+		if err := runStoreStage(ctx, "restore_copy_hash_sync", item.final, func() (err error) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				return err
+			}
+			item.staged = true
+			defer func() { err = errors.Join(err, dst.Close()) }()
+			if err := copyVerifiedRestoreMember(ctx, dst, filepath.Join(snapshotDir, store.SnapshotFile), store); err != nil {
+				return err
+			}
+			return dst.Sync()
+		}); err != nil {
+			return fmt.Errorf("复制或校验 %s 快照失败: %w", store.Role, err)
 		}
 		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
-		fileHash, size, err := verifySQLiteSnapshotFile(ctx, item.tmp, inventory)
-		if err != nil || fileHash != store.FileSHA256 || size != store.SizeBytes {
-			if err == nil {
-				err = errors.New("恢复文件哈希/大小不一致")
+		if err := runStoreStage(ctx, "restore_target_verify", item.final, func() error {
+			fileHash, size, err := verifySQLiteSnapshotFileTimed(ctx, item.tmp, inventory, timer, store.Role)
+			if err != nil {
+				return err
 			}
+			if fileHash != store.FileSHA256 || size != store.SizeBytes {
+				return errors.New("恢复文件哈希/大小不一致")
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
 		}
 	}
 	if err := syncDirectory(targetDir); err != nil {
 		return err
 	}
-	for _, item := range staged {
+	for i := range stores {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item := &stores[i]
 		// A hard-link publication is same-filesystem and fails if the final name
 		// appeared concurrently; unlike os.Rename on Unix it cannot overwrite.
 		if err := os.Link(item.tmp, item.final); err != nil {
 			return fmt.Errorf("发布恢复文件 %s 失败: %w", item.store.SourceFile, err)
 		}
+		item.linked = true
 		if err := os.Remove(item.tmp); err != nil {
 			return fmt.Errorf("清理恢复暂存文件 %s 失败: %w", filepath.Base(item.tmp), err)
 		}
+		item.staged = false
 	}
-	if err := writePreMigrationRestoreReady(targetDir, manifestHash); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if readyCreated, err = writePreMigrationRestoreReady(targetDir, manifestHash); err != nil {
 		return err
 	}
 	if err := syncDirectory(targetDir); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	cleanup = false

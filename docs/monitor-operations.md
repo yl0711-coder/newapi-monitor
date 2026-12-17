@@ -505,6 +505,8 @@ docker run --rm --network none --entrypoint /app/monitor \
 
 本地目录演练可执行 `dev/restore-pre-migration.sh SNAPSHOT_DIR EMPTY_TARGET_DIR`；目标目录可以不存在，但若已存在必须完全为空。
 
+大库回滚计时以停止候选服务到旧版真实可用为准。恢复日志中的 `restore_copy_hash_sync` 包含复制、源文件 SHA-256 和落盘；`restore_target_verify` 包含新卷 SQLite 完整性、结构、逐表计数和文件 SHA-256。压缩快照同时核对压缩文件与解压后的字节，不需要先写一份解压临时库。任一检查失败都不能生成恢复完成标记。
+
 恢复命令必须完整成功并由候选镜像再次核对双库/manifest/READY 后，才可在受控 Compose override 中同时把 `image` 固定为 `$OLD_IMAGE`、把 `/data` 卷改为 `$RESTORE_DATA_VOLUME`。旧制品可能没有 `/live`、`/ready`，此时只能用其既有 `/health` 加登录 ACL、倍率版本、历史趋势和 facts 功能探针签收，不能把404写成健康失败。迁移前恢复的半完成标记不被旧镜像识别，因此任何恢复命令非零、READY缺失或双库复核未完成时，严禁启动旧镜像。验收完成前保留原迁移后数据卷；**不得把旧镜像直接指向已经执行过新 schema 迁移的原卷。**
 
 ## 功能降级与回滚
