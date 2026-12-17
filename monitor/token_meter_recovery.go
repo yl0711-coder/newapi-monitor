@@ -62,7 +62,8 @@ func (m *Monitor) tokenMeterCopyRoom() error {
 	if err := syscall.Statfs(filepath.Dir(m.cfg.TokenMeterStorePath), &fs); err != nil {
 		return err
 	}
-	if int64(fs.Bavail)*int64(fs.Bsize) < source+(8<<30)+(256<<20) {
+	free := int64(fs.Bavail * uint64(fs.Bsize))
+	if free < source+(8<<30)+(256<<20) {
 		return errTokenMeterCapacity
 	}
 	return nil
