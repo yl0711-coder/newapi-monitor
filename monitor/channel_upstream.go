@@ -108,7 +108,8 @@ type ChannelUpstreamAccount struct {
 	// after this account exhausts a bounded NewAPI tail request budget; "paged"
 	// after one closed hour needed more pages than a round allows (see
 	// NewAPIUsageTailCheckpoint).
-	UsageTailMode string `gorm:"size:16;column:usage_tail_mode"`
+	UsageTailMode       string `gorm:"size:16;column:usage_tail_mode"`
+	UsageReviewProgress string `gorm:"size:160;column:usage_review_progress"`
 	// 当天尾部刷新与历史回填分别退避。历史某一天异常不能拖慢当天数据，
 	// 也不能在每次尾部刷新时无节制重试同一个高流量窗口。
 	UsageBackfillLastAttemptAt    int64  `gorm:"column:usage_backfill_last_attempt_at"`
@@ -325,6 +326,7 @@ type ChannelUpstreamAccountView struct {
 	UsageAdapter                  string                            `json:"usage_adapter,omitempty"`
 	UsageAdapterName              string                            `json:"usage_adapter_name,omitempty"`
 	UsageTailMode                 string                            `json:"usage_tail_mode,omitempty"`
+	UsageReviewProgress           string                            `json:"usage_review_progress,omitempty"`
 	UsageGranularity              string                            `json:"usage_granularity,omitempty"`
 	// FinanceRequiredFrom is an internal, report-scoped lower bound. Channel
 	// management leaves it zero and therefore continues to verify the exact
@@ -1225,6 +1227,7 @@ func upstreamAccountView(row ChannelUpstreamAccount) ChannelUpstreamAccountView 
 		UsageAdapter:                  row.UsageAdapter,
 		UsageAdapterName:              upstreamUsageAdapterName(row.Provider, row.UsageAdapter),
 		UsageTailMode:                 row.UsageTailMode,
+		UsageReviewProgress:           row.UsageReviewProgress,
 		UsageGranularity:              upstreamUsageGranularity(row.Provider, row.UsageAdapter),
 		UsageConsecutiveFails:         row.UsageConsecutiveFails,
 		UsageBackfillLastSuccessAt:    row.UsageBackfillLastSuccessAt,
@@ -1899,8 +1902,11 @@ func (m *Monitor) sharedUpstreamHTTPClient() *http.Client {
 }
 
 func upstreamResponseMessage(body []byte) string {
+	// Sub2API returns a numeric code with a string reason; NewAPI returns a
+	// string code. A numeric code must not make the whole message disappear.
 	var payload struct {
-		Code    string          `json:"code"`
+		Code    json.RawMessage `json:"code"`
+		Reason  string          `json:"reason"`
 		Message string          `json:"message"`
 		Error   json.RawMessage `json:"error"`
 		Detail  string          `json:"detail"`
@@ -1908,8 +1914,13 @@ func upstreamResponseMessage(body []byte) string {
 	if json.Unmarshal(body, &payload) != nil {
 		return ""
 	}
+	var code string
+	_ = json.Unmarshal(payload.Code, &code)
 	message := payload.Message
-	if hint := newAPIAccessTokenHint(payload.Code); hint != "" {
+	if hint := newAPIAccessTokenHint(code); hint != "" {
+		return sanitizeUpstreamError(errors.New(strings.TrimSpace(message + " " + hint)))
+	}
+	if hint := sub2APIAuthHint(payload.Reason); hint != "" {
 		return sanitizeUpstreamError(errors.New(strings.TrimSpace(message + " " + hint)))
 	}
 	if message == "" && len(payload.Error) > 0 && string(payload.Error) != "null" {
@@ -2141,6 +2152,22 @@ func newAPIRefreshSessionID(raw json.RawMessage, fallback string) string {
 
 // newAPIAccessTokenHint explains NewAPI's personal access token errors, which
 // arrive as English messages with a stable code.
+// sub2APIAuthHint explains Sub2API login/refresh rejections that otherwise
+// all surface as the same HTTP 401.
+func sub2APIAuthHint(reason string) string {
+	switch reason {
+	case "SESSION_BINDING_MISMATCH":
+		return "（上游开启了会话绑定：令牌只能在登录时的 IP 和浏览器使用，Monitor 无法接入，需上游关闭会话绑定）"
+	case "REFRESH_TOKEN_INVALID":
+		return "（Refresh Token 无效或已被使用：每个令牌只能用一次，请重新登录后复制新的 data.refresh_token）"
+	case "REFRESH_TOKEN_EXPIRED":
+		return "（Refresh Token 已过期，请重新登录后导入）"
+	case "REFRESH_TOKEN_REUSED", "TOKEN_REVOKED":
+		return "（上游已撤销这次登录，请重新登录后导入新的 Refresh Token）"
+	}
+	return ""
+}
+
 func newAPIAccessTokenHint(code string) string {
 	switch code {
 	case "ACCESS_TOKEN_LEGACY_RETIRED":
@@ -3066,7 +3093,7 @@ func (m *Monitor) persistUpstreamAccountIdentityChange(ctx context.Context, row 
 	if row.UpdatedAt <= 0 {
 		row.UpdatedAt = time.Now().Unix()
 	}
-	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return m.retryUpstreamAccountWrite(ctx, row, func(tx *gorm.DB) error {
 		var previous ChannelUpstreamAccount
 		loadErr := tx.First(&previous, "domain = ?", row.Domain).Error
 		if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
@@ -3100,6 +3127,9 @@ func (m *Monitor) persistUpstreamAccountIdentityChange(ctx context.Context, row 
 			if err := tx.Where("domain = ?", row.Domain).Delete(&NewAPIUsageBackfillSegment{}).Error; err != nil {
 				return err
 			}
+			if err := clearUsageResumeTx(tx, row.Domain); err != nil {
+				return err
+			}
 			if err := carryUpstreamUsageAfterIdentityChangeTx(tx, *row); err != nil {
 				return err
 			}
@@ -3127,7 +3157,7 @@ func (m *Monitor) persistAICodeWithAccountChange(ctx context.Context, row *Chann
 	if row.UpdatedAt <= 0 {
 		row.UpdatedAt = now
 	}
-	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return m.retryUpstreamAccountWrite(ctx, row, func(tx *gorm.DB) error {
 		if clearUsage {
 			if err := archiveUpstreamIdentityDataTx(tx, *row, row.UpdatedAt); err != nil {
 				return err
@@ -3198,6 +3228,9 @@ func (m *Monitor) persistAICodeWithAccountChange(ctx context.Context, row *Chann
 				return err
 			}
 			if err := tx.Where("domain = ?", row.Domain).Delete(&NewAPIUsageBackfillSegment{}).Error; err != nil {
+				return err
+			}
+			if err := clearUsageResumeTx(tx, row.Domain); err != nil {
 				return err
 			}
 		}
@@ -3778,6 +3811,7 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 		row.UsageLastAttemptAt, row.UsageLastSuccessAt = existing.UsageLastAttemptAt, existing.UsageLastSuccessAt
 		row.UsageNextSyncAt, row.UsageBackfillCursor, row.UsageBackfillDone, row.UsageDataUntil = existing.UsageNextSyncAt, existing.UsageBackfillCursor, existing.UsageBackfillDone, existing.UsageDataUntil
 		row.UsageAdapter, row.UsageTailMode = existing.UsageAdapter, existing.UsageTailMode
+		row.UsageReviewProgress = existing.UsageReviewProgress
 		row.UsageConsecutiveFails = existing.UsageConsecutiveFails
 		row.UsageBackfillLastAttemptAt, row.UsageBackfillLastSuccessAt = existing.UsageBackfillLastAttemptAt, existing.UsageBackfillLastSuccessAt
 		row.UsageBackfillNextSyncAt, row.UsageBackfillConsecutiveFails = existing.UsageBackfillNextSyncAt, existing.UsageBackfillConsecutiveFails
@@ -3799,6 +3833,7 @@ func (m *Monitor) saveChannelUpstreamHandler(c *gin.Context) {
 		row.UsageBackfillNextSyncAt, row.UsageBackfillConsecutiveFails = 0, 0
 		row.UsageBackfillLastError = ""
 		row.UsageBackfillProgress = ""
+		row.UsageReviewProgress = ""
 	}
 	if !row.UsageSyncEnabled {
 		row.UsageStatus, row.UsageNextSyncAt = upstreamStatusDisabled, 0

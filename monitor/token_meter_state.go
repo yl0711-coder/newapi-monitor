@@ -45,11 +45,11 @@ func tokenMeterReportRepairGaps(tx *gorm.DB, epoch string, from, to int64) ([]to
 	return gaps, err
 }
 
-// Each retry opens a new transaction on the main store. Source rows, edge
+// Each retry opens a new transaction on the metering store. Source rows, edge
 // evidence and SMTP delivery must stay outside this callback.
 func (m *Monitor) tokenMeterLocalWrite(ctx context.Context, write func(*gorm.DB) error) error {
 	return retryUpstreamLocalStore(ctx, func() error {
-		return m.storeDB.WithContext(ctx).Transaction(write)
+		return m.tokenMeterStore().WithContext(ctx).Transaction(write)
 	})
 }
 
@@ -181,7 +181,7 @@ func (m *Monitor) releaseTokenMeter(ctx context.Context, state TokenMeterState, 
 		fields["last_failure_reason"] = code
 		fields["error"] = code
 	}
-	_ = retryUpstreamLocalStore(short, func() error { return tokenMeterCommit(m.storeDB.WithContext(short), state, fields) })
+	_ = retryUpstreamLocalStore(short, func() error { return tokenMeterCommit(m.tokenMeterStore().WithContext(short), state, fields) })
 }
 
 func tokenMeterProjectionJSON(value any) string {

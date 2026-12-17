@@ -3,6 +3,8 @@ package monitor
 import (
 	"context"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // upstreamLocalStoreBetweenRetries is a test seam: it runs after a busy
@@ -33,4 +35,17 @@ func retryUpstreamLocalStore(ctx context.Context, operation func() error) error 
 		case <-timer.C:
 		}
 	}
+}
+
+// retryUpstreamAccountWrite runs one main-store transaction for an account
+// change and repeats it briefly while another writer holds the SQLite lock.
+// Only the local transaction is repeated; credential checks against the
+// upstream have already finished. The row is restored before each attempt
+// because the transaction may adjust it.
+func (m *Monitor) retryUpstreamAccountWrite(ctx context.Context, row *ChannelUpstreamAccount, write func(*gorm.DB) error) error {
+	original := *row
+	return retryUpstreamLocalStore(ctx, func() error {
+		*row = original
+		return m.storeDB.WithContext(ctx).Transaction(write)
+	})
 }

@@ -44,7 +44,9 @@ func (q tokenMeterExportRequest) packageScope(grant json.RawMessage) (tokenMeter
 	return s, true
 }
 
-func (s tokenMeterPackageScope) authorize(tx *gorm.DB, g tokenMeterGrant) error {
+// authorize checks the selection in tx. Channel ownership periods live in
+// the main store and are read through main.
+func (s tokenMeterPackageScope) authorize(tx, main *gorm.DB, g tokenMeterGrant) error {
 	if len(s.Members) == 0 || len(s.Members) > 100 || s.From < g.From || s.To > g.To || s.From >= s.To {
 		return errTokenGrant
 	}
@@ -66,14 +68,12 @@ func (s tokenMeterPackageScope) authorize(tx *gorm.DB, g tokenMeterGrant) error 
 	// ownership. At most 200 primary-key results perform indexed as-of reads.
 	const projection = `SELECT f.source_epoch,f.log_id,f.supplier,f.channel_id,f.occurred_at,f.current,
 		f.revision=m.revision AS selected,
-		CASE WHEN json_valid(f.evidence_json) THEN json_extract(f.evidence_json,'$.vendor') END AS vendor,
-		(SELECT d.domain FROM finance_channel_domain_periods d WHERE d.channel_id=f.channel_id AND d.from_hour_ts>0 AND d.from_hour_ts<=f.occurred_at ORDER BY d.from_hour_ts DESC LIMIT 1) AS recorded_domain
+		CASE WHEN json_valid(f.evidence_json) THEN json_extract(f.evidence_json,'$.vendor') END AS vendor
 		FROM members m JOIN token_meter_findings f ON f.source_epoch=? AND f.log_id=m.log_id AND `
 	var current []struct {
 		TokenMeterFinding
-		RecordedDomain *string
-		Selected       bool
-		Vendor         string
+		Selected bool
+		Vendor   string
 	}
 	err := tx.Raw("WITH members(log_id,revision) AS (VALUES "+values+") "+projection+"f.revision=m.revision UNION ALL "+projection+"f.current=1", args...).Scan(&current).Error
 	if err != nil {
@@ -82,10 +82,18 @@ func (s tokenMeterPackageScope) authorize(tx *gorm.DB, g tokenMeterGrant) error 
 	if len(current) != 2*len(s.Members) {
 		return errTokenGrant
 	}
+	owners := make([][2]int64, len(current))
+	for i, f := range current {
+		owners[i] = [2]int64{f.ChannelID, f.OccurredAt}
+	}
+	recorded, err := tokenMeterRecordedDomains(main, owners)
+	if err != nil {
+		return err
+	}
 	selectedVendor := map[int64]tokenMeterVendorEvidence{}
 	currentVendor := map[int64]tokenMeterVendorEvidence{}
-	for _, f := range current {
-		if !g.allows(f.TokenMeterFinding) || f.OccurredAt < s.From || f.OccurredAt >= s.To || f.RecordedDomain == nil || *f.RecordedDomain != g.ID {
+	for i, f := range current {
+		if !g.allows(f.TokenMeterFinding) || f.OccurredAt < s.From || f.OccurredAt >= s.To || recorded[i] == nil || *recorded[i] != g.ID {
 			return errTokenGrant
 		}
 		if f.Vendor != "" {
@@ -147,7 +155,7 @@ func (m *Monitor) authorizeTokenMeterDownload(tx *gorm.DB, e TokenMeterExport, g
 	} else if json.Unmarshal([]byte(e.ScopeJSON), &scope) != nil || !bytes.Equal(scope.Grant, grant) {
 		return errTokenGrant
 	}
-	return scope.authorize(tx, g)
+	return scope.authorize(tx, m.tokenMeterMainTx(tx), g)
 }
 
 func tokenMeterArchiveMember(z *zip.Reader, name string, limit int64) ([]byte, error) {
@@ -249,4 +257,22 @@ func (m *Monitor) legacyTokenMeterPackageScope(tx *gorm.DB, e TokenMeterExport, 
 		return scope, errTokenGrant
 	}
 	return scope, nil
+}
+
+// tokenMeterRecordedDomains returns the hourly ownership record in force at
+// each (channel, time) pair, or nil when none exists. The zero-hour baseline
+// cannot certify ownership. Callers pass at most 200 pairs.
+func tokenMeterRecordedDomains(main *gorm.DB, at [][2]int64) ([]*string, error) {
+	out := make([]*string, len(at))
+	for i, p := range at {
+		var rows []struct{ Domain *string }
+		err := main.Raw("SELECT domain FROM finance_channel_domain_periods WHERE channel_id=? AND from_hour_ts>0 AND from_hour_ts<=? ORDER BY from_hour_ts DESC LIMIT 1", p[0], p[1]).Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) > 0 {
+			out[i] = rows[0].Domain
+		}
+	}
+	return out, nil
 }

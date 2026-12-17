@@ -186,7 +186,7 @@ func TestTokenMeterContinuousRoundRecovery(t *testing.T) {
 		m.runTokenMeterSourceRound(t.Context(), now)
 		for local := range 6 {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			err := m.runTokenMeterAssessmentRound(ctx, now.Add(time.Duration(5*local)*time.Second))
+			_, err := m.runTokenMeterAssessmentRound(ctx, now.Add(time.Duration(5*local)*time.Second))
 			cancel()
 			if err != nil {
 				t.Fatal(err)

@@ -41,6 +41,8 @@ const (
 	storeBackupTimeout            = 10 * time.Minute
 	storeBackupPrefix             = "monitor-"
 	usageFactsBackupPrefix        = "usage-facts-"
+	tokenMeterBackupPrefix        = "token-meter-"
+	storeMeterBackupVersion       = 2
 	storeBackupSetPrefix          = "backup-set-"
 	storeBackupSuffix             = ".db"
 	storeBackupSetSuffix          = ".json"
@@ -95,6 +97,7 @@ type storeBackupSetManifest struct {
 	SourceIdentity          string                   `json:"source_identity,omitempty"`
 	Main                    *storeBackupFileManifest `json:"main,omitempty"`
 	Facts                   *storeBackupFileManifest `json:"facts,omitempty"`
+	Meter                   *storeBackupFileManifest `json:"token_meter,omitempty"`
 	ActiveMemberManifestSHA string                   `json:"active_member_manifest_sha256,omitempty"`
 	PublishedSignatureSHA   string                   `json:"published_signature_sha256,omitempty"`
 	PublishedFingerprint    string                   `json:"published_fingerprint,omitempty"`
@@ -109,18 +112,19 @@ type storeBackupSetManifest struct {
 // preceding IN_PROGRESS marker makes a crash between the two file publications
 // fail closed instead of treating the missing facts database as a clean install.
 type storeBackupRestoreReady struct {
-	Version                 int                     `json:"version"`
-	MigrationPlan           string                  `json:"migration_plan"`
-	SetID                   string                  `json:"set_id"`
-	ManifestSHA256          string                  `json:"manifest_sha256"`
-	Main                    storeBackupFileManifest `json:"main"`
-	Facts                   storeBackupFileManifest `json:"facts"`
-	ActiveMemberManifestSHA string                  `json:"active_member_manifest_sha256"`
-	PublishedSignatureSHA   string                  `json:"published_signature_sha256"`
-	PublishedFingerprint    string                  `json:"published_fingerprint"`
-	PublishedRangeStart     int64                   `json:"published_range_start"`
-	PublishedThrough        int64                   `json:"published_through"`
-	ServingGeneration       int64                   `json:"serving_generation"`
+	Version                 int                      `json:"version"`
+	MigrationPlan           string                   `json:"migration_plan"`
+	SetID                   string                   `json:"set_id"`
+	ManifestSHA256          string                   `json:"manifest_sha256"`
+	Main                    storeBackupFileManifest  `json:"main"`
+	Facts                   storeBackupFileManifest  `json:"facts"`
+	Meter                   *storeBackupFileManifest `json:"token_meter,omitempty"`
+	ActiveMemberManifestSHA string                   `json:"active_member_manifest_sha256"`
+	PublishedSignatureSHA   string                   `json:"published_signature_sha256"`
+	PublishedFingerprint    string                   `json:"published_fingerprint"`
+	PublishedRangeStart     int64                    `json:"published_range_start"`
+	PublishedThrough        int64                    `json:"published_through"`
+	ServingGeneration       int64                    `json:"serving_generation"`
 }
 
 // StoreReliabilityStatus 是 Monitor 自有 SQLite 的只读运维状态。它不返回
@@ -726,7 +730,8 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 						continue
 					}
 				}
-				if _, err := m.createStoreBackupSet(ctx, now, mainEnabled, factsEnabled); err != nil {
+				_, backupErr := m.createStoreBackupSet(ctx, now, mainEnabled, factsEnabled)
+				if err := backupErr; err != nil {
 					if storeBackupWasCommitted(err) {
 						nextBackupAt = now.Add(m.storeBackupInterval())
 						retentionPending = true
@@ -739,7 +744,7 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 					slog.Info("Monitor 双库成套在线备份完成")
 				}
 				delay := m.storeBackupInterval()
-				if retentionPending && delay > storeBackupDailyRetryDelay {
+				if (retentionPending || errors.Is(backupErr, errMeterBackupWaiting)) && delay > storeBackupDailyRetryDelay {
 					delay = storeBackupDailyRetryDelay
 				}
 				timer := time.NewTimer(delay)
@@ -1012,13 +1017,18 @@ func verifyStoreBackupSetManifest(ctx context.Context, manifestPath string) (sto
 	// pre-migration snapshot/AutoMigrate gate. Treating the current plan ID as
 	// the format version would make all existing disaster-recovery sets unusable
 	// at the exact moment an upgrade is deployed.
-	if manifest.Version != storeBackupSetVersion || strings.TrimSpace(manifest.MigrationPlan) == "" || manifest.SetID == "" ||
+	if !manifest.validMembers() || strings.TrimSpace(manifest.MigrationPlan) == "" || manifest.SetID == "" ||
 		filepath.Base(manifestPath) != storeBackupSetPrefix+manifest.SetID+storeBackupSetSuffix ||
 		(manifest.Main == nil && manifest.Facts == nil) {
 		return manifest, errors.New("备份集 manifest 版本/标识无效")
 	}
 	dir := filepath.Dir(manifestPath)
 	var mainPath, factsPath string
+	if manifest.Meter != nil {
+		if _, err = verifyStoreBackupSetFile(ctx, dir, manifest.Meter); err != nil {
+			return manifest, fmt.Errorf("Token 计量库备份校验失败: %w", err)
+		}
+	}
 	if manifest.Main != nil {
 		mainPath, err = verifyStoreBackupSetFile(ctx, dir, manifest.Main)
 		if err != nil {
@@ -1079,7 +1089,7 @@ func loadStoreRestoreReadyRecord(readyPath string) (storeBackupRestoreReady, err
 	if err := json.Unmarshal(data, &ready); err != nil {
 		return ready, err
 	}
-	if ready.Version != storeBackupRestoreVersion || ready.MigrationPlan == "" || ready.SetID == "" || ready.ManifestSHA256 == "" {
+	if !ready.validMembers() || ready.MigrationPlan == "" || ready.SetID == "" || ready.ManifestSHA256 == "" {
 		return ready, errors.New("恢复 READY 版本/计划/标识无效")
 	}
 	return ready, nil
@@ -1094,6 +1104,11 @@ func loadAndVerifyStoreRestoreReady(ctx context.Context, readyPath, mainPath, fa
 		return errors.New("恢复 READY 文件名与启动配置不匹配")
 	}
 	dir := filepath.Dir(mainPath)
+	if ready.Meter != nil {
+		if _, err := verifyStoreBackupSetFile(ctx, dir, ready.Meter); err != nil {
+			return fmt.Errorf("恢复 Token 计量库启动校验失败: %w", err)
+		}
+	}
 	verifiedMain, err := verifyStoreBackupSetFile(ctx, dir, &ready.Main)
 	if err != nil {
 		return fmt.Errorf("恢复主库启动校验失败: %w", err)
@@ -1172,6 +1187,9 @@ func (m *Monitor) preflightStoreRestoreActivation(parent context.Context, mainPa
 		if activeRecord.Main.File != filepath.Base(mainPath) || activeRecord.Facts.File != filepath.Base(factsPath) {
 			return errors.New("恢复 ACTIVATED 记录与 main/facts 启动文件名不匹配")
 		}
+		if err := m.checkMeterActivation(mainDir, activeRecord); err != nil {
+			return err
+		}
 		for _, path := range []string{mainPath, factsPath} {
 			info, err := os.Lstat(path)
 			if err != nil {
@@ -1215,6 +1233,13 @@ func (m *Monitor) preflightStoreRestoreActivation(parent context.Context, mainPa
 	// use the same bounded maintenance budget as backup/restore.
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
+	ready, err := loadStoreRestoreReadyRecord(readyPath)
+	if err != nil {
+		return err
+	}
+	if err = m.checkMeterActivation(mainDir, ready); err != nil {
+		return err
+	}
 	if err := loadAndVerifyStoreRestoreReady(ctx, readyPath, mainPath, factsPath); err != nil {
 		return fmt.Errorf("恢复卷启动门禁失败: %w", err)
 	}
@@ -1232,7 +1257,42 @@ func (m *Monitor) preflightStoreRestoreActivation(parent context.Context, mainPa
 	return syncDirectory(mainDir)
 }
 
-// RestoreStoreBackupSet restores one verified runtime main+facts backup set
+func (m *Monitor) markBackupSetFailed(mainEnabled, factsEnabled bool) {
+	failedAt := time.Now().Unix()
+	m.storeBackupSetLastFailure.Store(failedAt)
+	m.storeBackupSetVerified.Store(false)
+	if mainEnabled {
+		m.storeBackupLastFailure.Store(failedAt)
+	}
+	if factsEnabled {
+		m.usageFactsBackupLastFailure.Store(failedAt)
+	}
+}
+
+func prepareStoreRestoreDirectory(targetDir string) error {
+	info, err := os.Lstat(targetDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(targetDir, 0o700); err != nil {
+			return fmt.Errorf("创建恢复目录失败: %w", err)
+		}
+	} else if err != nil {
+		return err
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("恢复目标不得是符号链接")
+	} else if !info.IsDir() {
+		return errors.New("恢复目标不是目录")
+	}
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return errors.New("恢复目标必须是全新的空目录/空数据卷；拒绝覆盖现有文件")
+	}
+	return nil
+}
+
+// RestoreStoreBackupSet restores one verified runtime main+facts [+meter] backup set
 // into a brand-new empty directory/volume.  It never opens a production DSN,
 // never overwrites an existing file, stages both databases under hidden names,
 // re-runs hash/quick_check and the cross-store member/publication signature,
@@ -1263,24 +1323,8 @@ func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, main
 	manifestDigest := sha256.Sum256(manifestData)
 	manifestHash := hex.EncodeToString(manifestDigest[:])
 
-	info, err := os.Lstat(targetDir)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.Mkdir(targetDir, 0o700); err != nil {
-			return fmt.Errorf("创建恢复目录失败: %w", err)
-		}
-	} else if err != nil {
+	if err := prepareStoreRestoreDirectory(targetDir); err != nil {
 		return err
-	} else if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("恢复目标不得是符号链接")
-	} else if !info.IsDir() {
-		return errors.New("恢复目标不是目录")
-	}
-	entries, err := os.ReadDir(targetDir)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return errors.New("恢复目标必须是全新的空目录/空数据卷；拒绝覆盖现有文件")
 	}
 	type restoreStore struct {
 		role       string
@@ -1295,6 +1339,12 @@ func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, main
 	stores := []restoreStore{
 		{role: "main", expected: manifest.Main, tmp: filepath.Join(targetDir, "."+mainName+".restore-tmp"), final: filepath.Join(targetDir, mainName)},
 		{role: "facts", expected: manifest.Facts, tmp: filepath.Join(targetDir, "."+factsName+".restore-tmp"), final: filepath.Join(targetDir, factsName)},
+	}
+	if manifest.Meter != nil {
+		if mainName == tokenMeterStoreFile || factsName == tokenMeterStoreFile {
+			return errors.New("恢复目标与 Token 计量库重名")
+		}
+		stores = append(stores, restoreStore{role: "token_meter", expected: manifest.Meter, tmp: filepath.Join(targetDir, "."+tokenMeterStoreFile+".restore-tmp"), final: filepath.Join(targetDir, tokenMeterStoreFile)})
 	}
 	busyPath := filepath.Join(targetDir, storeBackupRestoreBusyName)
 	readyPath := filepath.Join(targetDir, storeBackupRestoreReadyName)
@@ -1448,6 +1498,12 @@ func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, main
 		PublishedFingerprint: manifest.PublishedFingerprint, PublishedRangeStart: manifest.PublishedRangeStart,
 		PublishedThrough: manifest.PublishedThrough, ServingGeneration: manifest.ServingGeneration,
 	}
+	if manifest.Meter != nil {
+		restored := *manifest.Meter
+		restored.File = tokenMeterStoreFile
+		readyRecord.Meter = &restored
+		readyRecord.Version = storeMeterBackupVersion
+	}
 	readyData, err := json.MarshalIndent(readyRecord, "", "  ")
 	if err != nil {
 		return err
@@ -1502,12 +1558,9 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	m.storeBackupMu.Lock()
 	defer m.storeBackupMu.Unlock()
 	dir := m.storeBackupDir()
-	paths := make([]string, 0, 2)
-	if mainEnabled {
-		paths = append(paths, m.cfg.StorePath)
-	}
-	if factsEnabled {
-		paths = append(paths, m.cfg.UsageFactsStorePath)
+	paths := m.backupSourcePaths(mainEnabled, factsEnabled)
+	if mainEnabled && m.tokenMeterMigrating.Load() {
+		return "", errMeterBackupWaiting
 	}
 	if err := preflightStoreBackupSpace(dir, paths...); err != nil {
 		failedAt := time.Now().Unix()
@@ -1535,15 +1588,7 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		for _, path := range created {
 			_ = os.Remove(path)
 		}
-		failedAt := time.Now().Unix()
-		m.storeBackupSetLastFailure.Store(failedAt)
-		m.storeBackupSetVerified.Store(false)
-		if mainEnabled {
-			m.storeBackupLastFailure.Store(failedAt)
-		}
-		if factsEnabled {
-			m.usageFactsBackupLastFailure.Store(failedAt)
-		}
+		m.markBackupSetFailed(mainEnabled, factsEnabled)
 		return "", err
 	}
 
@@ -1587,6 +1632,18 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	// Both immutable snapshots exist. Hash/signature verification and
 	// publication only read the copies and do not need the live barriers.
 	unlockSources()
+	if mainEnabled && m.separateMeterBackup() {
+		meterPath, err := m.createSQLiteBackup(ctx, now, m.tokenMeterDB, tokenMeterBackupPrefix, &atomic.Int64{}, &atomic.Int64{}, &atomic.Int64{}, false)
+		if err != nil {
+			return fail(err)
+		}
+		created = append(created, meterPath)
+		manifest.Meter, err = storeBackupFile(ctx, meterPath)
+		if err != nil {
+			return fail(err)
+		}
+		manifest.Version = storeMeterBackupVersion
+	}
 	if mainEnabled && factsEnabled {
 		var active map[int64]int64
 		manifest.ActiveMemberManifestSHA, active, err = hashStoreMemberManifest(ctx, mainPath)

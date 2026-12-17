@@ -176,7 +176,7 @@ func (m *Monitor) persistTokenMeterPageFacts(tx *gorm.DB, epoch string, facts []
 		return err
 	}
 	if hasReceipts {
-		if err := tokenMeterCarryPageReceipts(tx, epoch, ids, facts); err != nil {
+		if err := tokenMeterCarryPageReceipts(tx, m.tokenMeterMainTx(tx), epoch, ids, facts); err != nil {
 			return err
 		}
 	}

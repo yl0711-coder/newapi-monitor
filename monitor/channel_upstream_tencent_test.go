@@ -226,6 +226,14 @@ func tencentRow(id, begin, cost, used string) tencentBillItem {
 		Components: []tencentBillComponent{{RealCost: cost, UsedAmount: used, UsedAmountUnit: "1000token"}}}
 }
 
+func tencentMinuteRow(id, begin, cost, used string) tencentBillItem {
+	row := tencentRow(id, begin, cost, used)
+	start, _ := time.ParseInLocation("2006-01-02 15:04:05", begin, cstLocation)
+	row.FeeEndTime = start.Add(59 * time.Second).Format("2006-01-02 15:04:05")
+	row.PayModeName, row.ActionType = "按量计费", "按量计费实时结"
+	return row
+}
+
 var tencentFixtureAccount = ChannelUpstreamAccount{Domain: "tencent.test", Provider: upstreamProviderTencent}
 
 func TestTencentUsageWindowPublishesSettledHours(t *testing.T) {
@@ -239,8 +247,8 @@ func TestTencentUsageWindowPublishesSettledHours(t *testing.T) {
 		// Accounts counting by charge time bill the last hours in the next month.
 		"2026-12": {
 			tencentRow("c", "2026-11-30 23:00:00", "1.5", "2"),
-			tencentRow("d", "2026-12-02 03:00:00", "2.5", "3"),
-			tencentRow("late", "2026-12-02 04:00:00", "7", "7"), // may still be charged
+			tencentRow("d", "2026-12-02 01:00:00", "2.5", "3"),
+			tencentRow("late", "2026-12-02 02:00:00", "7", "7"), // may still be charged
 		},
 	})
 	from := time.Date(2026, 11, 30, 0, 0, 0, 0, cstLocation).Unix()
@@ -251,15 +259,15 @@ func TestTencentUsageWindowPublishesSettledHours(t *testing.T) {
 	if want := "[2026-11+0 2026-11+3 2026-12+0 2026-12+3]"; fmt.Sprint(f.calls) != want {
 		t.Errorf("calls = %v", f.calls)
 	}
-	// 10:20 minus the 6 h charge delay: the hour starting 04:00 is not settled.
-	end := time.Date(2026, 12, 2, 4, 0, 0, 0, cstLocation).Unix()
+	// 10:20 minus the 8 h charge delay: the hour starting 02:00 is not settled.
+	end := time.Date(2026, 12, 2, 2, 0, 0, 0, cstLocation).Unix()
 	if result.DataUntil != end || int64(len(result.Hours)) != (end-from)/3600 || result.Adapter != upstreamUsageAdapterTencent {
 		t.Fatalf("until=%d hours=%d", result.DataUntil, len(result.Hours))
 	}
 	want := map[int]struct {
 		cost   float64
 		tokens int64
-	}{21: {0.30000003, 46984}, 23: {1.5, 2000}, 51: {2.5, 3000}}
+	}{21: {0.30000003, 46984}, 23: {1.5, 2000}, 49: {2.5, 3000}}
 	for i, hour := range result.Hours {
 		w := want[i]
 		provisional := hour.HourTs+3600+86400 > now.Unix()
@@ -273,6 +281,109 @@ func TestTencentUsageWindowPublishesSettledHours(t *testing.T) {
 	}
 }
 
+func TestTencentUsageWindowAggregatesMinuteRowsAcrossPagesAndMonths(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, cstLocation)
+	from := time.Date(2026, 11, 30, 22, 0, 0, 0, cstLocation).Unix()
+	begin := "2026-11-30 23:59:00"
+	edge := tencentMinuteRow("edge", begin, "0.10000001", "2.125")
+	edge.FeeEndTime = "2026-12-01 00:00:00" // exclusive end, still belongs to November
+	rows := []tencentBillItem{tencentMinuteRow("prior", "2026-11-30 23:00:00", "0.20000002", "3"), edge}
+	// Several independent billing components can share the same usage minute.
+	for i := range 301 {
+		rows = append(rows, tencentMinuteRow(fmt.Sprintf("m-%d", i), "2026-12-01 00:07:00", "0.00000001", "0.001"))
+	}
+	f, client := startTencentBillServer(t, now, map[string][]tencentBillItem{
+		"2026-11": {tencentRow("hour", "2026-11-30 22:00:00", "2", "1")},
+		"2026-12": rows,
+	})
+	got, err := fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, from, from+3*3600, nil)
+	if err != nil || len(got.Hours) != 3 || got.DataUntil != from+3*3600 {
+		t.Fatalf("result=%+v err=%v", got, err)
+	}
+	for i, want := range []struct {
+		cost   float64
+		tokens int64
+	}{{2, 1000}, {0.30000003, 5125}, {0.00000301, 301}} {
+		h := got.Hours[i]
+		if h.HourTs != from+int64(i)*3600 || h.BucketSeconds != 3600 || h.CostUSD != want.cost || h.Tokens != want.tokens || h.Provisional {
+			t.Errorf("hour %d = %+v, want %+v", i, h, want)
+		}
+	}
+	if want := "[2026-11+0 2026-11+1 2026-12+0 2026-12+300 2026-12+303]"; fmt.Sprint(f.calls) != want {
+		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+func TestTencentUsageWindowHoldsAndRereadsLateMinuteCharge(t *testing.T) {
+	from := time.Date(2026, 12, 16, 17, 0, 0, 0, cstLocation)
+	clock := from.Add(8*time.Hour + 10*time.Minute) // only 7h10 after the hour ends
+	f, client := startTencentBillServer(t, clock, map[string][]tencentBillItem{})
+	tencentNow = func() time.Time { return clock }
+	read := func() upstreamUsageResult {
+		t.Helper()
+		got, err := fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, from.Unix(), from.Add(time.Hour).Unix(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := read(); len(got.Hours) != 0 || got.DataUntil != from.Unix() || len(f.calls) != 0 {
+		t.Fatalf("not-yet-due hour was published: %+v, calls=%v", got, f.calls)
+	}
+	f.months["2026-12"] = []tencentBillItem{tencentMinuteRow("first", "2026-12-16 17:50:00", "0.12", "2")}
+	clock = from.Add(9 * time.Hour)
+	if got := read(); len(got.Hours) != 1 || !got.Hours[0].Provisional || got.Hours[0].CostUSD != 0.12 {
+		t.Fatalf("first read: %+v", got)
+	}
+	f.months["2026-12"] = append(f.months["2026-12"], tencentMinuteRow("late", "2026-12-16 17:59:00", "0.03", "1"))
+	clock = from.Add(25 * time.Hour)
+	if got := read(); len(got.Hours) != 1 || got.Hours[0].Provisional || got.Hours[0].CostUSD != 0.15 || got.Hours[0].Tokens != 3000 {
+		t.Fatalf("late charge lost or counted twice: %+v", got)
+	}
+}
+
+func TestTencentUsageWindowFindsLateChargeInNextBillMonth(t *testing.T) {
+	from := time.Date(2026, 11, 30, 12, 0, 0, 0, cstLocation)
+	now := time.Date(2026, 12, 1, 13, 0, 0, 0, cstLocation)
+	f, client := startTencentBillServer(t, now, map[string][]tencentBillItem{
+		"2026-12": {tencentMinuteRow("late", "2026-11-30 12:45:00", "0.5", "2")},
+	})
+	got, err := fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, from.Unix(), from.Add(75*time.Minute).Unix(), nil)
+	if err != nil || len(got.Hours) != 1 || got.DataUntil != from.Add(time.Hour).Unix() ||
+		got.Hours[0].CostUSD != 0.5 || got.Hours[0].Tokens != 2000 || got.Hours[0].Provisional {
+		t.Fatalf("last-day usage missed in the next bill month or partial hour published: %+v err=%v", got, err)
+	}
+	if want := "[2026-11+0 2026-12+0 2026-12+1]"; fmt.Sprint(f.calls) != want {
+		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+func TestTencentUsageWindowRejectsOverlapAndDuplicateMinuteRows(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, cstLocation)
+	from := time.Date(2026, 11, 30, 23, 0, 0, 0, cstLocation).Unix()
+	minute := tencentMinuteRow("minute", "2026-11-30 23:30:00", "1", "1")
+	hour := tencentRow("hour", "2026-11-30 23:00:00", "1", "1")
+	for _, tc := range []struct {
+		name string
+		prev []tencentBillItem
+		next []tencentBillItem
+		want string
+	}{
+		{"hour then minute", []tencentBillItem{hour}, []tencentBillItem{minute}, "重叠"},
+		{"minute then hour", []tencentBillItem{minute}, []tencentBillItem{hour}, "重叠"},
+		{"same ID within month", []tencentBillItem{minute, minute}, nil, "重复"},
+		{"same ID in both bill months", []tencentBillItem{minute}, []tencentBillItem{minute}, "跨月重复"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{"2026-11": tc.prev, "2026-12": tc.next})
+			got, err := fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, from, from+3600, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || got.Hours != nil || got.DataUntil != 0 {
+				t.Fatalf("unsafe rows published: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestTencentUsageWindowRejectsUnsafeRows(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, cstLocation)
 	from := time.Date(2026, 11, 18, 0, 0, 0, 0, cstLocation).Unix()
@@ -283,6 +394,11 @@ func TestTencentUsageWindowRejectsUnsafeRows(t *testing.T) {
 	other.BusinessCode = "p_cvm"
 	empty := tencentRow("x", begin, "1", "1")
 	empty.Components = nil
+	unknownMinute := tencentMinuteRow("x", begin, "1", "1")
+	unknownMinute.ActionType = ""
+	prepaidMinute := tencentMinuteRow("x", begin, "1", "1")
+	prepaidMinute.PayModeName = "包年包月"
+	badMinute := tencentMinuteRow("x", "2026-11-18 05:00:01", "1", "1")
 	for name, row := range map[string]tencentBillItem{
 		"prepaid span":     prepaid,
 		"half past":        tencentRow("x", "2026-11-18 05:30:00", "1", "1"),
@@ -291,6 +407,9 @@ func TestTencentUsageWindowRejectsUnsafeRows(t *testing.T) {
 		"blank amount":     tencentRow("x", begin, "", "1"),
 		"bad amount":       tencentRow("x", begin, "NaN", "1"),
 		"negative usage":   tencentRow("x", begin, "1", "-1"),
+		"unknown minute":   unknownMinute,
+		"prepaid minute":   prepaidMinute,
+		"unaligned minute": badMinute,
 		"unparseable time": {ID: "x", BusinessCode: tencentTokenHubProduct},
 	} {
 		_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{"2026-11": {tencentRow("ok", begin, "1", "1"), row}})
@@ -348,6 +467,43 @@ func TestTencentSyncPlan(t *testing.T) {
 	decorateUpstreamUsageHealth(&view, row, s, now)
 	if view.UsageFresh {
 		t.Error("stopped sync shown as fresh")
+	}
+	early := today + 2*3600
+	row.UsageBackfillCursor = today - 86400
+	plan := planUpstreamUsageSync(row, early, 90)
+	if plan.backfillFrom != row.UsageBackfillCursor || plan.backfillTo != today-6*3600 {
+		t.Errorf("history would skip hours still waiting for a charge: %+v", plan)
+	}
+	row.UsageBackfillCursor = plan.backfillTo
+	resumed := planUpstreamUsageSync(row, today+8*3600, 90)
+	if resumed.backfillFrom != plan.backfillTo || resumed.backfillTo != today {
+		t.Errorf("history would not resume the previous day: %+v", resumed)
+	}
+}
+
+func TestTencentTailKeepsPreviouslyPublishedHoursBeyondNewCutoff(t *testing.T) {
+	m := newChannelUpstreamTestMonitor(t)
+	t.Cleanup(m.Close)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, cstLocation).Unix()
+	cutoff := tencentPublishThrough(now)
+	old := ChannelUpstreamUsageHour{Domain: tencentFixtureAccount.Domain, Provider: upstreamProviderTencent,
+		SourceKind: upstreamUsageAdapterTencent, HourTs: cutoff, BucketSeconds: 3600,
+		CostUSD: 1.75, Quota: 1.75, FetchedAt: now - 3600, Provisional: true}
+	if err := m.storeDB.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	plan := upstreamUsageSyncPlan{tailFrom: cutoff - 3600, tailTo: now}
+	result := upstreamUsageResult{DataUntil: cutoff, Hours: []ChannelUpstreamUsageHour{{
+		Domain: old.Domain, Provider: old.Provider, SourceKind: old.SourceKind, HourTs: cutoff - 3600,
+		BucketSeconds: 3600, CostUSD: 0.35, Quota: 0.35, Provisional: true,
+	}}}
+	if err := m.persistUpstreamUsageTail(t.Context(), tencentFixtureAccount, plan, &result, now); err != nil {
+		t.Fatal(err)
+	}
+	var rows []ChannelUpstreamUsageHour
+	if err := m.storeDB.Where("domain=?", old.Domain).Order("hour_ts").Find(&rows).Error; err != nil ||
+		len(rows) != 2 || rows[0].CostUSD != 0.35 || rows[1].CostUSD != old.CostUSD || rows[1].FetchedAt != old.FetchedAt {
+		t.Fatalf("new cutoff erased or replaced existing data: %+v err=%v", rows, err)
 	}
 }
 
@@ -407,7 +563,11 @@ func TestTencentSaveSyncAndCorrection(t *testing.T) {
 	months := map[string][]tencentBillItem{}
 	add := func(id string, ts int64, cost string) {
 		month := hourText(ts)[:7]
-		months[month] = append(months[month], tencentRow(id, hourText(ts), cost, "2"))
+		row := tencentRow(id, hourText(ts), cost, "2")
+		if ts >= recent {
+			row = tencentMinuteRow(id, hourText(ts+59*60), cost, "2")
+		}
+		months[month] = append(months[month], row)
 	}
 	add("recent", recent, "1.25")
 	add("old", oldDay+5*3600, "0.5")
@@ -508,5 +668,20 @@ func TestTencentSaveSyncAndCorrection(t *testing.T) {
 	}
 	if got := read()[recent]; got.CostUSD != 2 || len(read()) != len(hours) {
 		t.Fatalf("late charge not applied: %+v", got)
+	}
+}
+
+func TestTencentNonHourlyRowIsNamedInError(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, cstLocation)
+	from := time.Date(2026, 11, 18, 0, 0, 0, 0, cstLocation).Unix()
+	row := tencentRow("x", "2026-11-18 00:00:00", "1", "1")
+	row.FeeEndTime = "2026-11-18 23:59:59"
+	row.PayModeName, row.ActionType = "按量计费", "按量计费日结"
+	row.Components[0].ItemCodeName = "联网搜索"
+	_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{"2026-11": {row}})
+	_, err := fetchTencentUsageWindow(context.Background(), client, tencentFixtureAccount, tencentFixtureCred, from, from+86400, nil)
+	want := "使用时间 2026-11-18 00:00:00 至 2026-11-18 23:59:59，计费模式 按量计费，交易类型 按量计费日结，计费项 联网搜索"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v", err)
 	}
 }

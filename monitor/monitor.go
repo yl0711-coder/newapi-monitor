@@ -84,6 +84,15 @@ type Monitor struct {
 	// nginxEvidenceDB 是短期、高基数的入口请求证据库。它与主库、用量事实库
 	// 分离；损坏、锁或满盘只会关闭 evidence lane，不影响现有 Monitor 页面。
 	nginxEvidenceDB *gorm.DB
+	// tokenMeterDB holds the high-churn Token metering tables. A file-backed
+	// main store keeps them in a separate SQLite file so their write lock never
+	// delays configuration saves or sampler writes. Nil means the main store.
+	tokenMeterDB *gorm.DB
+	// tokenMeterMigrating is true while rows from the main store are copied.
+	tokenMeterMigrating      atomic.Bool
+	tokenMeterMigrationTotal atomic.Int64
+	tokenMeterMigrationDone  atomic.Int64
+	tokenMeterMigrationRetry atomic.Bool
 	// cloudWatchLogs 是独立、惰性初始化的只读证据 lane。默认关闭且不从
 	// New/Start/现有路由触发；它不复用生产 MySQL 或 Usage 的查询闸门。
 	cloudWatchLogs *cloudWatchLogsRuntime
@@ -550,6 +559,9 @@ func validateMonitorStartupSettings(s Settings) (Settings, []ECSLogPolicy, error
 	// Keep normalization after the original token/ECS validation, not before it.
 	if strings.TrimSpace(s.UsageFactsStorePath) == "" && storeUsesFile(s.StorePath) {
 		s.UsageFactsStorePath = filepath.Join(filepath.Dir(s.StorePath), "usage-facts.db")
+	}
+	if strings.TrimSpace(s.TokenMeterStorePath) == "" && storeUsesFile(s.StorePath) {
+		s.TokenMeterStorePath = filepath.Join(filepath.Dir(s.StorePath), tokenMeterStoreFile)
 	}
 	// Preserve the existing validation order and optional-module policies.
 	for _, validate := range []func(Settings) error{
@@ -1164,6 +1176,11 @@ func (m *Monitor) Close() {
 				}
 			}
 			if db, err := m.usageFactsDB.DB(); err == nil {
+				_ = db.Close()
+			}
+		}
+		if m.tokenMeterDB != nil && m.tokenMeterDB != m.storeDB {
+			if db, err := m.tokenMeterDB.DB(); err == nil {
 				_ = db.Close()
 			}
 		}

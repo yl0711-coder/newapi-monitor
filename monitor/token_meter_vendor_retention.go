@@ -51,7 +51,7 @@ func (m *Monitor) expireTokenMeterObservations(ctx context.Context, cutoff int64
 				continue
 			}
 			if w.HasFinding {
-				saved, err := freezeTokenMeterReceiptBridge(tx, w.TokenMeterObservation)
+				saved, err := freezeTokenMeterReceiptBridge(tx, m.tokenMeterMainTx(tx), w.TokenMeterObservation)
 				if err != nil {
 					return err
 				}
@@ -63,7 +63,7 @@ func (m *Monitor) expireTokenMeterObservations(ctx context.Context, cutoff int64
 			// but no matching published decision yet. The ordinary assessor
 			// publishes those documents even for a non-candidate.
 			if w.Supplier == "" && w.VendorJSON != "" {
-				w.Supplier, err = tokenMeterSupplierAt(tx, w.ChannelID, w.CreatedAt)
+				w.Supplier, err = tokenMeterSupplierAt(m.tokenMeterMainTx(tx), w.ChannelID, w.CreatedAt)
 				if err != nil {
 					return err
 				}
@@ -94,7 +94,7 @@ func (m *Monitor) expireTokenMeterObservations(ctx context.Context, cutoff int64
 	return handled, err
 }
 
-func freezeTokenMeterReceiptBridge(tx *gorm.DB, o TokenMeterObservation) (bool, error) {
+func freezeTokenMeterReceiptBridge(tx, main *gorm.DB, o TokenMeterObservation) (bool, error) {
 	var f TokenMeterFinding
 	if err := tx.Where("source_epoch=? AND log_id=? AND current=1", o.SourceEpoch, o.LogID).Take(&f).Error; err != nil {
 		return false, err
@@ -106,7 +106,7 @@ func freezeTokenMeterReceiptBridge(tx *gorm.DB, o TokenMeterObservation) (bool, 
 	if err != nil {
 		return false, err
 	}
-	owner, err := tokenMeterSupplierAt(tx, o.ChannelID, o.CreatedAt)
+	owner, err := tokenMeterSupplierAt(main, o.ChannelID, o.CreatedAt)
 	if err != nil || owner == "" || owner != prior.Supplier || (o.Supplier != "" && o.Supplier != owner) ||
 		prior.UserID != o.UserID || prior.GroupName != o.GroupName || prior.ChannelID != o.ChannelID ||
 		prior.CreatedAt != o.CreatedAt || prior.Model != o.Model || prior.MappedModel != o.MappedModel || prior.Protocol != o.Protocol {

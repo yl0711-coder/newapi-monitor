@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,17 +18,17 @@ import (
 // Tencent Cloud is a cloud vendor, not a relay panel. Balance and cost come
 // from the billing API 3.0 (SecretId/SecretKey, TC3-HMAC-SHA256 signature).
 //
-// TokenHub pay-as-you-go usage is settled hourly: each bill row covers exactly
-// one clock hour of one model and token kind, so usage is stored as real hours.
+// TokenHub pay-as-you-go bill rows cover a clock hour or a clock minute.
+// Both are stored by usage time in the existing hourly ledger.
 const (
 	upstreamProviderTencent     = "tencent"
 	upstreamUsageAdapterTencent = "tencent_bill_hour"
 	// tencentTokenHubProduct is the BusinessCode of TokenHub in the bill; the
 	// account's other cloud products are not upstream cost.
 	tencentTokenHubProduct = "p_lmp"
-	// An hour is charged up to about 4.5 hours after it ends (2026-11 bill).
-	// Newer hours are left out instead of being published as zero cost.
-	tencentBillDelaySeconds = 6 * 3600
+	// The December bill included charges more than seven hours after usage.
+	// Wait eight hours before the first publish; recent hours can still change.
+	tencentBillDelaySeconds = 8 * 3600
 	// Recent days are re-read and stay provisional until 24 hours after the hour.
 	tencentTailDays      = 2
 	tencentSettleSeconds = 86400
@@ -177,6 +178,7 @@ type tencentBillComponent struct {
 	RealCost       string `json:"RealCost"` // after discount, before vouchers
 	UsedAmount     string `json:"UsedAmount"`
 	UsedAmountUnit string `json:"UsedAmountUnit"`
+	ItemCodeName   string `json:"ItemCodeName"` // only for error messages
 }
 
 type tencentBillItem struct {
@@ -184,7 +186,26 @@ type tencentBillItem struct {
 	BusinessCode string                 `json:"BusinessCode"`
 	FeeBeginTime string                 `json:"FeeBeginTime"`
 	FeeEndTime   string                 `json:"FeeEndTime"`
+	PayModeName  string                 `json:"PayModeName"`
+	ActionType   string                 `json:"ActionTypeName"`
 	Components   []tencentBillComponent `json:"ComponentSet"`
+}
+
+// describe names a row for an operator without amounts or account details.
+func (item tencentBillItem) describe() string {
+	var items []string
+	for _, part := range item.Components {
+		if name := strings.TrimSpace(part.ItemCodeName); name != "" && !slices.Contains(items, name) {
+			items = append(items, name)
+		}
+	}
+	text := fmt.Sprintf("使用时间 %s 至 %s", item.FeeBeginTime, item.FeeEndTime)
+	for _, field := range [][2]string{{"计费模式", item.PayModeName}, {"交易类型", item.ActionType}, {"计费项", strings.Join(items, "、")}} {
+		if value := strings.TrimSpace(field[1]); value != "" {
+			text += "，" + field[0] + " " + value
+		}
+	}
+	return text
 }
 
 type tencentBillPage struct {
@@ -210,37 +231,23 @@ func fetchTencentBillPage(ctx context.Context, client *http.Client, cred tencent
 	return page, nil
 }
 
-// fetchTencentBillMonth reads one whole bill month: the API has no day filter.
-// Total is cached for up to 24 hours and may be too low, so reading stops only
-// at an empty page; fewer rows than Total, or a repeated row, means the bill
-// moved while it was read and nothing is returned.
+// fetchTencentBillMonth is the single-round reader used for small diagnostic fixtures.
 func fetchTencentBillMonth(ctx context.Context, client *http.Client, cred tencentCredential, month, businessCode string, pacer *upstreamUsageRequestPacer) ([]tencentBillItem, error) {
 	if _, err := time.Parse("2006-01", month); err != nil {
 		return nil, fmt.Errorf("腾讯云账单月份无效")
 	}
 	var items []tencentBillItem
-	seen := make(map[string]bool)
-	total := 0
+	state := newTencentScan([]string{month}, 0, 0)
 	for range tencentBillMaxPages {
-		page, err := fetchTencentBillPage(ctx, client, cred, month, businessCode, len(items), pacer)
+		page, err := fetchTencentBillPage(ctx, client, cred, month, businessCode, state.Offset, pacer)
 		if err != nil {
 			return nil, err
 		}
-		total = max(total, *page.Total)
-		if len(page.Items) == 0 {
-			if len(items) < total {
-				return nil, fmt.Errorf("腾讯云账单分页提前结束，未发布部分账单")
-			}
-			return items, nil
+		if err := state.accept(page); err != nil {
+			return nil, err
 		}
-		for _, item := range page.Items {
-			if item.ID == "" {
-				return nil, fmt.Errorf("腾讯云账单行缺少记录 ID，未发布账单")
-			}
-			if seen[item.ID] {
-				return nil, fmt.Errorf("腾讯云账单行重复，稍后重试")
-			}
-			seen[item.ID] = true
+		if len(page.Items) == 0 {
+			return items, nil
 		}
 		items = append(items, page.Items...)
 	}
@@ -272,25 +279,31 @@ func tencentTokenMultiplier(unit string) int64 {
 	return 0
 }
 
-// tencentBillHour returns the hour a row covers. Rows that do not cover
-// exactly one clock hour (a prepaid plan, a daily settlement) cannot be placed
-// in hours, so the caller publishes nothing.
-func tencentBillHour(item tencentBillItem) (int64, error) {
+// tencentBillBucket returns the containing usage hour and the row's grain.
+// A minute requires an explicit real-time postpaid label as well as aligned
+// timestamps. Never infer where to place other kinds of non-hourly charges.
+func tencentBillBucket(item tencentBillItem) (hour int64, minute bool, err error) {
 	begin, beginErr := time.ParseInLocation("2006-01-02 15:04:05", item.FeeBeginTime, cstLocation)
 	end, endErr := time.ParseInLocation("2006-01-02 15:04:05", item.FeeEndTime, cstLocation)
 	if beginErr != nil || endErr != nil {
-		return 0, fmt.Errorf("腾讯云账单使用时间无效，未发布账单")
+		return 0, false, fmt.Errorf("腾讯云账单使用时间无效，未发布账单")
 	}
-	span := end.Unix() - begin.Unix()
-	if begin.Unix()%3600 != 0 || (span != 3599 && span != 3600) {
-		return 0, fmt.Errorf("腾讯云账单含非小时结算的 TokenHub 费用，未发布账单")
+	start := begin.Unix()
+	span := end.Unix() - start
+	if strings.TrimSpace(item.ActionType) == "按量计费实时结" {
+		if strings.TrimSpace(item.PayModeName) == "按量计费" && start%60 == 0 && (span == 59 || span == 60) {
+			return start - start%3600, true, nil
+		}
+	} else if start%3600 == 0 && (span == 3599 || span == 3600) {
+		return start, false, nil
 	}
-	return begin.Unix(), nil
+	return 0, false, fmt.Errorf("腾讯云账单含不支持的 TokenHub 计费时段（%s），未发布账单", item.describe())
 }
 
 type tencentHourSum struct {
-	cost   int64 // 1e-8 CNY, the precision of the bill
-	tokens int64
+	Cost   int64 // 1e-8 CNY, the precision of the bill
+	Tokens int64
+	Minute bool
 }
 
 func (s *tencentHourSum) add(item tencentBillItem) error {
@@ -302,7 +315,11 @@ func (s *tencentHourSum) add(item tencentBillItem) error {
 		if err != nil || math.Abs(amount) > 1e9 {
 			return fmt.Errorf("腾讯云账单优惠后总价无效，未发布账单")
 		}
-		s.cost += int64(math.Round(amount * 1e8))
+		delta := int64(math.Round(amount * 1e8))
+		if (delta > 0 && s.Cost > math.MaxInt64-delta) || (delta < 0 && s.Cost < math.MinInt64-delta) {
+			return fmt.Errorf("腾讯云小时金额超限")
+		}
+		s.Cost += delta
 		multiplier := tencentTokenMultiplier(part.UsedAmountUnit)
 		if multiplier == 0 {
 			continue
@@ -311,83 +328,71 @@ func (s *tencentHourSum) add(item tencentBillItem) error {
 		if err != nil || used < 0 || used > 1e12 {
 			return fmt.Errorf("腾讯云账单用量无效，未发布账单")
 		}
-		s.tokens += int64(math.Round(used * float64(multiplier)))
+		units := math.Round(used * float64(multiplier))
+		if units >= float64(math.MaxInt64) || s.Tokens > math.MaxInt64-int64(units) {
+			return fmt.Errorf("腾讯云小时用量超限")
+		}
+		s.Tokens += int64(units)
 	}
 	return nil
 }
 
 // tencentBillMonths lists the bill months holding the usage in [from, to).
-// Depending on the account's statistics setting, the last hours of a month may
-// be billed in the next one, so that month is read too once it has begun.
+// The charge month can differ from the usage month. Include the next bill
+// month when the 24-hour provisional period could extend into it.
 func tencentBillMonths(from, to, now int64) []string {
 	var months []string
 	first := time.Unix(from, 0).In(cstLocation)
 	month := time.Date(first.Year(), first.Month(), 1, 0, 0, 0, 0, cstLocation)
-	for month.Unix() < to+tencentBillDelaySeconds && month.Unix() <= now {
+	for month.Unix() < to+tencentSettleSeconds && month.Unix() <= now {
 		months = append(months, month.Format("2006-01"))
 		month = month.AddDate(0, 1, 0)
 	}
 	return months
 }
 
-// fetchTencentUsageWindow publishes every settled hour in [from, to). An hour
-// without rows had no usage and is stored as zero; hours that may still be
-// waiting for their charge are omitted, and DataUntil stops before them.
+// fetchTencentUsageWindow publishes complete clock hours in [from, to) once
+// they pass the initial delay. Empty recent hours are provisional until the
+// settlement horizon; newer hours are omitted from the watermark entirely.
 func fetchTencentUsageWindow(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tencentCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
+	return (*Monitor)(nil).fetchTencentUsageWindow(ctx, client, row, cred, from, to, pacer)
+}
+
+func (m *Monitor) fetchTencentUsageWindow(ctx context.Context, client *http.Client, row ChannelUpstreamAccount, cred tencentCredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
 	if from <= 0 || from%3600 != 0 || to <= from {
 		return upstreamUsageResult{}, fmt.Errorf("腾讯云账单必须按整点小时同步")
 	}
 	now := tencentNow().Unix()
-	settled := now - tencentBillDelaySeconds
-	end := min(to, settled-settled%3600)
+	end := min(to-to%3600, tencentPublishThrough(now))
 	result := upstreamUsageResult{DataUntil: max(from, end), Adapter: upstreamUsageAdapterTencent}
 	if end <= from {
 		return result, nil
 	}
-	sums := make(map[int64]*tencentHourSum)
-	seen := make(map[string]bool)
-	for _, month := range tencentBillMonths(from, end, now) {
-		items, err := fetchTencentBillMonth(ctx, client, cred, month, tencentTokenHubProduct, pacer)
-		if err != nil {
-			return upstreamUsageResult{}, err
-		}
-		for _, item := range items {
-			if item.BusinessCode != tencentTokenHubProduct {
-				return upstreamUsageResult{}, fmt.Errorf("腾讯云账单含其他产品，未发布账单")
-			}
-			hour, err := tencentBillHour(item)
-			if err != nil {
-				return upstreamUsageResult{}, err
-			}
-			if hour < from || hour >= end {
-				continue
-			}
-			if seen[item.ID] {
-				return upstreamUsageResult{}, fmt.Errorf("腾讯云账单行跨月重复，未发布账单")
-			}
-			seen[item.ID] = true
-			if sums[hour] == nil {
-				sums[hour] = &tencentHourSum{}
-			}
-			if err := sums[hour].add(item); err != nil {
-				return upstreamUsageResult{}, err
-			}
-		}
+	state, err := m.scanTencentBill(ctx, client, row, cred, from, end, now, to > cstDayStart(now), pacer)
+	if err != nil {
+		return upstreamUsageResult{}, err
 	}
+	sums, end := state.Sums, state.End
+	result.DataUntil = end
 	for hour := from; hour < end; hour += 3600 {
 		sum := sums[hour]
 		if sum == nil {
 			sum = &tencentHourSum{}
 		}
-		cost := float64(sum.cost) / 1e8
+		cost := float64(sum.Cost) / 1e8
 		result.Hours = append(result.Hours, ChannelUpstreamUsageHour{
 			Domain: row.Domain, Provider: upstreamProviderTencent, SourceKind: upstreamUsageAdapterTencent,
-			HourTs: hour, BucketSeconds: 3600, Tokens: sum.tokens,
+			HourTs: hour, BucketSeconds: 3600, Tokens: sum.Tokens,
 			Quota: cost, CostUSD: cost, UnitPerUSD: tokenForceLedgerUnit,
 			Provisional: hour+3600+tencentSettleSeconds > now,
 		})
 	}
 	return result, nil
+}
+
+func tencentPublishThrough(now int64) int64 {
+	settled := now - tencentBillDelaySeconds
+	return settled - settled%3600
 }
 
 // tencentBackfillEnd extends a history window to the end of its bill month:

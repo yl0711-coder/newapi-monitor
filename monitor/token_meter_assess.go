@@ -68,7 +68,7 @@ func (m *Monitor) tokenMeterPeers(ctx context.Context, o TokenMeterObservation, 
 	if o.EdgeBytes == nil || *o.EdgeBytes <= 0 || o.Stream == nil || o.Model == "" || o.UserID <= 0 || o.LinkStatus != "linked" {
 		return nil, false, nil
 	}
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	var result []metering.Sample
 	truncated := false
 	for branch, span := range [][2]int64{{o.CreatedAt - 3600, o.CreatedAt + forward}, {o.CreatedAt - 7*86400, o.CreatedAt - 3601}} {
@@ -140,7 +140,7 @@ func (m *Monitor) tokenMeterPriorReference(ctx context.Context, o, old TokenMete
 		buckets = append(buckets, tokenMeterProjectionHash([]any{scope, i}))
 	}
 	var own []string
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	if old.CheckedAt > 0 {
 		if err := db.Model(&TokenMeterFinding{}).Where("source_epoch=? AND log_id=? AND current=1 AND occurred_at=? AND correlation_scope=? AND result_hash=? AND reference_version<>''", o.SourceEpoch, o.LogID, o.CreatedAt, scope, old.CheckHash).Pluck("reference_version", &own).Error; err != nil {
 			return nil, "", err
@@ -267,7 +267,7 @@ func (m *Monitor) decideTokenMeterWithPolicy(ctx context.Context, o TokenMeterOb
 			PublishedAt      int64
 			ReferenceVersion string
 		}
-		if err := m.storeDB.WithContext(ctx).Model(&TokenMeterFinding{}).Select("published_at,reference_version").Where("source_epoch=? AND channel_id=? AND model=? AND correlation_scope=? AND current=1 AND risk=1 AND occurred_at BETWEEN ? AND ? AND log_id<>? AND json_extract(evidence_json,'$.entry.request_length') BETWEEN ? AND ?", o.SourceEpoch, o.ChannelID, o.Model, scope, o.CreatedAt-900, o.CreatedAt, o.LogID, low, high).Order("published_at,log_id").Limit(3).Scan(&hits).Error; err != nil {
+		if err := m.tokenMeterStore().WithContext(ctx).Model(&TokenMeterFinding{}).Select("published_at,reference_version").Where("source_epoch=? AND channel_id=? AND model=? AND correlation_scope=? AND current=1 AND risk=1 AND occurred_at BETWEEN ? AND ? AND log_id<>? AND json_extract(evidence_json,'$.entry.request_length') BETWEEN ? AND ?", o.SourceEpoch, o.ChannelID, o.Model, scope, o.CreatedAt-900, o.CreatedAt, o.LogID, low, high).Order("published_at,log_id").Limit(3).Scan(&hits).Error; err != nil {
 			return tokenMeterDecision{}, err
 		}
 		if len(hits) >= 3 {
@@ -364,8 +364,14 @@ func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previou
 	}
 	// Skip a superseded projection. Its source writer has already re-queued
 	// the new input and owns its next evaluation.
-	q := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id=? AND input_hash=? AND COALESCE(vendor_json,'')=?", o.SourceEpoch, o.LogID, o.InputHash, d.o.VendorJSON).
-		Select("supplier", "price_json", "link_status", "edge_state", "edge_bytes", "edge_encoding", "edge_at", "edge_status", "edge_ref", "edge_json", "excluded", "assessment_json", "first_checked_at", "checked_at", "next_check_at", "next_phase", "check_hash", "vendor_json").Updates(&o)
+	guard := func() *gorm.DB {
+		return tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id=? AND input_hash=? AND COALESCE(vendor_json,'')=?", o.SourceEpoch, o.LogID, o.InputHash, d.o.VendorJSON)
+	}
+	var stored []TokenMeterObservation
+	if err := guard().Select(tokenMeterDecisionAllColumns).Limit(1).Find(&stored).Error; err != nil || len(stored) == 0 {
+		return err
+	}
+	q := guard().Select(tokenMeterDecisionColumns(&stored[0], &o)).Updates(&o)
 	if q.Error != nil || q.RowsAffected == 0 {
 		return q.Error
 	}
@@ -404,7 +410,7 @@ func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previou
 // continuous coverage interval. Older repairs, revisions and scheduled
 // rechecks retain at least eight ordinary FIFO slots under sustained arrivals.
 func (m *Monitor) tokenMeterDueObservations(ctx context.Context, epoch string, now int64) ([]TokenMeterObservation, error) {
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	var first []TokenMeterObservation
 	err := db.Raw(`SELECT o.* FROM token_meter_states s CROSS JOIN token_meter_observations o INDEXED BY idx_tm_first_due
 WHERE s.source_epoch=? AND s.task='ingest' AND o.source_epoch=s.source_epoch AND o.created_at>=s.coverage_from
@@ -613,4 +619,42 @@ func (m *Monitor) assessTokenMeter(ctx context.Context, now time.Time) (int, err
 		failure = "capacity"
 	}
 	return len(rows), err
+}
+
+var tokenMeterDecisionAllColumns = []string{"supplier", "price_json", "link_status", "edge_state", "edge_bytes", "edge_encoding", "edge_at", "edge_status", "edge_ref", "edge_json", "excluded", "assessment_json", "first_checked_at", "checked_at", "next_check_at", "next_phase", "check_hash", "vendor_json"}
+
+// tokenMeterDecisionColumns lists the assessment columns that differ from the
+// stored row read in the same transaction. Writing only those leaves exactly
+// the row a full write would, but a routine recheck no longer rewrites the
+// receipt index entries or re-evaluates triggers keyed on unchanged evidence.
+// checked_at is always written so the guarded UPDATE proves the row matched.
+func tokenMeterDecisionColumns(stored, o *TokenMeterObservation) []string {
+	cols := []string{"checked_at"}
+	add := func(changed bool, col string) {
+		if changed {
+			cols = append(cols, col)
+		}
+	}
+	add(stored.Supplier != o.Supplier, "supplier")
+	add(stored.PriceJSON != o.PriceJSON, "price_json")
+	add(stored.LinkStatus != o.LinkStatus, "link_status")
+	add(stored.EdgeState != o.EdgeState, "edge_state")
+	add(!samePointerValue(stored.EdgeBytes, o.EdgeBytes), "edge_bytes")
+	add(stored.EdgeEncoding != o.EdgeEncoding, "edge_encoding")
+	add(!samePointerValue(stored.EdgeAt, o.EdgeAt), "edge_at")
+	add(!samePointerValue(stored.EdgeStatus, o.EdgeStatus), "edge_status")
+	add(stored.EdgeRef != o.EdgeRef, "edge_ref")
+	add(stored.EdgeJSON != o.EdgeJSON, "edge_json")
+	add(stored.Excluded != o.Excluded, "excluded")
+	add(stored.AssessmentJSON != o.AssessmentJSON, "assessment_json")
+	add(stored.FirstCheckedAt != o.FirstCheckedAt, "first_checked_at")
+	add(stored.NextCheckAt != o.NextCheckAt, "next_check_at")
+	add(stored.NextPhase != o.NextPhase, "next_phase")
+	add(stored.CheckHash != o.CheckHash, "check_hash")
+	add(stored.VendorJSON != o.VendorJSON, "vendor_json")
+	return cols
+}
+
+func samePointerValue[T comparable](a, b *T) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }

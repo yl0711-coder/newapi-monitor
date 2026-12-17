@@ -23,6 +23,8 @@ type Settings struct {
 	TokenMeterMultiple          int
 	TokenMeterHistoricalSamples int
 	TokenMeterVerifiedSources   []tokenMeterVerifiedSource
+	// MONITOR_TOKEN_METER_STORE_PATH; defaults to token-meter.db beside a file-backed main store.
+	TokenMeterStorePath string
 	// Operator-authorized supplier, channels, epoch and historical time range for frozen exports.
 	TokenMeterExportScopesJSON string
 	ECSLogEnabled              bool // Default-off authenticated ECS collection receiver.
@@ -433,6 +435,7 @@ func LoadSettings() Settings {
 		TokenMeterMultiple:                       min(1000, max(2, envInt("MONITOR_TOKEN_METER_MULTIPLE", 5))),
 		TokenMeterVerifiedSources:                parseTokenMeterVerifiedSources(env("MONITOR_TOKEN_METER_VERIFIED_SOURCES_JSON", "")),
 		TokenMeterHistoricalSamples:              min(192, max(2, envInt("MONITOR_TOKEN_METER_HISTORICAL_SAMPLES", 20))),
+		TokenMeterStorePath:                      strings.TrimSpace(env("MONITOR_TOKEN_METER_STORE_PATH", "")),
 		StoreBackupEnabled:                       env("MONITOR_STORE_BACKUP_ENABLED", "true") == "true",
 		StoreBackupDir:                           strings.TrimSpace(env("MONITOR_STORE_BACKUP_DIR", "")),
 		StoreBackupIntervalHours:                 envInt("MONITOR_STORE_BACKUP_INTERVAL_HOURS", 24),

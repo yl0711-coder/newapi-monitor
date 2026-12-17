@@ -958,6 +958,13 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 		if m.usageFactsDB == db {
 			m.usageFactsDB = nil
 		}
+		if m.tokenMeterDB != nil {
+			if sqlDB, dbErr := m.tokenMeterDB.DB(); dbErr == nil {
+				_ = sqlDB.Close()
+			}
+			m.tokenMeterDB = nil
+			m.tokenMeterMigrating.Store(false)
+		}
 	}()
 	// 新建数据库在打开前不存在，需在建表前补做一次检查；已有库已经由上面的
 	// 只读连接检查过，避免对大库重复扫描两次。
@@ -1007,7 +1014,7 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 			&StabilityHourIngestState{}, &StabilityBackfillJob{},
 			&ChannelFinanceSetting{}, &ChannelSaleGroupRate{}, &ChannelBusinessGroupPolicy{}, &WebsiteGroupCatalog{}, &ChannelDomainCost{}, &ChannelDomainGroupCost{}, &ChannelFinanceChannelCost{}, &ChannelFinanceVersion{},
 			&FinanceInternalAccount{}, &FinanceInternalAccountAudit{}, &FinanceChannelDomainPeriod{},
-			&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{}, &OrionUsageCheckpoint{}, &OrionUsagePage{},
+			&ChannelUpstreamAccount{}, &ChannelUpstreamRetirement{}, &ChannelDomainAlias{}, &ChannelUpstreamUsageHour{}, &ChannelUpstreamUsageArchive{}, &ChannelUpstreamHistoricalRepair{}, &ChannelUpstreamErrorLog{}, &ChannelUpstreamErrorLogArchive{}, &UpstreamErrorLogSyncState{}, &ChannelUpstreamFundEvent{}, &UpstreamFundSyncState{}, &NewAPIUsageBackfillCheckpoint{}, &NewAPIUsageTailCheckpoint{}, &NewAPIUsageBackfillSegment{}, &AICodeWithKeySyncState{}, &AICodeWithUsageStage{}, &AICodeWithUsageRound{}, &UpstreamHostCircuit{}, &OrionUsageCheckpoint{}, &OrionUsagePage{}, &TencentBillCheckpoint{}, &UsageReviewSegment{},
 			&ChannelUpstreamPricingHourEvidence{}, &ChannelUpstreamPricingHourState{}, &ChannelUpstreamPricingObservedState{}, &ChannelUpstreamPricingChangeEvent{}, &ChannelUpstreamPricingSyncState{}, &ChannelUpstreamPricingPageCheckpoint{}, &AICodeWithPricingCheckpoint{},
 			&ChannelUpstreamCostHourEvidence{}, &ChannelUpstreamCostHourState{}, &ChannelCostPageCheckpoint{}, &ChannelCostSourceBinding{}, &ChannelCostDirtyHour{}, &ChannelCostKeyRegistry{},
 			&ChannelUpstreamTokenConfig{},
@@ -1035,8 +1042,8 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 			return fmt.Errorf("表迁移失败: %w", err)
 		}
 		timer.mark("main_auto_migrate")
-		if err := migrateTokenMeterMain(db); err != nil {
-			return fmt.Errorf("Token 计量主库迁移失败: %w", err)
+		if err := m.openTokenMeterStore(migrationCtx, db); err != nil {
+			return fmt.Errorf("Token 计量库迁移失败: %w", err)
 		}
 		if err := migrateLegacyCustomerHealthTables(db); err != nil {
 			return fmt.Errorf("客户维护名单迁移失败: %w", err)

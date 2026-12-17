@@ -53,12 +53,21 @@ func tokenMeterDecode(c *gin.Context, out any) bool {
 }
 
 func (m *Monitor) tokenMeterReadDB(c *gin.Context) (*gorm.DB, context.CancelFunc, bool) {
-	if m.storeDB == nil {
+	if m.tokenMeterStore() == nil {
 		c.JSON(503, gin.H{"available": false, "error": "主库暂不可用"})
 		return nil, nil, false
 	}
+	if m.tokenMeterMigrating.Load() {
+		done, total := m.tokenMeterMigrationDone.Load(), m.tokenMeterMigrationTotal.Load()
+		message := fmt.Sprintf("Token 计量记录正在迁入独立库，已核对 %d/%d 张表，完成后自动恢复", done, total)
+		if m.tokenMeterMigrationRetry.Load() {
+			message += "；上次迁移未完成，正在等待重试，请检查磁盘空间和服务日志"
+		}
+		c.JSON(503, gin.H{"available": false, "error": message, "tables_verified": done, "tables_total": total, "retry": m.tokenMeterMigrationRetry.Load()})
+		return nil, nil, false
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
-	return m.storeDB.WithContext(ctx), cancel, true
+	return m.tokenMeterStore().WithContext(ctx), cancel, true
 }
 func tokenMeterLocalError(c *gin.Context) {
 	c.JSON(503, gin.H{"available": false, "error": "本地计量记录读取失败，覆盖未知"})
@@ -271,7 +280,7 @@ func (m *Monitor) tokenMeterHealth(c *gin.Context) {
 		h["counts"] = counts
 		h["recent"] = items
 		var spent int64
-		if err := db.Model(&AlertLog{}).Where("kind=? AND ts>?", "token_meter_attempt", now-86400).Count(&spent).Error; err != nil {
+		if err := m.tokenMeterMainTx(db).Model(&AlertLog{}).Where("kind=? AND ts>?", "token_meter_attempt", now-86400).Count(&spent).Error; err != nil {
 			tokenMeterLocalError(c)
 			return
 		}

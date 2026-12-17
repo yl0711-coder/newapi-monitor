@@ -47,7 +47,7 @@ func (m *Monitor) cloudBillUsageSync(row ChannelUpstreamAccount, credential any)
 			return nil, fmt.Errorf("腾讯云凭据与供应商不匹配")
 		}
 		return func(ctx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
-			return fetchTencentUsageWindow(ctx, client, row, cred, from, to, pacer)
+			return m.fetchTencentUsageWindow(ctx, client, row, cred, from, to, pacer)
 		}, nil
 	}
 	return nil, fmt.Errorf("云账单凭据格式无效")
@@ -95,7 +95,7 @@ func cloudBillDiagnostic(ctx context.Context, client *http.Client, credential an
 	balance = func() error { return readCloudBillBalance(ctx, client, credential) }
 	usage = func() error { return fetchCloudBillFirstPage(ctx, client, credential, dayFrom, pacer) }
 	if _, ok := credential.(tencentCredential); ok {
-		return balance, usage, "昨日所在月份的 TokenHub 账单明细首页", upstreamDiagnosticCheck{Name: "金额口径", Status: "ok", Code: "cny_real_cost", Message: "余额为可用余额，消费为 TokenHub 账单的优惠后总价（人民币），按小时汇总", Action: "腾讯云出账有延迟，最近约 6 小时不显示，24 小时内显示为待结算；账单没有请求次数。"}
+		return balance, usage, "昨日所在月份的 TokenHub 账单明细首页", upstreamDiagnosticCheck{Name: "金额口径", Status: "ok", Code: "cny_real_cost", Message: "余额为可用余额，消费为 TokenHub 账单的优惠后总价（人民币），按小时汇总", Action: "腾讯云出账有延迟，最近约 8 小时不显示，24 小时内显示为待结算；账单没有请求次数。"}
 	}
 	return balance, usage, "昨日账单明细首页", upstreamDiagnosticCheck{Name: "金额口径", Status: "ok", Code: "cny_payable_amount", Message: "余额为可用余额，消费为账单应付金额（人民币），按自然日汇总", Action: "账单有延迟，最近一天显示为待结算；火山不提供逐笔请求明细，只能按天与 new-api 对账。"}
 }

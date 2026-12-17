@@ -61,13 +61,7 @@ func (m *Monitor) retryStoreBackupRetention(parent context.Context, now time.Tim
 	defer m.storeBackupMu.Unlock()
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
-	var paths []string
-	if mainEnabled {
-		paths = append(paths, m.cfg.StorePath)
-	}
-	if factsEnabled {
-		paths = append(paths, m.cfg.UsageFactsStorePath)
-	}
+	paths := m.backupSourcePaths(mainEnabled, factsEnabled)
 	err := pruneStoreBackupSetsWithPolicy(ctx, m.storeBackupDir(), m.storeBackupRetention(), m.storeBackupRetentionDays(), now, paths)
 	if err != nil && parent.Err() == nil {
 		slog.Warn("旧恢复点清理延期，保留现有备份", "err", err)

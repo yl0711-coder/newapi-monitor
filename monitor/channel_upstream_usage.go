@@ -122,9 +122,10 @@ func (m *Monitor) aiCodeWithRequestInterval() time.Duration {
 }
 
 type upstreamUsageResult struct {
-	Hours     []ChannelUpstreamUsageHour
-	DataUntil int64
-	Adapter   string
+	ReviewProgress string
+	Hours          []ChannelUpstreamUsageHour
+	DataUntil      int64
+	Adapter        string
 	// SourceKeyID is populated only by per-Key providers. It is an independent
 	// control identity from the upstream response and prevents two configured
 	// credentials that resolve to the same remote Key from being double-counted.
@@ -1685,6 +1686,16 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 		pagedHour := closedHour && m.newAPITailUsesPagedHour(ctx, row, cursor, windowTo)
 		var pagedErr error
 		if pagedHour {
+			resumed, yield, err := m.resumeSlowForwardHour(ctx, row, cred, cursor, now, pacer)
+			if err != nil || yield {
+				return result, yield, false, err
+			}
+			if resumed {
+				completedForward = true
+				result.DataUntil = max(result.DataUntil, windowTo)
+				cursor = windowTo
+				continue
+			}
 			pageBefore := m.newAPITailCheckpointPage(ctx, row.Domain, cursor, windowTo)
 			window, _, complete, err := m.syncNewAPIUsagePagedWindow(ctx, newAPIUsageTailCheckpointTable, row, cred, cursor, windowTo, pacer, false)
 			switch {
@@ -1732,6 +1743,11 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 					// (applyUpstreamUsageResult keeps result.DataUntil on error).
 					return result, false, false, err
 				}
+				if pagedErr != nil {
+					if err := m.planSlowForwardHour(ctx, row.Domain, cursor); err != nil {
+						return result, false, false, err
+					}
+				}
 				if completedForward {
 					return result, true, false, nil
 				}
@@ -1768,25 +1784,9 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 		cursor = windowTo
 	}
 
-	// Best-effort overlap refresh captures delayed or corrected upstream rows.
-	// Freshness is already satisfied above, so exhausting the remaining budget
-	// here must not turn a current account into an error or move its watermark.
-	for cursor := from; cursor < forwardFrom; {
-		windowTo := min(forwardFrom, cursor-cursor%3600+3600)
-		window, err := m.syncNewAPIUsage(ctx, row, cred, cursor, windowTo, pacer)
-		if err != nil {
-			var exhausted *upstreamUsageRunBudgetExhausted
-			if errors.As(err, &exhausted) {
-				return result, false, false, nil
-			}
-			return result, false, false, err
-		}
-		if err := m.persistUpstreamUsageWindow(ctx, row.Domain, cursor, windowTo, window.Hours, now); err != nil {
-			return result, false, false, err
-		}
-		cursor = windowTo
-	}
-	return result, false, false, nil
+	progress, err := m.reviewNewAPIOverlap(ctx, row, cred, from, forwardFrom, now, pacer)
+	result.ReviewProgress = progress
+	return result, false, false, err
 }
 
 // newAPITailUsesPagedHour selects the durable page cursor for a closed hour of
@@ -2939,6 +2939,7 @@ func applyUpstreamUsageResult(row *ChannelUpstreamAccount, result upstreamUsageR
 	if err == nil {
 		row.UsageStatus, row.UsageLastError = upstreamStatusOK, ""
 		row.UsageLastSuccessAt, row.UsageDataUntil = now, result.DataUntil
+		row.UsageReviewProgress = result.ReviewProgress
 		if result.Adapter != "" {
 			row.UsageAdapter = result.Adapter
 		}
@@ -3049,7 +3050,9 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			plan.backfillTo = backfill + 3600
 		}
 		if row.Provider == upstreamProviderTencent {
-			plan.backfillTo = tencentBackfillEnd(backfill, today)
+			// Before the charge delay expires, history must not mark unbilled
+			// hours complete or replace their existing provisional rows.
+			plan.backfillTo = min(tencentBackfillEnd(backfill, today), tencentPublishThrough(now))
 		}
 		if row.Provider == upstreamProviderAICodeWith {
 			plan.backfillTo = backfill + aiCodeWithUsageMaxDays*86400
@@ -3159,7 +3162,7 @@ func newAPITailYieldsAfterProgress(err error) bool {
 }
 
 func newAPITailNeedsIncrementalSync(row ChannelUpstreamAccount, now int64) bool {
-	if row.UsageTailMode == upstreamUsageTailModeHourly || row.UsageTailMode == upstreamUsageTailModePaged || row.UsageLastError == legacyNewAPIBackfillBudgetError() {
+	if row.UsageReviewProgress != "" || row.UsageTailMode == upstreamUsageTailModeHourly || row.UsageTailMode == upstreamUsageTailModePaged || row.UsageLastError == legacyNewAPIBackfillBudgetError() {
 		return true
 	}
 	// A stale watermark needs forward-first hourly commits so one dense overlap
@@ -3196,8 +3199,8 @@ func coupleUpstreamUsageHistoryRetryToTail(row *ChannelUpstreamAccount) {
 
 func (m *Monitor) persistUpstreamUsageTail(ctx context.Context, row ChannelUpstreamAccount, plan upstreamUsageSyncPlan, result *upstreamUsageResult, now int64) error {
 	publishTo := plan.tailTo
-	if row.Provider == upstreamProviderOrion {
-		publishTo = result.DataUntil // Pending open windows pin their own end.
+	if row.Provider == upstreamProviderOrion || row.Provider == upstreamProviderTencent {
+		publishTo = result.DataUntil // Do not replace hours outside the verified window.
 	}
 	if err := m.persistUpstreamUsageWindow(ctx, row.Domain, plan.tailFrom, publishTo, result.Hours, now); err != nil {
 		result.DataUntil = 0 // Failed commit must never advance the watermark.
@@ -3226,6 +3229,9 @@ func (m *Monitor) applyUpstreamUsageTailOutcome(row *ChannelUpstreamAccount, res
 	if budgetSwitch {
 		row.UsageLastAttemptAt = now
 		row.UsageNextSyncAt = now + 15
+		if row.Provider == upstreamProviderTencent {
+			row.UsageReviewProgress = errTencentBillPending.Error()
+		}
 		return
 	}
 	m.applyUpstreamUsageTailProgress(row, result, err, yielded, now, secrets...)
@@ -3496,7 +3502,7 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 				// incremental path reports committed progress with an error.
 				result.DataUntil = 0
 			}
-			if switchNewAPITailToHourly(&row, err) {
+			if errors.Is(err, errTencentBillPending) || switchNewAPITailToHourly(&row, err) {
 				err, tailBudgetSwitch = nil, true
 			}
 		}
@@ -3574,33 +3580,9 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 				return row, err
 			}
 		} else {
-			history, historyErr := syncUsage(ctx, plan.backfillFrom, plan.backfillTo, pacer)
-			if errors.Is(historyErr, context.Canceled) {
-				return row, historyErr
-			}
-			if retryAt := upstreamRetryAt(historyErr); retryAt > operationRetryAt {
-				operationRetryAt = retryAt
-			}
-			if historyErr == nil {
-				historyErr = m.persistUpstreamUsageWindow(ctx, row.Domain, plan.backfillFrom, plan.backfillTo, history.Hours, now)
-			}
-			if errors.Is(historyErr, context.Canceled) {
-				return row, historyErr
-			}
-			if historyErr != nil {
-				// Tail health and schedule remain successful. Only history receives an
-				// independent exponential backoff, so today's spend stays fresh.
-				applyUpstreamUsageBackfillResult(&row, historyErr, now, m.cfg, secrets...)
-				err = historyErr
-			} else {
-				applyUpstreamUsageBackfillResult(&row, nil, now, m.cfg, secrets...)
-				if !plan.recentOnly {
-					row.UsageBackfillCursor = plan.backfillTo
-					row.UsageBackfillDone = row.UsageBackfillCursor >= cstDayStart(now)
-				}
-				if row.UsageBackfillDone {
-					row.UsageBackfillNextSyncAt = 0
-				}
+			err = m.syncUsageHistoryWindow(ctx, &row, plan, now, pacer, syncUsage, &operationRetryAt, secrets...)
+			if errors.Is(err, context.Canceled) {
+				return row, err
 			}
 		}
 	} else if err == nil && tailRan {
@@ -3631,6 +3613,43 @@ func (m *Monitor) syncStoredUpstreamUsageWithPriority(ctx context.Context, domai
 		return row, storedSyncError(message, operationRetryAt, err)
 	}
 	return row, nil
+}
+
+func (m *Monitor) syncUsageHistoryWindow(ctx context.Context, row *ChannelUpstreamAccount, plan upstreamUsageSyncPlan, now int64, pacer *upstreamUsageRequestPacer, syncUsage upstreamUsageWindowFetch, operationRetryAt *int64, secrets ...string) error {
+	history, historyErr := syncUsage(ctx, plan.backfillFrom, plan.backfillTo, pacer)
+	if errors.Is(historyErr, context.Canceled) {
+		return historyErr
+	}
+	if retryAt := upstreamRetryAt(historyErr); retryAt > *operationRetryAt {
+		*operationRetryAt = retryAt
+	}
+	if historyErr == nil {
+		if row.Provider == upstreamProviderTencent {
+			plan.backfillTo = min(plan.backfillTo, history.DataUntil)
+		}
+		historyErr = m.persistUpstreamUsageWindow(ctx, row.Domain, plan.backfillFrom, plan.backfillTo, history.Hours, now)
+	}
+	if errors.Is(historyErr, context.Canceled) {
+		return historyErr
+	}
+	if errors.Is(historyErr, errTencentBillPending) {
+		applyUpstreamUsageBackfillYield(row, errTencentBillPending.Error(), now)
+	} else if historyErr != nil {
+		// Tail health and schedule remain successful. Only history receives an
+		// independent exponential backoff, so today's spend stays fresh.
+		applyUpstreamUsageBackfillResult(row, historyErr, now, m.cfg, secrets...)
+		return historyErr
+	} else {
+		applyUpstreamUsageBackfillResult(row, nil, now, m.cfg, secrets...)
+		if !plan.recentOnly {
+			row.UsageBackfillCursor = plan.backfillTo
+			row.UsageBackfillDone = row.UsageBackfillCursor >= cstDayStart(now)
+		}
+		if row.UsageBackfillDone {
+			row.UsageBackfillNextSyncAt = 0
+		}
+	}
+	return nil
 }
 
 func (m *Monitor) syncDueUpstreamUsage(ctx context.Context) {
@@ -3722,6 +3741,7 @@ func (m *Monitor) loadDueUpstreamUsageAccountsForLane(ctx context.Context, now i
 		upstreamProviderSub2API, upstreamStatusOK, now, sub2CloseoutProgressPrefix+"%", true,
 		cstDayStart(now)-86400, cstDayStart(now), cstDayStart(now)-86400, cstDayStart(now),
 		cstDayStart(now), cstDayStart(now)-86400).Where(upstreamSyncNotPausedSQL).
+		Where("provider <> ? OR usage_backfill_cursor < ?", upstreamProviderTencent, tencentPublishThrough(now)).
 		Order("usage_backfill_next_sync_at ASC, domain ASC").
 		Limit(limit).Find(&rows).Error
 	return rows, err
