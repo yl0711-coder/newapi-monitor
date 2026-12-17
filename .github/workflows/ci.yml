@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: '仅验证：勾选后不发布；不勾选会按原流程推送 GHCR 镜像及生成运维工具包'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,8 +19,8 @@ permissions:
 # A newer push to the same pull request supersedes its unfinished run. Pushes
 # to main/dev and tags always finish (they publish images).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   secrets:
@@ -41,10 +46,8 @@ jobs:
       - name: Scan repository history for secrets (redacted)
         run: '"$RUNNER_TEMP/security-tools/gitleaks" git --config .gitleaks.toml --redact=100 --no-banner --ignore-gitleaks-allow --log-opts="--all" .'
 
-  # 打 tag 发布时，若同一提交已在 PR 上跑完整 CI 且全部成功，并且当前 main 是该提交
-  # 的祖先（PR 测试的合并结果即该提交本身），就复用那次结果，不再重跑约 20 分钟的
-  # 相同测试。密钥扫描、镜像构建、漏洞扫描和发布仍在本次运行中执行。其他事件一律
-  # 完整运行。规则见 docs/CI-规范.md 第 2 节。
+  # 只在发布标签时复用同仓、同 main 基线、同一提交的成功 PR；证据不足仍做全量验证。
+  # 规则见 docs/CI-规范.md 第 2 节。
   reuse:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -55,24 +58,54 @@ jobs:
       tested: ${{ steps.check.outputs.tested }}
     steps:
       - uses: actions/checkout@v4
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !inputs.verify_only
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Reuse a successful pull-request run of this exact commit
         id: check
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
         run: |
+          # 每个分支都写明原因；任何一项无法证明时 tested=false，完整测试。
           tested=false
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=pull_request&status=success&per_page=1" --jq '.total_count')
-            if [ "${runs:-0}" -gt 0 ] && git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            reason="不是标签运行，完整测试"
+          elif [ "$VERIFY_ONLY" = true ]; then
+            reason="仅验证模式，完整测试"
+          elif ! git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+            reason="当前 main 不是该提交的祖先（PR 测的合并结果不是该提交本身），完整测试"
+          elif ! git diff --quiet origin/main "$GITHUB_SHA" -- .github/workflows/ci.yml; then
+            reason="该提交的 ci.yml 与 main 不同，完整测试"
+          elif ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=pull_request&status=success&per_page=20"); then
+            reason="查询 PR 运行记录失败，完整测试"
+          else
+            base=$(git rev-parse origin/main)
+            # GitHub 只在 PR 仍打开时填 pull_requests；先合并再打标签会查不到，按完整测试处理。
+            run=$(jq -r --arg sha "$GITHUB_SHA" --arg base "$base" --arg repo "$GITHUB_REPOSITORY_ID" '
+              first(.workflow_runs[] |
+                select(.event == "pull_request" and .conclusion == "success" and .head_sha == $sha
+                  and (.head_repository.id | tostring) == $repo and (.pull_requests | length) == 1) |
+                select(.pull_requests[0] |
+                  .base.ref == "main" and .base.sha == $base and .head.sha == $sha
+                  and (.base.repo.id | tostring) == $repo and (.head.repo.id | tostring) == $repo) |
+                .id) // empty' <<<"$runs") || run=
+            if [[ "$run" =~ ^[0-9]+$ ]]; then
               tested=true
+              reason="复用 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            else
+              reason="没有同仓、目标为当前 main、仍打开的唯一 PR 的成功运行，完整测试"
             fi
           fi
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
-          echo "reuse pull-request CI result: $tested" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "reuse pull-request CI result: $tested"
+            echo ""
+            echo "$reason"
+            if [ "$VERIFY_ONLY" = true ]; then echo ""; echo "仅验证：本次不导出镜像、不推送 GHCR、不生成运维工具包。"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   test:
     needs: [reuse]
@@ -479,12 +512,12 @@ jobs:
           exit-code: '0'
           timeout: 10m
       - name: Save scanned artifact
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.verify_only
         env:
           IMAGE_NAME: ${{ matrix.image }}
         run: docker save "monitor-security:$IMAGE_NAME" -o "$RUNNER_TEMP/scanned-image.tar"
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.verify_only
         with:
           name: scanned-${{ matrix.image }}
           path: ${{ runner.temp }}/scanned-image.tar
@@ -496,7 +529,7 @@ jobs:
     # 测试任务被跳过只在 reuse 证明同一提交已在 PR 上完整通过时允许；其他情况
     # 三组测试都必须成功。密钥扫描和镜像漏洞扫描每次都必须成功。
     if: >-
-      github.event_name != 'pull_request' && !cancelled() &&
+      github.event_name != 'pull_request' && !inputs.verify_only && !cancelled() &&
       needs.reuse.result == 'success' && needs.secrets.result == 'success' &&
       needs.image-security.result == 'success' &&
       (needs.reuse.outputs.tested == 'true' ||
@@ -554,7 +587,7 @@ jobs:
     # 测试任务被跳过只在 reuse 证明同一提交已在 PR 上完整通过时允许；其他情况
     # 三组测试都必须成功。密钥扫描和镜像漏洞扫描每次都必须成功。
     if: >-
-      github.event_name != 'pull_request' && !cancelled() &&
+      github.event_name != 'pull_request' && !inputs.verify_only && !cancelled() &&
       needs.reuse.result == 'success' && needs.secrets.result == 'success' &&
       needs.image-security.result == 'success' &&
       (needs.reuse.outputs.tested == 'true' ||
