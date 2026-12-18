@@ -471,6 +471,12 @@ func (m *Monitor) decideTokenMeterBatch(ctx context.Context, rows []TokenMeterOb
 	return decisions, ids, firstTimes, nil
 }
 
+// Keep this predicate identical to the partial index, including the two
+// reserved next_check_at values for peer changes and rule changes.
+const tokenMeterPendingAssessmentSQL = "checked_at=0 OR next_check_at IN (1,2)"
+const tokenMeterFirstPendingSQL = "SELECT created_at FROM token_meter_observations WHERE source_epoch=? AND (" +
+	tokenMeterPendingAssessmentSQL + ") AND created_at>=? AND created_at<? ORDER BY created_at,log_id LIMIT 1"
+
 // advanceTokenMeterAssessThrough moves the assess watermark to the earliest
 // point not yet proven: the first unassessed observation, any pending peer
 // window, and — while rules are pending — the ingest coverage start.
@@ -484,7 +490,7 @@ func advanceTokenMeterAssessThrough(tx *gorm.DB, epoch string, rulesPending bool
 	}
 	end := ingest[0].Through
 	var first []int64
-	if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND (checked_at=0 OR next_check_at IN (1,2)) AND created_at>=? AND created_at<?", epoch, ingest[0].CoverageFrom, end).Order("created_at,log_id").Limit(1).Pluck("created_at", &first).Error; err != nil {
+	if err := tx.Raw(tokenMeterFirstPendingSQL, epoch, ingest[0].CoverageFrom, end).Scan(&first).Error; err != nil {
 		return err
 	}
 	if len(first) > 0 {

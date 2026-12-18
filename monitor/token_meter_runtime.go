@@ -115,13 +115,32 @@ func withoutTokenMeterRows(run func(context.Context, time.Time) error) func(cont
 }
 
 func (m *Monitor) runTokenMeterAssessmentRound(c context.Context, now time.Time) (int, error) {
-	// Commit independent short batches within the local worker's time budget.
+	return runTokenMeterBatches(c, now, m.assessTokenMeter)
+}
+
+func runTokenMeterBatches(c context.Context, now time.Time, assess func(context.Context, time.Time) (int, error)) (int, error) {
 	total := 0
+	deadline, bounded := c.Deadline()
 	for i := 0; i < 8; i++ {
-		n, err := m.assessTokenMeter(c, now)
-		total += n
-		if err != nil || n < 32 {
+		if err := c.Err(); err != nil {
 			return total, err
+		}
+		started := time.Now()
+		n, err := assess(c, now)
+		if err != nil {
+			return total, err // A rolled-back batch is not progress.
+		}
+		total += n
+		if n < 32 {
+			break
+		}
+		// Each batch commits independently. Leave a 25% cushion over the
+		// last batch or yield to the next round without a failure backoff.
+		if bounded {
+			spent := time.Since(started)
+			if time.Until(deadline) < spent+spent/4 {
+				break
+			}
 		}
 	}
 	return total, nil
