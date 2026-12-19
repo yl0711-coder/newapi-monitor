@@ -474,7 +474,10 @@ func (m *Monitor) decideTokenMeterBatch(ctx context.Context, rows []TokenMeterOb
 // Keep this predicate identical to the partial index, including the two
 // reserved next_check_at values for peer changes and rule changes.
 const tokenMeterPendingAssessmentSQL = "checked_at=0 OR next_check_at IN (1,2)"
-const tokenMeterFirstPendingSQL = "SELECT created_at FROM token_meter_observations WHERE source_epoch=? AND (" +
+
+// The report index has the same leading keys. On a split store it can be
+// created last and win the planner tie, walking the entire evaluated history.
+const tokenMeterFirstPendingSQL = "SELECT created_at FROM token_meter_observations INDEXED BY idx_tm_assess_pending WHERE source_epoch=? AND (" +
 	tokenMeterPendingAssessmentSQL + ") AND created_at>=? AND created_at<? ORDER BY created_at,log_id LIMIT 1"
 
 // advanceTokenMeterAssessThrough moves the assess watermark to the earliest

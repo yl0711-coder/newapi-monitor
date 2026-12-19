@@ -111,6 +111,16 @@ func TestTokenMeterPendingIndexUpgradeAndWatermark(t *testing.T) {
 	m = openTokenMeterTestStore(t, p, p.meter)
 	defer closeTokenMeterTestStore(t, m)
 	db = m.tokenMeterDB
+	// Match a split from an old main database: report indexes can be newer
+	// than the pending index. A fresh fixture alone missed this regression.
+	for _, sql := range []string{
+		"DROP INDEX idx_tm_report_obs",
+		"CREATE INDEX idx_tm_report_obs ON token_meter_observations(source_epoch,created_at,log_id)",
+	} {
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	var plan []struct{ Detail string }
 	if err := db.Raw("EXPLAIN QUERY PLAN "+tokenMeterFirstPendingSQL, epoch, 100, 200).Scan(&plan).Error; err != nil {
 		t.Fatal(err)

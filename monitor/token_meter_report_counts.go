@@ -49,7 +49,10 @@ func migrateTokenMeterCounts(tx *gorm.DB) error {
 	// needs a maximum recomputation. Pre-migration groups have generation 0.
 	remainingMax := fmt.Sprintf("(SELECT COALESCE(MAX(o.report_generation),0) FROM %s o WHERE o.source_epoch=%s.source_epoch AND o.created_at>=%s.bucket AND o.created_at<%s.bucket+%d AND (%s)=(%s) AND %s)", obs, table, table, table, tokenMeterCountBucket, dbKey, groupKey, tokenMeterCountVisible("o"))
 	remove := func(key, generation, fromWhere string) string {
-		return "UPDATE " + table + " SET n=n-1,generation=CASE WHEN n>1 AND generation>0 AND generation=" + generation + " THEN " + remainingMax + " ELSE generation END WHERE (" + tokenMeterCountKeys + ") IN (SELECT " + key + fromWhere + ")"
+		// OLD is a single row; a finding can shadow at most one observation
+		// by (source_epoch,log_id). A missing row yields NULL and matches
+		// nothing. IN can scan every group of the epoch for each decrement.
+		return "UPDATE " + table + " SET n=n-1,generation=CASE WHEN n>1 AND generation>0 AND generation=" + generation + " THEN " + remainingMax + " ELSE generation END WHERE (" + tokenMeterCountKeys + ")=(SELECT " + key + fromWhere + ")"
 	}
 	oldVisible, newVisible := tokenMeterCountVisible("OLD"), tokenMeterCountVisible("NEW")
 	// The separate report-generation trigger can execute before or after
@@ -83,6 +86,19 @@ func migrateTokenMeterCounts(tx *gorm.DB) error {
 			return err
 		}
 		if err := tx.Exec("INSERT INTO " + table + " SELECT " + dbKey + ",COUNT(*),MAX(o.report_generation) FROM " + obs + " o WHERE " + tokenMeterCountVisible("o") + " GROUP BY 1,2,3,4,5,6").Error; err != nil {
+			return err
+		}
+	}
+	// The split copies existing triggers as well as rows. Replace just the
+	// old decrement bodies in this transaction, without rebuilding counts.
+	var old []string
+	if err := tx.Raw(`SELECT name FROM sqlite_schema WHERE type='trigger'
+ AND name IN ('tm_report_count_obs_delete','tm_report_count_obs_update','tm_report_count_hide','tm_report_count_enter')
+ AND instr(sql,?)>0`, "("+tokenMeterCountKeys+") IN (SELECT ").Scan(&old).Error; err != nil {
+		return err
+	}
+	for _, name := range old {
+		if err := tx.Exec("DROP TRIGGER " + quoteTokenMeterIdent(name)).Error; err != nil {
 			return err
 		}
 	}
