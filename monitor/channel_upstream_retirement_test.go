@@ -62,7 +62,7 @@ func TestChannelUpstreamRetirementToggleIsIndependentOfRoutingAndBilling(t *test
 	if err := m.storeDB.First(&unchanged, "id = ?", channel.ID).Error; err != nil || unchanged.Status != 1 || unchanged.Groups != channel.Groups {
 		t.Fatalf("retirement unexpectedly changed routing: channel=%+v err=%v", unchanged, err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil || len(report.Domains) != 1 || !report.Domains[0].Retiring || report.Domains[0].Usage.Requests != 2 {
 		t.Fatalf("retirement must be a visible label without changing usage: report=%+v err=%v", report, err)
 	}
@@ -167,7 +167,7 @@ func TestChannelUpstreamRetirementReasonsAreValidatedStoredAndShown(t *testing.T
 	if got := fmt.Sprint(out["reasons"]); got != "[no_recharge degraded token_inflation other]" || out["reason_note"] != "对账 不一致" {
 		t.Fatalf("response reasons=%v note=%v", out["reasons"], out["reason_note"])
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil || len(report.Domains) != 1 {
 		t.Fatalf("report err=%v", err)
 	}

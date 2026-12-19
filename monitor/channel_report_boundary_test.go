@@ -21,7 +21,7 @@ func TestChannelReportFactsAndCoverageUseIdenticalFinalizedBounds(t *testing.T) 
 	}
 	// At 14:30, the 13:00 hour has closed but is still inside the late-write
 	// allowance. It cannot enter facts while being excluded from coverage.
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: start, ToTs: start + 7200}, start+9000)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: start, ToTs: start + 7200}, start+9000, false)
 	if err != nil {
 		t.Fatal(err)
 	}

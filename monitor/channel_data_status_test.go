@@ -21,7 +21,7 @@ func TestChannelDataStatusMatchesReportCoverageWithoutSourceOrWrites(t *testing.
 	}
 	scope := stabilityScope{FromTs: start, ToTs: start + 7200}
 	now := start + 4*3600
-	report, err := m.buildChannelManagementReport(context.Background(), scope, now)
+	report, err := m.buildChannelManagementReport(context.Background(), scope, now, false)
 	if err != nil {
 		t.Fatal(err)
 	}

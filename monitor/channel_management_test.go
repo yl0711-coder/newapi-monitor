@@ -117,6 +117,102 @@ func TestChannelManagementConfiguredGroupWithoutUsageStillIncludesFinance(t *tes
 	}
 }
 
+func TestChannelEditorRateSurvivesGroupAndTokenChanges(t *testing.T) {
+	m := newStabilityTestMonitor(t)
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	account := ChannelUpstreamAccount{Domain: "sub2.example", Provider: upstreamProviderSub2API,
+		BaseURL: "https://sub2.example", Account: "fixture", UserID: 31, Credential: "fixture"}
+	check(m.storeDB.Create(&account).Error)
+	hour := time.Date(2026, 12, 12, 12, 0, 0, 0, cstLocation).Unix()
+	snap := ChannelSnap{ID: 185, Name: "fixture", Status: 1, Groups: "old", BaseDomain: account.Domain}
+	sync := func(status int, groups string) {
+		t.Helper()
+		snap.Status, snap.Groups = status, groups
+		check(m.replaceChannelSnapsAuthoritative([]ChannelSnap{snap}, hour))
+	}
+	sync(1, "old")
+	cost := ChannelFinanceChannelCost{ChannelID: snap.ID, Grp: "old", UpstreamGroupName: "up-A", Multiplier: .18, DiscountFactor: .8}
+	check(m.storeDB.Create(&cost).Error)
+	check(m.storeDB.Create(&StabilityHourSample{HourTs: hour, ChannelID: snap.ID, ModelName: "m", Grp: "old", Success: 1}).Error)
+	read := func(start int64, canEdit bool) ChannelManagementChannel {
+		t.Helper()
+		r, err := m.buildChannelManagementReport(ctx, stabilityScope{FromTs: start, ToTs: start + 3600}, hour+86400, canEdit)
+		check(err)
+		for _, d := range r.Domains {
+			for _, v := range d.Vendors {
+				for _, ch := range v.Channels {
+					if ch.ID == snap.ID {
+						return ch
+					}
+				}
+			}
+		}
+		t.Fatal("missing current channel")
+		return ChannelManagementChannel{}
+	}
+	expect := func(start int64, previous bool) ChannelManagementChannel {
+		t.Helper()
+		ch := read(start, true)
+		want := channelEditorRate{UpstreamGroupName: "up-A", UpstreamMultiplier: .18, UpstreamDiscountFactor: .8, PreviousGroupsOnly: previous}
+		if ch.SavedRate == nil || *ch.SavedRate != want {
+			t.Fatalf("saved rate=%+v want=%+v", ch.SavedRate, want)
+		}
+		return ch
+	}
+	expect(hour, false)
+	sync(2, "old")
+	expect(hour, false)
+	sync(1, "old")
+	_, err := m.saveUpstreamTokenConfig(ctx, tokenConfigInput(account, snap.ID, "101", 0), "tester", hour+100)
+	check(err)
+	expect(hour+3600, false)
+	sync(1, "old,new")
+	expect(hour, false)
+	sync(1, "new")
+	expect(hour, true)
+	ch := expect(hour+3600, true)
+	if len(ch.Groups) != 1 || ch.Groups[0].Finance.UpstreamConfigured {
+		t.Fatal("editor fallback must not price a new group")
+	}
+	sync(1, "old")
+	check(m.storeDB.Create(&ChannelBusinessGroupPolicy{Grp: "old", Included: false}).Error)
+	if ch := expect(hour, false); len(ch.Groups) != 0 || ch.Usage.Requests != 0 {
+		t.Fatal("excluded usage leaked into report")
+	}
+	if read(hour, false).SavedRate != nil {
+		t.Fatal("non-editor received saved rate")
+	}
+	var rows []ChannelFinanceChannelCost
+	check(m.storeDB.Find(&rows).Error)
+	if len(rows) != 1 || rows[0].Grp != "old" || !sameChannelFinanceCost(rows[0], cost) {
+		t.Fatalf("stored values changed: %+v", rows)
+	}
+}
+
+func TestChannelEditorRateRejectsAmbiguousSavedValues(t *testing.T) {
+	a := ChannelFinanceChannelCost{UpstreamGroupName: "A", Multiplier: 1, DiscountFactor: 1}
+	b := a
+	b.UpstreamGroupName = "B"
+	s := channelFinanceSnapshot{channelGroupCost: map[int]map[string]ChannelFinanceChannelCost{1: {"a": a, "b": b}}}
+	if s.editorRate(2) != nil || !s.editorRate(1).Conflict {
+		t.Fatal("missing or inconsistent rows should not produce a guessed rate")
+	}
+	s.channelCanonicalCost = map[int]ChannelFinanceChannelCost{1: a}
+	if rate := s.editorRate(1); rate.UpstreamGroupName != "A" || rate.PreviousGroupsOnly || rate.Conflict {
+		t.Fatalf("stale row displaced current rate: %+v", rate)
+	}
+	s.channelCostConflict = map[int]bool{1: true}
+	if !s.editorRate(1).Conflict {
+		t.Fatal("current conflict was ignored")
+	}
+}
+
 func TestChannelManagementReportBypassesStaleBrowserCache(t *testing.T) {
 	js := string(channelManagementJS)
 	if !strings.Contains(js, `fetch('/channels/report?'+query,{cache:'no-store'`) {
@@ -866,7 +962,7 @@ func TestBuildChannelManagementReportGroupsDomainVendorChannelAndServiceGroup(t 
 	if err := m.storeDB.Create(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -959,7 +1055,7 @@ func TestChannelManagementExcludesUncheckedTestGroupsWithoutDeletingRawData(t *t
 	if err := m.storeDB.Create(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1002,7 +1098,7 @@ func TestChannelManagementShowsOnlyUserRequestsAndHidesInternalChannelTests(t *t
 	}
 	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{
 		FromTs: hour, ToTs: hour + 3600,
-	}, hour+7200)
+	}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1042,7 +1138,7 @@ func TestChannelManagementRejectsLegacyMixedTrafficUntilReclassified(t *testing.
 	}
 	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{
 		FromTs: hour, ToTs: hour + 3600,
-	}, hour+7200)
+	}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1061,7 +1157,7 @@ func TestChannelManagementReportRejectsPartialDimensionResult(t *testing.T) {
 	if err := m.storeDB.CreateInBatches(rows, 200).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 3600}, day+7200); err == nil {
+	if _, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 3600}, day+7200, false); err == nil {
 		t.Fatal("维度超限时应拒绝返回部分结果")
 	}
 }
@@ -1076,7 +1172,7 @@ func TestChannelManagementFreshnessSeparatesHistoricalRangeFromLatestData(t *tes
 	if err := m.storeDB.Create(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+3*86400)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+3*86400, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1113,7 +1209,7 @@ func TestChannelManagementReportSyncsRenameAndKeepsDeletedSnapshot(t *testing.T)
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: day, ToTs: day + 86400}, day+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}

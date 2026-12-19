@@ -159,7 +159,7 @@ func TestAccountingChannelUsagePreservedWithoutMixingSuccessPolicies(t *testing.
 	}{
 		{hour, hour + 3600, 3, "legacy", true}, {hour + 3600, hour + 7200, 3, "", true}, {hour, hour + 7200, 6, "mixed", false},
 	} {
-		report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: tc.from, ToTs: tc.to}, hour+10800)
+		report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: tc.from, ToTs: tc.to}, hour+10800, false)
 		if err != nil {
 			t.Fatal(err)
 		}

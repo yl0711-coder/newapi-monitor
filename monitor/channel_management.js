@@ -1119,14 +1119,18 @@ function renderFinanceChannelRows(){
   const channels=cm.financeChannels||[];
   if(!channels.length){target.innerHTML='<div class="cm-no-groups">该主域名当前没有可配置的实际渠道</div>';return}
   target.innerHTML=channels.map(channel=>{
-    const groups=financeChannelGroups(channel);
-    const configured=groups.map(group=>group.finance||{}).filter(finance=>finance.upstream_configured);
+    // 渠道级配置独立于报表日期和统计分组。仅旧版域名分组配置沿用原回退。
+    const saved=channel.saved_rate;
+    const configured=saved
+      ? [{...saved,upstream_configured:!saved.conflict,upstream_conflict:saved.conflict}]
+      : financeChannelGroups(channel).map(group=>group.finance||{}).filter(finance=>finance.upstream_configured);
     const first=configured[0]||{};
     const conflict=configured.some(finance=>finance.upstream_conflict||finance.upstream_group_name!==first.upstream_group_name||finance.upstream_multiplier!==first.upstream_multiplier||finance.upstream_discount_factor!==first.upstream_discount_factor);
     const upstreamGroupName=configured.find(finance=>String(finance.upstream_group_name||'').trim())?.upstream_group_name||'';
     const multiplier=conflict?'':(first.upstream_configured?first.upstream_multiplier:'');
     const discount=conflict?'':(first.upstream_configured?(first.upstream_discount_factor||1):'');
-    const state=conflict?'<small class="cm-finance-channel-warning">历史配置不一致，请重新确认</small>':'';
+    const state=conflict?'<small class="cm-finance-channel-warning">历史配置不一致，请重新确认</small>':
+      saved?.previous_groups_only?'<small class="cm-finance-channel-warning">服务分组已变更，当前显示原配置</small><label class="cm-rate-reapply"><input type="checkbox" data-cm-rate-reapply>将此配置应用到当前分组</label>':'';
     return `<article class="cm-finance-domain-channel"><div class="cm-finance-domain-channel-name"><b>#${esc(channel.id)} ${esc(channel.name)}</b>${state}<button type="button" class="cm-token-open" data-cm-token-open="${esc(channel.id)}" aria-expanded="false">上游令牌 ID（可选）</button></div><div class="cm-finance-channel-status">${statusLabel(channel)}</div><label class="cm-finance-upstream-group"><input type="text" maxlength="128" value="${esc(upstreamGroupName)}" data-cm-domain-rate="group-name" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游分组名" placeholder="填写上游对应分组"></label><label><input type="number" min="0.000001" step="0.0001" inputmode="decimal" value="${multiplier}" data-cm-domain-rate="multiplier" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游基础倍率"></label><label><input type="number" min="0.000001" step="0.0001" inputmode="decimal" value="${discount}" data-cm-domain-rate="discount" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游折扣系数"></label><div class="cm-token-panel" data-cm-token-panel="${esc(channel.id)}" hidden></div></article>`;
   }).join('');
   target.insertAdjacentHTML('afterbegin','<div class="cm-finance-domain-channel-head"><span>渠道</span><span>状态</span><span>上游分组名</span><span>上游基础倍率</span><span>上游折扣系数</span></div>');
@@ -1348,12 +1352,18 @@ async function saveFinance(){
     if(paid==null||credit==null){showFinanceMessage('上游充值支付和到账都必须填写大于 0 的数字。',true);return}
     const rates=[];
     for(const input of document.querySelectorAll('[data-cm-domain-rate="multiplier"]')){
-      const groupNameInput=input.closest('.cm-finance-domain-channel')?.querySelector('[data-cm-domain-rate="group-name"]');
-      const discountInput=input.closest('.cm-finance-domain-channel')?.querySelector('[data-cm-domain-rate="discount"]');
+      const row=input.closest('.cm-finance-domain-channel');
+      const groupNameInput=row.querySelector('[data-cm-domain-rate="group-name"]');
+      const discountInput=row.querySelector('[data-cm-domain-rate="discount"]');
+      const reapply=row.querySelector('[data-cm-rate-reapply]');
+      // 批量接口会按最新分组重建提交的每一行，不能把只读回显当成用户修改。
+      const changed=[groupNameInput,input,discountInput].some(field=>field.value!==field.defaultValue);
+      if(!changed&&!reapply?.checked)continue;
+      if(reapply&&!reapply.checked){showFinanceMessage(`#${input.dataset.channelId} 的服务分组已变更，请先确认将配置应用到当前分组。`,true);return}
       const multiplier=Number(input.value),discount=Number(discountInput?.value);
       const groupName=String(groupNameInput?.value||'').trim();
       const hasMultiplier=input.value.trim()!==''||!!discountInput?.value.trim()||!!groupName;
-      if(!hasMultiplier)continue;
+      if(!hasMultiplier){showFinanceMessage(`#${input.dataset.channelId} 不能通过清空输入框删除已保存的配置。`,true);return}
       if(!Number.isFinite(multiplier)||multiplier<=0||!Number.isFinite(discount)||discount<=0){showFinanceMessage(`#${input.dataset.channelId} 的上游基础倍率和折扣系数必须同时填写大于 0 的数字。`,true);return}
       rates.push({channel_id:+input.dataset.channelId,upstream_group_name:groupName,upstream_multiplier:multiplier,upstream_discount_factor:discount});
     }
@@ -1365,6 +1375,7 @@ async function saveFinance(){
     if(res.status===401){location.href='/login';return}
     let data=await res.json();
     if(res.status===409&&data.confirmation_required){
+      if(kind==='domain'&&cm.financeDomain.finance?.version>0&&cm.financeDomain.finance.version!==data.current_version)throw new Error('倍率版本已变更，请刷新页面后重新核对。');
       const globalImpact=kind==='site'&&+data.affected_domains>0?`\n\n将为 ${data.affected_domains} 个主域名追加版本。`:'';
       const current=kind==='site'?'全站计价配置':`当前版本 v${data.current_version}`;
       const next=kind==='site'?'新版本':`v${data.next_version}`;

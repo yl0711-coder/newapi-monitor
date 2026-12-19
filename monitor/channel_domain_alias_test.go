@@ -46,7 +46,7 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	hour := time.Date(2026, 9, 18, 10, 0, 0, 0, cstLocation).Unix()
-	before, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	before, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 	if got := snap(); got.BaseDomain != "rkshadow.com" || got.BaseHost != "148.163.65.162" {
 		t.Fatalf("aliased channel=%+v", got)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}

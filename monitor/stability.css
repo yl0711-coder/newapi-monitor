@@ -378,6 +378,8 @@ body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:
 .cm-finance-domain-channel input:focus{border-color:rgb(var(--crb-786dff));box-shadow:0 0 0 2px rgb(var(--cra-786dff) / calc(.08 * var(--cr-af)))}
 .cm-finance-upstream-group input{font-size:14px}
 .cm-finance-channel-warning{display:block!important;margin-top:8px;color:rgb(var(--cr-e6ad4f))!important}
+.cm-finance-domain-channel .cm-rate-reapply{display:flex;gap:6px;align-items:center;margin-top:6px;cursor:pointer}
+.cm-finance-domain-channel .cm-rate-reapply input{width:15px;height:15px;margin:0;padding:0}
 .cm-finance-domain-channel .cm-no-groups{color:rgb(var(--cr-8793a7));font-size:13px}
 .cm-token-open{margin-top:7px;padding:3px 0;border:0;background:none;color:rgb(var(--cr-aaa4ff));font-size:12px;cursor:pointer}
 .cm-token-panel{grid-column:1/-1;padding:14px;border:1px solid rgb(var(--crb-354056));border-radius:9px;background:rgb(var(--crg-191f2c));min-width:0}
