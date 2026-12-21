@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -794,16 +795,21 @@ func storeBackupSourceBytes(paths ...string) (int64, error) {
 }
 
 func preflightStoreBackupSpace(dir string, paths ...string) error {
+	_, err := preflightBackupSources(dir, paths...)
+	return err
+}
+
+func preflightBackupSources(dir string, paths ...string) (int64, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return 0, err
 	}
 	sourceBytes, err := storeBackupSourceBytes(paths...)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(dir, &fs); err != nil {
-		return err
+		return 0, err
 	}
 	free := int64(fs.Bavail * uint64(fs.Bsize))
 	reserve := int64(2 * 1024 * 1024 * 1024)
@@ -812,9 +818,9 @@ func preflightStoreBackupSpace(dir string, paths ...string) error {
 	}
 	required := sourceBytes + reserve
 	if sourceBytes <= 0 || free < required {
-		return fmt.Errorf("备份目标空间不足: source_and_wal=%d free=%d required=%d", sourceBytes, free, required)
+		return 0, fmt.Errorf("备份目标空间不足: source_and_wal=%d free=%d required=%d", sourceBytes, free, required)
 	}
-	return nil
+	return sourceBytes, nil
 }
 
 func hashStoreMemberManifest(ctx context.Context, path string) (string, map[int64]int64, error) {
@@ -996,6 +1002,12 @@ func verifyStoreBackupSetFile(ctx context.Context, dir string, expected *storeBa
 // verifyStoreBackupSetManifest is the restore-side gate. It performs no
 // writes: a new-volume restore may call it before copying either database.
 func verifyStoreBackupSetManifest(ctx context.Context, manifestPath string) (storeBackupSetManifest, error) {
+	return verifyStoreBackupManifest(ctx, manifestPath, nil)
+}
+
+// checked is never loaded from disk. Only the creator can supply the exact
+// in-memory set whose snapshots just passed quick_check in this operation.
+func verifyStoreBackupManifest(ctx context.Context, manifestPath string, checked *storeBackupSetManifest) (storeBackupSetManifest, error) {
 	var manifest storeBackupSetManifest
 	info, err := os.Lstat(manifestPath)
 	if err != nil {
@@ -1022,21 +1034,28 @@ func verifyStoreBackupSetManifest(ctx context.Context, manifestPath string) (sto
 		(manifest.Main == nil && manifest.Facts == nil) {
 		return manifest, errors.New("备份集 manifest 版本/标识无效")
 	}
+	verify := verifyStoreBackupSetFile
+	if checked != nil {
+		if !reflect.DeepEqual(manifest, *checked) {
+			return manifest, errors.New("发布的备份清单与本轮已校验的快照不一致")
+		}
+		verify = verifyFreshBackupFile
+	}
 	dir := filepath.Dir(manifestPath)
 	var mainPath, factsPath string
 	if manifest.Meter != nil {
-		if _, err = verifyStoreBackupSetFile(ctx, dir, manifest.Meter); err != nil {
+		if _, err = verify(ctx, dir, manifest.Meter); err != nil {
 			return manifest, fmt.Errorf("Token 计量库备份校验失败: %w", err)
 		}
 	}
 	if manifest.Main != nil {
-		mainPath, err = verifyStoreBackupSetFile(ctx, dir, manifest.Main)
+		mainPath, err = verify(ctx, dir, manifest.Main)
 		if err != nil {
 			return manifest, err
 		}
 	}
 	if manifest.Facts != nil {
-		factsPath, err = verifyStoreBackupSetFile(ctx, dir, manifest.Facts)
+		factsPath, err = verify(ctx, dir, manifest.Facts)
 		if err != nil {
 			return manifest, err
 		}
@@ -1562,13 +1581,14 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	if mainEnabled && m.tokenMeterMigrating.Load() {
 		return "", errMeterBackupWaiting
 	}
-	if err := preflightStoreBackupSpace(dir, paths...); err != nil {
+	sourceBytes, err := preflightBackupSources(dir, paths...)
+	if err != nil {
 		failedAt := time.Now().Unix()
 		m.storeBackupSetLastFailure.Store(failedAt)
 		m.storeBackupSetVerified.Store(false)
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(storeOperationContext(parent, "backup_set"), storeBackupTimeout)
+	ctx, cancel := context.WithTimeout(storeOperationContext(parent, "backup_set"), runtimeBackupBudget(sourceBytes))
 	defer cancel()
 	setID := now.UTC().Format("20060102-150405.000000000")
 	manifest := storeBackupSetManifest{
@@ -1581,8 +1601,6 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		return "", identityErr
 	}
 	manifest.SourceIdentity = identity
-	var mainSuccess, mainFailure, mainBytes atomic.Int64
-	var factsSuccess, factsFailure, factsBytes atomic.Int64
 	var created []string
 	fail := func(err error) (string, error) {
 		for _, path := range created {
@@ -1591,66 +1609,24 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		m.markBackupSetFailed(mainEnabled, factsEnabled)
 		return "", err
 	}
-
-	usageMemberMutationMu.Lock()
-	m.usageFactsSyncMu.Lock()
-	sourcesLocked := true
-	unlockSources := func() {
-		if sourcesLocked {
-			m.usageFactsSyncMu.Unlock()
-			usageMemberMutationMu.Unlock()
-			sourcesLocked = false
-		}
+	members := m.runtimeBackupMembers(dir, &manifest, mainEnabled, factsEnabled)
+	defer removeRuntimeTemps(members)
+	if err := m.snapshotRuntimeMembers(ctx, members); err != nil {
+		return fail(err)
 	}
-	defer unlockSources()
-	var mainPath, factsPath string
-	var err error
-	if mainEnabled {
-		mainPath, err = m.createSQLiteBackup(ctx, now, m.storeDB, storeBackupPrefix,
-			&mainSuccess, &mainFailure, &mainBytes, false)
-		if err != nil {
+	for _, member := range members {
+		if err := member.seal(ctx); err != nil {
 			return fail(err)
 		}
-		created = append(created, mainPath)
-		manifest.Main, err = storeBackupFile(ctx, mainPath)
-		if err != nil {
-			return fail(err)
-		}
-	}
-	if factsEnabled {
-		factsPath, err = m.createSQLiteBackup(ctx, now, m.usageFactsDB, usageFactsBackupPrefix,
-			&factsSuccess, &factsFailure, &factsBytes, false)
-		if err != nil {
-			return fail(err)
-		}
-		created = append(created, factsPath)
-		manifest.Facts, err = storeBackupFile(ctx, factsPath)
-		if err != nil {
-			return fail(err)
-		}
-	}
-	// Both immutable snapshots exist. Hash/signature verification and
-	// publication only read the copies and do not need the live barriers.
-	unlockSources()
-	if mainEnabled && m.separateMeterBackup() {
-		meterPath, err := m.createSQLiteBackup(ctx, now, m.tokenMeterDB, tokenMeterBackupPrefix, &atomic.Int64{}, &atomic.Int64{}, &atomic.Int64{}, false)
-		if err != nil {
-			return fail(err)
-		}
-		created = append(created, meterPath)
-		manifest.Meter, err = storeBackupFile(ctx, meterPath)
-		if err != nil {
-			return fail(err)
-		}
-		manifest.Version = storeMeterBackupVersion
+		created = append(created, member.final)
 	}
 	if mainEnabled && factsEnabled {
 		var active map[int64]int64
-		manifest.ActiveMemberManifestSHA, active, err = hashStoreMemberManifest(ctx, mainPath)
+		manifest.ActiveMemberManifestSHA, active, err = hashStoreMemberManifest(ctx, filepath.Join(dir, manifest.Main.File))
 		if err != nil {
 			return fail(err)
 		}
-		if err := verifyStoreBackupPublication(ctx, factsPath, active, &manifest); err != nil {
+		if err := verifyStoreBackupPublication(ctx, filepath.Join(dir, manifest.Facts.File), active, &manifest); err != nil {
 			return fail(err)
 		}
 	}
@@ -1660,7 +1636,7 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	}
 	created = append(created, manifestPath)
 	if err := runStoreStage(ctx, "backup_verify_published_set", manifestPath, func() error {
-		_, err := verifyStoreBackupSetManifest(ctx, manifestPath)
+		_, err := verifyStoreBackupManifest(ctx, manifestPath, &manifest)
 		return err
 	}); err != nil {
 		return fail(fmt.Errorf("备份集发布后校验失败: %w", err))
@@ -1668,11 +1644,11 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	successAt := time.Now().Unix()
 	if mainEnabled {
 		m.storeBackupLastSuccess.Store(successAt)
-		m.storeBackupBytes.Store(mainBytes.Load())
+		m.storeBackupBytes.Store(manifest.Main.Bytes)
 	}
 	if factsEnabled {
 		m.usageFactsBackupLastSuccess.Store(successAt)
-		m.usageFactsBackupBytes.Store(factsBytes.Load())
+		m.usageFactsBackupBytes.Store(manifest.Facts.Bytes)
 	}
 	m.storeBackupSetLastSuccess.Store(successAt)
 	m.storeBackupSetVerified.Store(true)
@@ -1730,33 +1706,13 @@ func (m *Monitor) createSQLiteBackup(
 	tmpPath := filepath.Join(dir, "."+prefix+stamp+".tmp")
 	_ = os.Remove(tmpPath)
 	defer os.Remove(tmpPath)
-	sqlDB, err := db.DB()
-	if err != nil {
+	if err := vacuumBackupFile(ctx, db, tmpPath); err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", err
 	}
-	escaped := strings.ReplaceAll(tmpPath, "'", "''")
-	if err := runStoreStage(ctx, "backup_vacuum_into", tmpPath, func() error {
-		_, err := sqlDB.ExecContext(ctx, "VACUUM INTO '"+escaped+"'")
-		return err
-	}); err != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", fmt.Errorf("创建 SQLite 一致性快照失败: %w", err)
-	}
-	backupDB, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(tmpPath))
-	if err != nil {
+	if err := checkBackupSnapshot(ctx, tmpPath); err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", err
-	}
-	verifyErr := runStoreStage(ctx, "backup_snapshot_quick_check", tmpPath, func() error { return sqliteQuickCheck(ctx, backupDB) })
-	closeErr := backupDB.Close()
-	if verifyErr != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", fmt.Errorf("备份完整性校验失败: %w", verifyErr)
-	}
-	if closeErr != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", fmt.Errorf("关闭备份校验连接失败: %w", closeErr)
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		lastFailure.Store(time.Now().Unix())

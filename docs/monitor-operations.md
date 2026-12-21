@@ -269,13 +269,17 @@ manifest 还记录编译期 `migration_plan`。同一 plan 后续重启会完整
 
 ### 运行期在线备份
 
-默认启用在线备份：启动 5 分钟后执行第一次，之后每 24 小时执行一个成套任务。任务在同一成员生命周期/facts 发布 barrier 下按 main→facts 执行 `VACUUM INTO`，两库都通过 `quick_check`、文件 SHA-256、active member revision 与 published signature 交叉核对后，最后才原子发布 `backup-set-<UTC纳秒>.json`。恢复时只允许选择通过 manifest 验证的成套文件，孤立 `.db` 不是可签收恢复点。默认保留 7 个备份集。任一备份、交叉核对或 manifest 失败都删除本次未发布文件，不会覆盖运行库或上一份有效备份。
+默认启用在线备份：启动 5 分钟后检查，按间隔或指定的 UTC 时刻执行。只在主库和用量库顺序执行 `VACUUM INTO` 时同时持有成员变更和 facts 同步锁；两份快照生成后立即释放，独立 Token 计量库快照、文件校验和发布不占这两把锁。整套任务仍串行。每个成员在发布前计算 SHA-256 并执行完整 `quick_check`；主库与用量库还要交叉核对成员 revision 和发布签名，最后原子发布 `backup-set-<UTC纳秒>.json`。
+
+发布后必须读回清单，与本轮内存记录逐项比对，重读每个成员的全部字节核对 SHA-256 和大小，再做跨库核对。仅本次写入的同一套已检快照可以复用刚完成的 SQLite 校验；非空 WAL/回滚日志拒绝，无害边文件回退到全检。恢复、重启复用及轮转删除前的恢复点检查均独立全检。孤立的数据库文件不是有效恢复点。默认保留 7 套；轮转失败保留已完成的新备份，只重试清理。
+
+在线成套备份预算按源文件和 WAL 合计大小计算：前 2 GiB 为 10 分钟，此后每增加 1 GiB（不足按 1 GiB）增加 2 分钟，上限 20 分钟。主库与用量库快照阶段仍使用不超过 10 分钟的上下文，外层提前取消仍生效。排查时分别看 `backup_vacuum_into`、`backup_snapshot_quick_check`、`backup_member_digest` 和 `backup_verify_published_set`；最后一项包含成员摘要检查，计时不要重复累加。此调整不改变迁移、启动、恢复或定时重试策略。
 
 生产 Compose 把该目录挂到独立 external backup volume，但“external named volume”不自动等于卷外灾备。发布门禁仍要求将已验证备份集加密复制到另一故障域/对象存储，使用受管密钥和不可变保留，并定期恢复到全新卷。未有 external backup age 与 restore-drill age 外部监控时，Monitor 的 `backup_set_verified=true` 只代表本地成套备份成功，不得宣称 DR 达标。
 
 容量不能写死为旧的 8 GiB。上线前用 2 小时小样本和连续 24 小时混合 pilot 先校正 `rows/day`、SQLite `bytes/row`、WAL 峰值与 `VACUUM INTO` 时长；上线后连续 7 天每日重算容量和趋势，它是运行观察期，不得在第 1 天冒充“7 天已验收”。data 卷按 `(live main + facts + WAL峰值 + CSV/temp峰值) / 0.6` 起配；backup 卷单独按最多 7 组 runtime 双库、3 组 migration 双库、1 组临时双库和余量计算（若降低保留数必须显式签字）。32 GiB 只能作为首次 pilot 候选，不是容量签收。数据卷必须是有独立配额的 LV/块盘；普通 Docker named volume 若看到宿主整盘，百分比水位没有隔离意义。
 
-超级管理员可调用 `POST /admin/store/backup` 异步触发同一套一致性备份。成功接收返回 202；已有任务运行返回 409；接口不会等待大事实库备份完成。必须继续观察两份 store 的 `backup_running`、`backup_set_verified`、`backup_set_success_at/failure_at`、单库成功/失败时间和字节数，不能只以 202 作为成功依据。开始前会按 `main + main WAL + facts + facts WAL + max(20%, 2 GiB)` 检查备份目标可用空间；不足则在 `VACUUM INTO` 前拒绝。磁盘满时临时文件会被清理，运行库和上一份有效备份应保持可读。
+超级管理员可调用 `POST /admin/store/backup` 异步触发同一套一致性备份。成功接收返回 202；已有任务运行返回 409；接口不会等待大事实库备份完成。必须继续观察两份 store 的 `backup_running`、`backup_set_verified`、`backup_set_success_at/failure_at`、单库成功/失败时间和字节数，不能只以 202 作为成功依据。开始前会按 全部启用的源库（含独立 Token 库）和 WAL 总大小，再加 `max(总大小 × 20%, 2 GiB)` 检查备份目标可用空间；不足则在 `VACUUM INTO` 前拒绝。磁盘满时临时文件会被清理，运行库和上一份有效备份应保持可读。
 
 不要在 Monitor 正常写入时直接复制 `monitor.db` 或 `usage-facts.db`，否则可能遗漏 WAL 中的数据。
 

@@ -187,15 +187,38 @@ func sqliteReadWriteDSN(path string) string {
 	return strings.Replace(dsn, "mode=ro", "mode=rw", 1)
 }
 
-func sqliteQuickCheckQuery(ctx context.Context, q sqliteQueryer) error {
-	// This driver defers the last statement to Rows.Next, which no longer owns
-	// its context interrupt watcher. Materialize every quick_check row while
-	// QueryContext is executing, so cancellation interrupts the actual scan.
-	// Only connection-local TEMP state is written, including for mode=ro files.
-	rows, err := q.QueryContext(ctx, `DROP TABLE IF EXISTS temp.monitor_integrity_result;
+type sqliteIntegrityQueryer interface {
+	sqliteQueryer
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func sqliteQuickCheckQuery(ctx context.Context, q sqliteIntegrityQueryer) (err error) {
+	// TEMP state must stay on one connection even when the live DB pool has
+	// concurrent users. A transaction or an already pinned Conn is left owned
+	// by its caller; only a Conn borrowed here is returned here.
+	if db, ok := q.(*sql.DB); ok {
+		conn, connErr := db.Conn(ctx)
+		if connErr != nil {
+			return connErr
+		}
+		defer func() {
+			if closeErr := conn.Close(); err == nil {
+				err = closeErr
+			}
+		}()
+		q = conn
+	}
+	// The driver finalizes failed Exec statements, but its multi-statement
+	// Query error path leaks an interrupted INSERT. close_v2 then succeeds
+	// while the snapshot remains open, even after unlink. Execute materializing
+	// work through ExecContext and reserve QueryContext for the small result.
+	// The heavy scan still runs under a cancellable driver interrupt watcher.
+	if _, err = q.ExecContext(ctx, `DROP TABLE IF EXISTS temp.monitor_integrity_result;
 		CREATE TEMP TABLE monitor_integrity_result(quick_check TEXT);
-		INSERT INTO temp.monitor_integrity_result SELECT quick_check FROM pragma_quick_check(100, 'main');
-		SELECT quick_check FROM temp.monitor_integrity_result`)
+		INSERT INTO temp.monitor_integrity_result SELECT quick_check FROM pragma_quick_check(100, 'main')`); err != nil {
+		return err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT quick_check FROM temp.monitor_integrity_result`)
 	if err != nil {
 		return err
 	}
