@@ -354,7 +354,7 @@ func (m *Monitor) saveTokenMeterVendor(tx *gorm.DB, r tokenMeterVendorRecord, va
 	}
 	// Independently look up the effective owner in this write snapshot. A
 	// changed directory must not leave the old observation's supplier trusted.
-	owner, err := tokenMeterSupplierAt(tx, o.ChannelID, o.CreatedAt)
+	owner, err := tokenMeterSupplierAt(m.tokenMeterMainTx(tx), o.ChannelID, o.CreatedAt)
 	if err != nil {
 		return false, err
 	}

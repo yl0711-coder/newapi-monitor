@@ -57,8 +57,12 @@ const (
 	// v54 combines v1.18.3's v53 customer/CloudWatch models with v1.17.15's
 	// v43 internal-account and business-group models. Both layouts need a new
 	// rollback snapshot; neither parent's migration plan can be reused.
-	preMigrationPlanID               = "main-facts-schema-20261211-v76-stability-migration-resolution-from-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
-	preMigrationCombinedPlanID       = "main-facts-schema-20261211-v76-stability-migration-resolution-from-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-nginx-source-v2-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
+	// v77 pins the pre-split main store before adding durable bill and review cursors.
+	// v78 pins a new rollback point before creating the Token ingest-health covering index.
+	// v79 adds the partial index for the earliest pending Token assessment.
+	// v80 changes the four Token report decrement triggers to exact key seeks.
+	preMigrationPlanID               = "main-facts-schema-20261219-v80-token-count-seek-from-20261218-v79-token-assess-pending-from-20261217-v78-token-ingest-health-cover-from-20261217-v77-meter-split-upstream-resume-from-20261211-v76-stability-migration-resolution-from-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
+	preMigrationCombinedPlanID       = "main-facts-schema-20261219-v80-token-count-seek-from-20261218-v79-token-assess-pending-from-20261217-v78-token-ingest-health-cover-from-20261217-v77-meter-split-upstream-resume-from-20261211-v76-stability-migration-resolution-from-20261208-v75-merge-main-and-token-from-20261126-v69-finance-gift-boundary-range-from-v68-upstream-acquisition-orion-checkpoint-log-pace-from-v67-20261208-v74-token-report-counts-from-20261207-v73-token-repair-report-from-20261207-v72-customer-minute-replay-from-20261207-v71-customer-money-null-from-20261207-v70-customer-health-money-from-20261207-v69-token-meter-main-from-20261118-v68-token-result-projection-retention-from-20261109-v67-portal-monthly-statements-from-20261016-v66-token-delivery-v1-from-v65-token-detection-review-v2-from-v64-token-detection-v1-from-v63-upstream-token-attribution-from-v62-frt-sum-v1-from-v61-token-facts-v1-from-v60-incident-ingest-v1-from-v59-incident-core-v1-from-v58-nginx-evidence-store-proof-from-v57-stability-ttft-from-v56-ttft-coverage-from-v55-ttft-observed-over-3s-from-v54-customer-health-independent-members-v1-from-v52-upstream-errorlog-identity-archive-infra-resource-lifecycle-ecs-log-archive-rejection-user-id-pk-user-directory-customer-health-quota-cursor-responsibility-cloudwatch-investigation-audit-shadow-reconciliation-preroute-cursor-nginx-cursor-v1-nginx-repair-cursor-v1-nginx-evidence-backfill-v1-nginx-source-v2-finance-user-credit-gift-facts-v1-finance-internal-accounts-business-groups-frt-sum-recompute-v2-lease-window-20261023-nginx-adaptive-evidence-20261028-customer-health-read-checkpoint-20261031-nginx-repair-read-width-20261101-nginx-independent-replay-v1"
 	preMigrationSnapshotPrefix       = "pre-migrate-"
 	preMigrationReferencePrefix      = ".pre-migration-plan-"
 	preMigrationReferenceSuffix      = ".json"
@@ -183,15 +187,38 @@ func sqliteReadWriteDSN(path string) string {
 	return strings.Replace(dsn, "mode=ro", "mode=rw", 1)
 }
 
-func sqliteQuickCheckQuery(ctx context.Context, q sqliteQueryer) error {
-	// This driver defers the last statement to Rows.Next, which no longer owns
-	// its context interrupt watcher. Materialize every quick_check row while
-	// QueryContext is executing, so cancellation interrupts the actual scan.
-	// Only connection-local TEMP state is written, including for mode=ro files.
-	rows, err := q.QueryContext(ctx, `DROP TABLE IF EXISTS temp.monitor_integrity_result;
+type sqliteIntegrityQueryer interface {
+	sqliteQueryer
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func sqliteQuickCheckQuery(ctx context.Context, q sqliteIntegrityQueryer) (err error) {
+	// TEMP state must stay on one connection even when the live DB pool has
+	// concurrent users. A transaction or an already pinned Conn is left owned
+	// by its caller; only a Conn borrowed here is returned here.
+	if db, ok := q.(*sql.DB); ok {
+		conn, connErr := db.Conn(ctx)
+		if connErr != nil {
+			return connErr
+		}
+		defer func() {
+			if closeErr := conn.Close(); err == nil {
+				err = closeErr
+			}
+		}()
+		q = conn
+	}
+	// The driver finalizes failed Exec statements, but its multi-statement
+	// Query error path leaks an interrupted INSERT. close_v2 then succeeds
+	// while the snapshot remains open, even after unlink. Execute materializing
+	// work through ExecContext and reserve QueryContext for the small result.
+	// The heavy scan still runs under a cancellable driver interrupt watcher.
+	if _, err = q.ExecContext(ctx, `DROP TABLE IF EXISTS temp.monitor_integrity_result;
 		CREATE TEMP TABLE monitor_integrity_result(quick_check TEXT);
-		INSERT INTO temp.monitor_integrity_result SELECT quick_check FROM pragma_quick_check(100, 'main');
-		SELECT quick_check FROM temp.monitor_integrity_result`)
+		INSERT INTO temp.monitor_integrity_result SELECT quick_check FROM pragma_quick_check(100, 'main')`); err != nil {
+		return err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT quick_check FROM temp.monitor_integrity_result`)
 	if err != nil {
 		return err
 	}
@@ -489,7 +516,6 @@ func verifySQLiteSnapshotFileTimed(ctx context.Context, path string, want sqlite
 		return "", 0, err
 	}
 	db.SetMaxOpenConns(1)
-	warmStartupSQLite(ctx, path, timer, role)
 	if err := timer.snapshotOperation(ctx, "snapshot_integrity", role, func() error {
 		return sqliteQuickCheckQuery(ctx, db)
 	}); err != nil {
@@ -1352,39 +1378,91 @@ func verifyPreMigrationSnapshotMember(ctx context.Context, path string, store pr
 	return nil
 }
 
-// RestorePreMigrationSnapshot restores a verified set into an empty target
-// directory. It never overwrites an existing file. Database files are copied to
-// hidden staging names and verified again; the READY marker is written last, so
-// an interrupted restore is visibly incomplete and must never be started.
 // writePreMigrationRestoreReady creates (never overwrites) and fsyncs the
-// restore-ready marker naming the manifest that was restored.
-func writePreMigrationRestoreReady(targetDir, manifestHash string) error {
+// restore-ready marker naming the manifest that was restored. Ownership is
+// reported even if writing or syncing fails, so cleanup removes only its own marker.
+func writePreMigrationRestoreReady(targetDir, manifestHash string) (bool, error) {
 	readyPath := filepath.Join(targetDir, preMigrationRestoreReadyName)
 	readyData := []byte("snapshot_manifest_sha256:" + manifestHash + "\n")
 	readyFile, err := os.OpenFile(readyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, writeErr := readyFile.Write(readyData)
 	syncErr := readyFile.Sync()
 	closeErr := readyFile.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return true, errors.Join(writeErr, syncErr, closeErr)
 }
 
+type preMigrationRestoreStore struct {
+	store          preMigrationSnapshotStore
+	tmp, final     string
+	staged, linked bool
+}
+
+func (item *preMigrationRestoreStore) stageAndVerify(ctx context.Context, snapshotDir string, timer *startupTimer) error {
+	store := item.store
+	if err := runStoreStage(ctx, "restore_copy_hash_sync", item.final, func() (err error) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		item.staged = true
+		defer func() { err = errors.Join(err, dst.Close()) }()
+		if err := copyVerifiedRestoreMember(ctx, dst, filepath.Join(snapshotDir, store.SnapshotFile), store); err != nil {
+			return err
+		}
+		return dst.Sync()
+	}); err != nil {
+		return fmt.Errorf("复制或校验 %s 快照失败: %w", store.Role, err)
+	}
+	inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
+	if err := runStoreStage(ctx, "restore_target_verify", item.final, func() error {
+		fileHash, size, err := verifySQLiteSnapshotFileTimed(ctx, item.tmp, inventory, timer, store.Role)
+		if err != nil {
+			return err
+		}
+		if fileHash != store.FileSHA256 || size != store.SizeBytes {
+			return errors.New("恢复文件哈希/大小不一致")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
+	}
+	return nil
+}
+
+// RestorePreMigrationSnapshot verifies and restores a set into an empty target.
+// The source digest is checked in the copy pass; the staged files get full
+// SQLite and byte verification. READY is written only after both files are durable.
 func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir string) error {
 	parent = storeOperationContext(parent, "offline_restore")
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
-	manifest, manifestHash, err := loadAndVerifyPreMigrationSnapshot(ctx, snapshotDir)
+	manifest, manifestHash, err := verifyPreMigrationSnapshotMode(ctx, snapshotDir, "", false)
 	if err != nil {
 		return err
 	}
+
+	stores := make([]preMigrationRestoreStore, 0, len(manifest.Stores))
+	targetNames := map[string]bool{preMigrationRestoreReadyName: true}
+	for _, store := range manifest.Stores {
+		if !store.Present {
+			continue
+		}
+		tmp := "." + store.SourceFile + ".restore-tmp"
+		if targetNames[store.SourceFile] || targetNames[tmp] {
+			return errors.New("store 恢复文件名冲突")
+		}
+		targetNames[store.SourceFile], targetNames[tmp] = true, true
+		stores = append(stores, preMigrationRestoreStore{
+			store: store, tmp: filepath.Join(targetDir, tmp), final: filepath.Join(targetDir, store.SourceFile),
+		})
+	}
+
 	createdTarget := false
 	info, err := os.Lstat(targetDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1407,94 +1485,61 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 		return errors.New("恢复目标必须是全新的空目录/空数据卷；拒绝覆盖现有文件")
 	}
 
-	type stagedStore struct {
-		store preMigrationSnapshotStore
-		tmp   string
-		final string
-	}
-	staged := make([]stagedStore, 0, len(manifest.Stores))
-	cleanup := true
+	cleanup, readyCreated := true, false
 	defer func() {
 		if !cleanup {
 			return
 		}
-		for _, item := range staged {
-			_ = os.Remove(item.tmp)
-			_ = os.Remove(item.final)
+		if readyCreated {
+			_ = os.Remove(filepath.Join(targetDir, preMigrationRestoreReadyName))
 		}
-		_ = os.Remove(filepath.Join(targetDir, preMigrationRestoreReadyName))
+		for _, item := range stores {
+			if item.staged {
+				_ = os.Remove(item.tmp)
+			}
+			if item.linked {
+				_ = os.Remove(item.final)
+			}
+		}
 		if createdTarget {
 			_ = os.Remove(targetDir)
 		}
 	}()
-	targetNames := make(map[string]bool)
-	for _, store := range manifest.Stores {
-		if !store.Present {
-			continue
-		}
-		if targetNames[store.SourceFile] {
-			return fmt.Errorf("两个 store 的恢复文件名冲突: %s", store.SourceFile)
-		}
-		targetNames[store.SourceFile] = true
-		item := stagedStore{
-			store: store,
-			tmp:   filepath.Join(targetDir, "."+store.SourceFile+".restore-tmp"),
-			final: filepath.Join(targetDir, store.SourceFile),
-		}
-		src, err := os.Open(filepath.Join(snapshotDir, store.SnapshotFile))
-		if err != nil {
+	timer := newStartupTimer()
+	for i := range stores {
+		if err := stores[i].stageAndVerify(ctx, snapshotDir, timer); err != nil {
 			return err
-		}
-		dst, err := os.OpenFile(item.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			_ = src.Close()
-			return err
-		}
-		// Register the staging path immediately so copy/fsync/verification errors
-		// cannot leave a plausible-looking partial database behind.
-		staged = append(staged, item)
-		copyErr := copyMigrationSnapshot(ctx, dst, src, store)
-		syncErr := dst.Sync()
-		dstCloseErr := dst.Close()
-		srcCloseErr := src.Close()
-		if copyErr != nil {
-			return fmt.Errorf("复制 %s 快照失败: %w", store.Role, copyErr)
-		}
-		if syncErr != nil {
-			return fmt.Errorf("恢复 %s 快照落盘失败: %w", store.Role, syncErr)
-		}
-		if dstCloseErr != nil {
-			return dstCloseErr
-		}
-		if srcCloseErr != nil {
-			return srcCloseErr
-		}
-		inventory := sqliteLogicalInventory{SchemaSHA256: store.SchemaSHA256, TableRows: store.TableRows}
-		fileHash, size, err := verifySQLiteSnapshotFile(ctx, item.tmp, inventory)
-		if err != nil || fileHash != store.FileSHA256 || size != store.SizeBytes {
-			if err == nil {
-				err = errors.New("恢复文件哈希/大小不一致")
-			}
-			return fmt.Errorf("恢复后 %s 校验失败: %w", store.Role, err)
 		}
 	}
 	if err := syncDirectory(targetDir); err != nil {
 		return err
 	}
-	for _, item := range staged {
+	for i := range stores {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item := &stores[i]
 		// A hard-link publication is same-filesystem and fails if the final name
 		// appeared concurrently; unlike os.Rename on Unix it cannot overwrite.
 		if err := os.Link(item.tmp, item.final); err != nil {
 			return fmt.Errorf("发布恢复文件 %s 失败: %w", item.store.SourceFile, err)
 		}
+		item.linked = true
 		if err := os.Remove(item.tmp); err != nil {
 			return fmt.Errorf("清理恢复暂存文件 %s 失败: %w", filepath.Base(item.tmp), err)
 		}
+		item.staged = false
 	}
-	if err := writePreMigrationRestoreReady(targetDir, manifestHash); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if readyCreated, err = writePreMigrationRestoreReady(targetDir, manifestHash); err != nil {
 		return err
 	}
 	if err := syncDirectory(targetDir); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	cleanup = false

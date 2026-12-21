@@ -777,10 +777,10 @@ func portalExportStorageError(c *gin.Context, err error) {
 // ---- 路由注册(独立引擎,挂到独立端口) ----
 
 func (m *Monitor) RegisterPortalRoutes(r *gin.Engine) {
-	m.registerPortalRoutes(r, false, false)
+	m.registerPortalRoutes(r, false, false, false)
 }
 
-func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calendarEnabled bool) {
+func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calendarEnabled, periodBills bool) {
 	r.Use(requestBodyLimit(maxJSONRequestBody))
 	if m.usageCache == nil {
 		m.usageCache = newUsageResultCache(m.cfg)
@@ -860,21 +860,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	page := r.Group("/", m.requirePortal(false))
 	page.GET("/", func(c *gin.Context) {
 		c.Header("Content-Type", "text/html; charset=utf-8")
-		link := ""
-		if m.cfg.PortalMonthlyStatementEnabled {
-			link = `<a data-v="monthly">月度账单</a>`
-		}
-		html := strings.Replace(portalHTML, "<!--MONTHLY_STATEMENT_LINK-->", link, 1)
-		if generationEnabled {
-			script := strings.Replace(portalMonthlyGenerationLocalJS, "生成账单 · 本机验收", "生成月度账单", 1)
-			if calendarEnabled {
-				script = strings.Replace(script, "/*MONTHLY_CALENDAR_ENABLED*/ false", "/*MONTHLY_CALENDAR_ENABLED*/ true", 1)
-			}
-			if m.cfg.LogChainOnDemandOnly {
-				script = strings.Replace(script, "/*MONTHLY_ON_DEMAND*/ false", "/*MONTHLY_ON_DEMAND*/ true", 1)
-			}
-			html = strings.Replace(html, "</body>", "<script>"+script+"</script></body>", 1)
-		}
+		html := m.portalPageHTML(generationEnabled, calendarEnabled, periodBills)
 		c.String(http.StatusOK, html)
 	})
 	api := r.Group("/api", m.requirePortal(true))
@@ -895,6 +881,33 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	api.GET("/logs/bill/v1", m.portalLogsExport)
 	api.POST("/password", m.portalChangePassword)
 	m.registerPortalBillTasks(r)
+}
+
+// portalPageHTML adds the enabled bill features to the portal page.
+func (m *Monitor) portalPageHTML(generationEnabled, calendarEnabled, periodBills bool) string {
+	link := ""
+	if m.cfg.PortalMonthlyStatementEnabled {
+		link = `<a data-v="monthly">月度账单</a>`
+		if periodBills {
+			link = `<a data-v="monthly">账单</a>`
+		}
+	}
+	html := strings.Replace(portalHTML, "<!--MONTHLY_STATEMENT_LINK-->", link, 1)
+	if periodBills {
+		// One page for all bill types; it replaces the month-only list and panel.
+		return strings.Replace(html, "</body>", "<script>"+portalPeriodBillJS+"</script></body>", 1)
+	}
+	if generationEnabled {
+		script := strings.Replace(portalMonthlyGenerationLocalJS, "生成账单 · 本机验收", "生成月度账单", 1)
+		if calendarEnabled {
+			script = strings.Replace(script, "/*MONTHLY_CALENDAR_ENABLED*/ false", "/*MONTHLY_CALENDAR_ENABLED*/ true", 1)
+		}
+		if m.cfg.LogChainOnDemandOnly {
+			script = strings.Replace(script, "/*MONTHLY_ON_DEMAND*/ false", "/*MONTHLY_ON_DEMAND*/ true", 1)
+		}
+		html = strings.Replace(html, "</body>", "<script>"+script+"</script></body>", 1)
+	}
+	return html
 }
 
 // requirePortal 客户会话门:apiMode=true 未登录回 401 JSON,否则 302 到 /login。

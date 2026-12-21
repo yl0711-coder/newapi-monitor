@@ -69,13 +69,7 @@ func (m *Monitor) adoptStoreBackupSet(parent context.Context, now time.Time, mai
 	if err := parent.Err(); err != nil {
 		return time.Time{}, err
 	}
-	var paths []string
-	if mainEnabled {
-		paths = append(paths, m.cfg.StorePath)
-	}
-	if factsEnabled {
-		paths = append(paths, m.cfg.UsageFactsStorePath)
-	}
+	paths := m.backupSourcePaths(mainEnabled, factsEnabled)
 	// Adoption validates exactly the newest generated set. An unrelated old
 	// malformed manifest must block deletion, not force another full backup.
 	// The newest candidate itself still passes every strict validation below.
@@ -100,7 +94,7 @@ func (m *Monitor) adoptStoreBackupSet(parent context.Context, now time.Time, mai
 	manifest := entry.manifest
 	createdAt := time.Unix(manifest.CreatedAt, 0)
 	if !fresh(createdAt) || manifest.SourceIdentity == "" || manifest.MigrationPlan != m.currentMigrationPlanID() ||
-		(manifest.Main != nil) != mainEnabled || (manifest.Facts != nil) != factsEnabled {
+		(manifest.Main != nil) != mainEnabled || (manifest.Facts != nil) != factsEnabled || (manifest.Meter != nil) != (mainEnabled && m.separateMeterBackup()) {
 		return time.Time{}, nil
 	}
 	identity, err := runtimeBackupSourceIdentity(paths)
@@ -180,18 +174,21 @@ func scanRuntimeBackupSetsForName(dir string, now time.Time, livePaths []string,
 			return nil, fmt.Errorf("备份 manifest 损坏: %s: %w", name, err)
 		}
 		stamp, err := time.Parse(backupSetStampLayout, m.SetID)
-		if err != nil || stamp.Unix() != m.CreatedAt || stamp.After(now) || m.Version != storeBackupSetVersion ||
+		if err != nil || stamp.Unix() != m.CreatedAt || stamp.After(now) || !m.validMembers() ||
 			strings.TrimSpace(m.MigrationPlan) == "" || name != storeBackupSetPrefix+m.SetID+storeBackupSetSuffix || (m.Main == nil && m.Facts == nil) {
 			return nil, fmt.Errorf("备份 manifest 标识/时间异常: %s", name)
 		}
 		item := runtimeBackupRetentionEntry{path: path, manifest: m, files: map[string]os.FileInfo{path: info}}
-		for i, member := range []*storeBackupFileManifest{m.Main, m.Facts} {
+		for i, member := range []*storeBackupFileManifest{m.Main, m.Facts, m.Meter} {
 			if member == nil {
 				continue
 			}
 			prefix := storeBackupPrefix
 			if i == 1 {
 				prefix = usageFactsBackupPrefix
+			}
+			if i == 2 {
+				prefix = tokenMeterBackupPrefix
 			}
 			hash, hashErr := hex.DecodeString(member.SHA256)
 			if member.File != prefix+m.SetID+storeBackupSuffix || member.Bytes <= 0 || hashErr != nil || len(hash) != 32 {

@@ -53,12 +53,21 @@ func tokenMeterDecode(c *gin.Context, out any) bool {
 }
 
 func (m *Monitor) tokenMeterReadDB(c *gin.Context) (*gorm.DB, context.CancelFunc, bool) {
-	if m.storeDB == nil {
+	if m.tokenMeterStore() == nil {
 		c.JSON(503, gin.H{"available": false, "error": "主库暂不可用"})
 		return nil, nil, false
 	}
+	if m.tokenMeterMigrating.Load() {
+		done, total := m.tokenMeterMigrationDone.Load(), m.tokenMeterMigrationTotal.Load()
+		message := fmt.Sprintf("Token 计量记录正在迁入独立库，已核对 %d/%d 张表，完成后自动恢复", done, total)
+		if m.tokenMeterMigrationRetry.Load() {
+			message += "；上次迁移未完成，正在等待重试，请检查磁盘空间和服务日志"
+		}
+		c.JSON(503, gin.H{"available": false, "error": message, "tables_verified": done, "tables_total": total, "retry": m.tokenMeterMigrationRetry.Load()})
+		return nil, nil, false
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
-	return m.storeDB.WithContext(ctx), cancel, true
+	return m.tokenMeterStore().WithContext(ctx), cancel, true
 }
 func tokenMeterLocalError(c *gin.Context) {
 	c.JSON(503, gin.H{"available": false, "error": "本地计量记录读取失败，覆盖未知"})
@@ -126,6 +135,11 @@ func (m *Monitor) tokenMeterSourceHealth(h gin.H, states map[string]TokenMeterSt
 	h["failed_windows"], h["last_error"] = failed, lastError
 }
 
+const tokenMeterIngestHealthLinkSQL = `SELECT link_status, count(*) AS n,
+ count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active
+ FROM token_meter_observations INDEXED BY idx_tm_ingest_health_cover
+ WHERE source_epoch = ? GROUP BY link_status`
+
 // tokenMeterIngestHealth fills h for /anomalies/token/health.
 func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string]TokenMeterState, epoch string, now int64) error {
 	s := states["ingest"]
@@ -134,8 +148,7 @@ func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string
 		N, Active  int64
 	}
 	var byLink []n
-	if err := db.Model(&TokenMeterObservation{}).Select("link_status, count(*) AS n, count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active", int64(math.MaxInt64)).
-		Where("source_epoch = ?", epoch).Group("link_status").Scan(&byLink).Error; err != nil {
+	if err := db.Raw(tokenMeterIngestHealthLinkSQL, int64(math.MaxInt64), epoch).Scan(&byLink).Error; err != nil {
 		return err
 	}
 	var nobs, waiting, active int64
@@ -271,7 +284,7 @@ func (m *Monitor) tokenMeterHealth(c *gin.Context) {
 		h["counts"] = counts
 		h["recent"] = items
 		var spent int64
-		if err := db.Model(&AlertLog{}).Where("kind=? AND ts>?", "token_meter_attempt", now-86400).Count(&spent).Error; err != nil {
+		if err := m.tokenMeterMainTx(db).Model(&AlertLog{}).Where("kind=? AND ts>?", "token_meter_attempt", now-86400).Count(&spent).Error; err != nil {
 			tokenMeterLocalError(c)
 			return
 		}

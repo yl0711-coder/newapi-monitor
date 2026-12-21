@@ -39,7 +39,7 @@ const tokenMeterRuleBatch = 32
 // assessor. Scanning primary keys, including unchecked rows, bounds each
 // visit even on upgrades with many as-yet unassessed observations.
 func (m *Monitor) advanceTokenMeterRuleChanges(ctx context.Context, state TokenMeterState, p tokenMeterRulePolicy, now int64) (bool, error) {
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	task := "rules/" + p.Fingerprint
 	var found []TokenMeterState
 	if err := db.Where("source_epoch=? AND task=?", state.SourceEpoch, task).Limit(1).Find(&found).Error; err != nil {

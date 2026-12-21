@@ -100,6 +100,9 @@ func TestSyncOverviewReadsLocalStateWhenProductionDBIsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.prodDB = prod // 若状态投影误触来源查询，对应分区将不可用。
+	m.cfg.ECSLogEnabled = true
+	m.cfg.ECSLogScope = ecsLogScopeIsolated
+	m.cfg.StabilityLegacyCollectorHealthEnabled = false
 	m.cfg.StabilityEnabled = true
 
 	w := httptest.NewRecorder()
@@ -112,6 +115,9 @@ func TestSyncOverviewReadsLocalStateWhenProductionDBIsClosed(t *testing.T) {
 	var response syncOverviewResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
+	}
+	if !response.ECSLogsEnabled || response.Stability.Data.ECSLogs != nil {
+		t.Fatal("ECS log details must remain accessible independently of legacy health sampling")
 	}
 	if response.Version != 1 || response.SnapshotAt == 0 {
 		t.Fatalf("missing versioned snapshot metadata: %+v", response)

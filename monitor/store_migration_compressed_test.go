@@ -1,9 +1,13 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -56,6 +60,30 @@ func TestCompressedMigrationRecoveryRoundtripAndCorruption(t *testing.T) {
 	}
 	if _, _, err := loadAndVerifyPreMigrationSnapshot(t.Context(), snapshot); err == nil {
 		t.Fatal("accepted corrupt recovery")
+	}
+	// MTIME is inside the encoded gzip header. A valid stream with only that
+	// header changed has the same decoded bytes and CRC, but must fail physical
+	// source verification against the immutable manifest.
+	data[len(data)/2] ^= 1
+	data[4] ^= 1
+	var decoded bytes.Buffer
+	if err := copyMigrationSnapshot(t.Context(), &decoded, bytes.NewReader(data), manifest.Stores[0]); err != nil {
+		t.Fatalf("test gzip header mutation must leave a valid stream: %v", err)
+	}
+	digest := sha256.Sum256(decoded.Bytes())
+	if hex.EncodeToString(digest[:]) != manifest.Stores[0].FileSHA256 {
+		t.Fatal("test gzip header mutation changed decoded bytes")
+	}
+	if err := os.WriteFile(compressed, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	badTarget := t.TempDir()
+	if err := RestorePreMigrationSnapshot(t.Context(), snapshot, badTarget); err == nil ||
+		!strings.Contains(err.Error(), "源快照文件哈希/大小") {
+		t.Fatalf("accepted encoded digest mismatch: %v", err)
+	}
+	if entries, err := os.ReadDir(badTarget); err != nil || len(entries) != 0 {
+		t.Fatalf("gzip failure left restore files: %v, %v", entries, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

@@ -250,7 +250,7 @@ dev/run-local-production-readonly.sh status
 
 该模式使用与线上相同的 `https://nexusapi.link` 做管理员登录身份校验和公开只读信息获取，但不持有 NewAPI 管理 Token；邮件、上游账户同步、基础设施探测和 Nginx 写入仍强制关闭，生产库只允许 `SELECT`。主采样保持 60 秒，来源 epoch 启动补缺按本地水位且最多 1 小时；facts 采用与生产一致的全历史 mode/epoch、30 秒 cold delay 和 20% duty。启动前必须提供同一份技术负责人签收的 `SOURCE_EPOCH`；不能再用 1→7→90→366 天有限窗口结果冒充全历史验收。
 
-真实效果验收仍须遵守止损：先确认 `/usage/facts-status` 的完整性和 `read_active`，再打开聚合页面；记录来源 SQL、超时和扫描量。原始日志/CSV 仍直接读生产 `logs`，不得用高并发或长范围反复刷新。功能与数据路径可与拟上线版本一致，但本机 CPU、磁盘、网络和本地 Redis 不等同于生产资源，绝对耗时不能直接外推。该脚本直连 8100/8101，绕过生产 Caddy/TLS、可信代理、Secure Cookie、basic-auth、infra/告警和真实 upstream，因此只能签 facts/页面数据路径，不能签代理登录语义或生产外部告警；这些必须在最终环境另验。生产候选启动前还必须执行脚本 `stop`，确认本机容器、隧道和同名 MySQL advisory lease 均已释放。
+真实效果验收仍须遵守止损：先确认 `/usage/facts-status` 的完整性和 `read_active`，再打开聚合页面；记录来源 SQL、超时和扫描量。原始日志/CSV 仍直接读生产 `logs`，不得用高并发或长范围反复刷新。功能与数据路径可与拟上线版本一致，但本机 CPU、磁盘、网络和本地 Redis 不等同于生产资源，绝对耗时不能直接外推。该脚本直连 8100/8101，绕过生产 Caddy/TLS、可信代理、Secure Cookie、basic-auth、外部告警和真实 upstream，因此只能签 facts/页面数据路径，不能签代理登录语义或生产外部告警；这些必须在最终环境另验。生产候选启动前还必须执行脚本 `stop`，确认本机容器、隧道和同名 MySQL advisory lease 均已释放。
 
 ## 一致性备份
 
@@ -269,13 +269,17 @@ manifest 还记录编译期 `migration_plan`。同一 plan 后续重启会完整
 
 ### 运行期在线备份
 
-默认启用在线备份：启动 5 分钟后执行第一次，之后每 24 小时执行一个成套任务。任务在同一成员生命周期/facts 发布 barrier 下按 main→facts 执行 `VACUUM INTO`，两库都通过 `quick_check`、文件 SHA-256、active member revision 与 published signature 交叉核对后，最后才原子发布 `backup-set-<UTC纳秒>.json`。恢复时只允许选择通过 manifest 验证的成套文件，孤立 `.db` 不是可签收恢复点。默认保留 7 个备份集。任一备份、交叉核对或 manifest 失败都删除本次未发布文件，不会覆盖运行库或上一份有效备份。
+默认启用在线备份：启动 5 分钟后检查，按间隔或指定的 UTC 时刻执行。只在主库和用量库顺序执行 `VACUUM INTO` 时同时持有成员变更和 facts 同步锁；两份快照生成后立即释放，独立 Token 计量库快照、文件校验和发布不占这两把锁。整套任务仍串行。每个成员在发布前计算 SHA-256 并执行完整 `quick_check`；主库与用量库还要交叉核对成员 revision 和发布签名，最后原子发布 `backup-set-<UTC纳秒>.json`。
+
+发布后必须读回清单，与本轮内存记录逐项比对，重读每个成员的全部字节核对 SHA-256 和大小，再做跨库核对。仅本次写入的同一套已检快照可以复用刚完成的 SQLite 校验；非空 WAL/回滚日志拒绝，无害边文件回退到全检。恢复、重启复用及轮转删除前的恢复点检查均独立全检。孤立的数据库文件不是有效恢复点。默认保留 7 套；轮转失败保留已完成的新备份，只重试清理。
+
+在线成套备份预算按源文件和 WAL 合计大小计算：前 2 GiB 为 10 分钟，此后每增加 1 GiB（不足按 1 GiB）增加 2 分钟，上限 20 分钟。主库与用量库快照阶段仍使用不超过 10 分钟的上下文，外层提前取消仍生效。排查时分别看 `backup_vacuum_into`、`backup_snapshot_quick_check`、`backup_member_digest` 和 `backup_verify_published_set`；最后一项包含成员摘要检查，计时不要重复累加。此调整不改变迁移、启动、恢复或定时重试策略。
 
 生产 Compose 把该目录挂到独立 external backup volume，但“external named volume”不自动等于卷外灾备。发布门禁仍要求将已验证备份集加密复制到另一故障域/对象存储，使用受管密钥和不可变保留，并定期恢复到全新卷。未有 external backup age 与 restore-drill age 外部监控时，Monitor 的 `backup_set_verified=true` 只代表本地成套备份成功，不得宣称 DR 达标。
 
 容量不能写死为旧的 8 GiB。上线前用 2 小时小样本和连续 24 小时混合 pilot 先校正 `rows/day`、SQLite `bytes/row`、WAL 峰值与 `VACUUM INTO` 时长；上线后连续 7 天每日重算容量和趋势，它是运行观察期，不得在第 1 天冒充“7 天已验收”。data 卷按 `(live main + facts + WAL峰值 + CSV/temp峰值) / 0.6` 起配；backup 卷单独按最多 7 组 runtime 双库、3 组 migration 双库、1 组临时双库和余量计算（若降低保留数必须显式签字）。32 GiB 只能作为首次 pilot 候选，不是容量签收。数据卷必须是有独立配额的 LV/块盘；普通 Docker named volume 若看到宿主整盘，百分比水位没有隔离意义。
 
-超级管理员可调用 `POST /admin/store/backup` 异步触发同一套一致性备份。成功接收返回 202；已有任务运行返回 409；接口不会等待大事实库备份完成。必须继续观察两份 store 的 `backup_running`、`backup_set_verified`、`backup_set_success_at/failure_at`、单库成功/失败时间和字节数，不能只以 202 作为成功依据。开始前会按 `main + main WAL + facts + facts WAL + max(20%, 2 GiB)` 检查备份目标可用空间；不足则在 `VACUUM INTO` 前拒绝。磁盘满时临时文件会被清理，运行库和上一份有效备份应保持可读。
+超级管理员可调用 `POST /admin/store/backup` 异步触发同一套一致性备份。成功接收返回 202；已有任务运行返回 409；接口不会等待大事实库备份完成。必须继续观察两份 store 的 `backup_running`、`backup_set_verified`、`backup_set_success_at/failure_at`、单库成功/失败时间和字节数，不能只以 202 作为成功依据。开始前会按 全部启用的源库（含独立 Token 库）和 WAL 总大小，再加 `max(总大小 × 20%, 2 GiB)` 检查备份目标可用空间；不足则在 `VACUUM INTO` 前拒绝。磁盘满时临时文件会被清理，运行库和上一份有效备份应保持可读。
 
 不要在 Monitor 正常写入时直接复制 `monitor.db` 或 `usage-facts.db`，否则可能遗漏 WAL 中的数据。
 
@@ -300,7 +304,11 @@ docker volume ls
 docker inspect nexusapi-monitor --format '{{range .Mounts}}{{println .Name .Destination}}{{end}}'
 ```
 
-运行期 main/facts 备份已在同一应用 barrier 中执行，只有两库都通过 hash/`quick_check`、成员 revision 和 published signature 交叉校验后才发布共同 `backup-set` manifest。这仍只是“本地成套恢复点”；生产 DR 另外要求把已验证备份集复制到实例外加密不可变存储，并定期恢复到全新卷。卷外备份年龄和最近恢复演练时间必须进入外部监控；未完成前不能把 `backup_set_verified=true` 写成“DR 已绿”。
+运行期 main/facts 备份已在同一应用 barrier 中执行。成员 revision 和 published signature 仍在两库之间交叉校验；启用独立 Token 计量库后，V2 清单同时要求 `token_meter`，三份成员均须通过 hash/`quick_check`。这仍只是“本地成套恢复点”；生产 DR 另外要求把已验证备份集复制到实例外加密不可变存储，并定期恢复到全新卷。卷外备份年龄和最近恢复演练时间必须进入外部监控；未完成前不能把 `backup_set_verified=true` 写成“DR 已绿”。
+
+卷外上传先用 `python3 deploy/monitor_offsite_runtime_set.py stage <已发布清单> <不存在的暂存目录>`。V1 只有主库和事实库，V2 必须同时包含 `monitor-token-meter.db.zst`。该命令核对原始 SHA-256，生成既有命名的压缩件和 `backup-set.json`，不访问 S3。
+
+上传候选 `python3 deploy/monitor_offsite_publish.py <运行期暂存目录> <其他业务归档暂存目录> <新的 S3 尝试前缀>` 沿用产线的 `evaluator-data.tar.zst`、`monthly-statements.tar.zst` 与 `MANIFEST.sha256`。前缀末尾须为 `backup-set-<清单 set_id>-<8 至 48 字符的一次性标识>/`，不得复用旧前缀或旧完成标记。用既有上传身份，上传时配置 SHA-256，逐对象核对远端确切名称和大小，再最后上传包含各压缩件 SHA-256 的完成标记。不要靠对象总数判断，不需要扩大写入身份到 `GetObject` 或 `DeleteObject`；拉回验收需要独立授权的恢复身份。接入前请核对下游对现有 `daily/` 目录的读取逻辑、S3 策略与保留规则，并在隔离前缀完成上传、缺第三库故障和拉回新卷验收，不要直接改正式 timer。
 
 ## 恢复演练
 
@@ -309,6 +317,8 @@ docker inspect nexusapi-monitor --format '{{range .Mounts}}{{println .Name .Dest
 ### 运行期 backup-set 新卷恢复
 
 日常灾备使用 `restore-backup-set`。来源必须是独立备份卷或已下载的卷外不可变备份，不是运行中的 `/data`：
+
+从对象存储拉回时，先选同一恢复点的已完成前缀，核对 `MANIFEST.sha256` 只列出本协议允许的文件名（不含子路径或绝对路径），下载同一前缀的对象并校验压缩文件的 SHA-256，再用 `python3 deploy/monitor_offsite_runtime_set.py unpack <下载目录> <不存在的解包目录>` 核对原始 SHA-256 并恢复为 Monitor 认识的文件名。不能混用不同前缀的三份数据库；解包成功后仍需走下方的完整恢复和首次启动门禁。
 
 ```bash
 set -euo pipefail
@@ -348,6 +358,8 @@ Monitor、确认 source lease 释放，并把已验收的新卷交给目标镜�
 审计必须从受控文件注入与备份来源相同的**现用 Session Secret**和固定的
 **dedicated upstream credential secret**；不得使用假密钥。恢复库中若有旧上游
 密文，启动会在恢复副本上完成事务换钥；任一密文无法验证都必须拒绝激活。
+
+下面的审计启动块是 **V1 双库**用法。**V2 三库不得直接运行这段 V1 启动块**：V2 激活要求 `/data/token-meter.db`，并拒绝 `MONITOR_LOCAL_SNAPSHOT_ONLY=true`。V2 应在同样新建、无对外端口的 `--network none` 容器中启动，设置 `MONITOR_TOKEN_METER_STORE_PATH=/data/token-meter.db`、`MONITOR_LOCAL_SNAPSHOT_ONLY=false`、`MONITOR_USAGE_FACTS_LOCAL_READ_ONLY=false`；保留关闭来源 worker/lease 的设置并关闭 `MONITOR_LOGCHAIN_ONLY_SOURCE`、`MONITOR_LOGCHAIN_ON_DEMAND_ONLY`、真实上游/告警/邮件/AWS 采集。 `NEWAPI_LOG_DSN` 只能使用下面的不可达环回示例。若备份主库已绑定 ECS 收集身份，受控配置须沿用其接收器身份和授权配置，不能用关闭所有权闸门绕开；不启动外部采集，不发布任何端口。V2 同样验证 `/ready`、门禁已原子激活，并首次读取 `/anomalies/token/health` 成功后再签收。
 
 ```bash
 set -euo pipefail
@@ -497,11 +509,13 @@ docker run --rm --network none --entrypoint /app/monitor \
 
 本地目录演练可执行 `dev/restore-pre-migration.sh SNAPSHOT_DIR EMPTY_TARGET_DIR`；目标目录可以不存在，但若已存在必须完全为空。
 
+大库回滚计时以停止候选服务到旧版真实可用为准。恢复日志中的 `restore_copy_hash_sync` 包含复制、源文件 SHA-256 和落盘；`restore_target_verify` 包含新卷 SQLite 完整性、结构、逐表计数和文件 SHA-256。压缩快照同时核对压缩文件与解压后的字节，不需要先写一份解压临时库。任一检查失败都不能生成恢复完成标记。
+
 恢复命令必须完整成功并由候选镜像再次核对双库/manifest/READY 后，才可在受控 Compose override 中同时把 `image` 固定为 `$OLD_IMAGE`、把 `/data` 卷改为 `$RESTORE_DATA_VOLUME`。旧制品可能没有 `/live`、`/ready`，此时只能用其既有 `/health` 加登录 ACL、倍率版本、历史趋势和 facts 功能探针签收，不能把404写成健康失败。迁移前恢复的半完成标记不被旧镜像识别，因此任何恢复命令非零、READY缺失或双库复核未完成时，严禁启动旧镜像。验收完成前保留原迁移后数据卷；**不得把旧镜像直接指向已经执行过新 schema 迁移的原卷。**
 
 ## 功能降级与回滚
 
-若稳定性新功能异常，但原模型监控、用户用量和服务端监控仍需继续使用：
+若稳定性新功能异常，但原模型监控、用户用量和日志采集仍需继续使用：
 
 ```dotenv
 MONITOR_STABILITY_ENABLED=false
@@ -509,7 +523,7 @@ MONITOR_STABILITY_ENABLED=false
 
 修改后只重建 `monitor` 容器。该开关停止稳定性长期汇总和原始错误采集，不删除已有表和历史数据。
 
-镜像回滚必须是“旧镜像 + 对应迁移前成套快照”：停止并确认候选容器退出，按上一节把 snapshot 恢复到新卷，再让不可变旧镜像只挂载该新卷。禁止仅修改镜像标签后复用已迁移数据卷；原卷不删除，留作问题分析和前滚恢复。最后验证用户用量、模型监控、服务端监控和登录。
+镜像回滚必须是“旧镜像 + 对应迁移前成套快照”：停止并确认候选容器退出，按上一节把 snapshot 恢复到新卷，再让不可变旧镜像只挂载该新卷。禁止仅修改镜像标签后复用已迁移数据卷；原卷不删除，留作问题分析和前滚恢复。最后验证用户用量、模型监控、同步状态和登录。
 
 ## 日常观测
 

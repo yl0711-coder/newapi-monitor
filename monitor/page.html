@@ -675,7 +675,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   .tabs .tab.active{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
   .tabpane[hidden]{display:none}
 </style>
-<link rel="stylesheet" href="/stability.css?v=19">
+<link rel="stylesheet" href="/stability.css?v=20">
 <link rel="stylesheet" href="/capacity.css?v=3">
 <link rel="stylesheet" href="/group-governance.css?v=2">
 <link rel="stylesheet" href="/usage-logs.css?v=7">
@@ -700,7 +700,6 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <div class="tab" data-tab="usage-logs" title="使用日志"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg></span><span class="monitor-nav-label">使用日志</span></div>
       <div class="tab" data-tab="stability" title="稳定性报表"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span><span class="monitor-nav-label">稳定性报表</span></div>
       <div class="tab" data-tab="model" title="模型监控"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span><span class="monitor-nav-label">模型监控</span></div>
-      <div class="tab" data-tab="server" title="服务端监控"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m7 16 4-5 4 3 5-7"/></svg></span><span class="monitor-nav-label">服务端监控</span></div>
       <div class="tab" data-tab="capacity" title="容量规划"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M4 19V9M10 19V5M16 19v-8M22 19V3"/><path d="M2 19h22"/></svg></span><span class="monitor-nav-label">容量规划</span></div>
       <div class="tab" data-tab="model-statistics" title="模型统计"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h17"/><path d="m7 15 3-4 3 2 5-6"/></svg></span><span class="monitor-nav-label">模型统计</span></div>
       <div class="tab" data-tab="anomalies" title="异常监控"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/></svg></span><span class="monitor-nav-label">异常监控</span></div>
@@ -737,7 +736,6 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <div class="tab" data-tab="usage-logs">使用日志</div>
       <div class="tab" data-tab="stability">稳定性报表</div>
       <div class="tab" data-tab="model">模型监控</div>
-      <div class="tab" data-tab="server">服务端监控</div>
       <div class="tab" data-tab="capacity">容量规划</div>
       <div class="tab" data-tab="model-statistics">模型统计</div>
       <div class="tab" data-tab="anomalies">异常监控</div>
@@ -770,6 +768,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <div class="card-header">⚙️ 采集服务与本地存储 <span class="muted">来源 worker、租约、SQLite 完整性和备份集</span></div>
     <div class="sync-kv" id="syncRuntime"><div>加载中…</div></div>
   </section>
+
+  <section class="sync-section card" id="syncECSLogs" hidden><div class="card-header">ECS 日志采集 <span class="muted" style="font-weight:400">· 按服务汇总；展开查看具体任务</span></div><div id="ecsLogSources" style="padding:14px 18px">加载中…</div></section>
 
   <section class="sync-section card">
     <div class="card-header">👥 用户用量事实 <span class="muted">全历史、实时 Tail、签收水位与成员级异常</span></div>
@@ -1290,10 +1290,10 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
         <span>余额默认每 5 分钟同步；使用数据仅在显式开启后低频汇总到 Monitor 本地，页面查询不会访问上游。</span>
       </section>
       <section class="cm-upstream-fields">
-        <label><span>中转站类型</span><select id="cmUpstreamProvider"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API</option><option value="aicodewith">AICodeWith（春秋）</option><option value="tokenforce">海南海纳（TokenForce MaaS）</option><option value="openox">OpenOx</option><option value="orion">Orion（modelrouter 等）</option><option value="volcengine">火山引擎（方舟）</option></select></label>
+        <label><span>中转站类型</span><select id="cmUpstreamProvider"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API</option><option value="aicodewith">AICodeWith（春秋）</option><option value="tokenforce">海南海纳（TokenForce MaaS）</option><option value="openox">OpenOx</option><option value="orion">Orion（modelrouter 等）</option><option value="volcengine">火山引擎（方舟）</option><option value="tencent">腾讯云（TokenHub）</option></select></label>
         <label class="cm-upstream-orion wide" hidden><span>Orion 管理密钥</span><input id="cmUpstreamOrionKey" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"><small>菜单里有“管理密钥”时：新建并复制 smk_ 开头的密钥（只显示一次），不会过期。普通用户没有该菜单：登录控制台后按 F12 → Application → Local storage → 当前站点，复制 session.token 的值；登录令牌会过期，失效或在该浏览器退出登录后需重新导入。都不是模型调用 Key。</small></label>
-        <label class="cm-upstream-volcengine" hidden><span>AccessKey ID</span><input id="cmUpstreamVolcAK" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"></label>
-        <label class="cm-upstream-volcengine wide" hidden><span>Secret Access Key</span><input id="cmUpstreamVolcSK" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"><small>火山引擎控制台 → 访问控制 → 新建子用户，只授予费用中心只读权限后创建 AccessKey。不要使用主账号密钥或模型 API Key。余额为可用余额（人民币）；消费为账单应付金额，仅按天汇总。金额按人民币原值记入，与海纳相同。平台的修正成本按“实际支付”计（本站充值 1 元到账 1 个额度单位），因此上游充值比例按实际支付与到账填写：无优惠填 1:1；有赠送时按实付和到账金额填写（例如付 1000 元到账 1100 元，则支付 1000、到账 1100）。</small></label>
+        <label class="cm-upstream-volcengine" hidden><span id="cmUpstreamVolcAKLabel">AccessKey ID</span><input id="cmUpstreamVolcAK" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"></label>
+        <label class="cm-upstream-volcengine wide" hidden><span id="cmUpstreamVolcSKLabel">Secret Access Key</span><input id="cmUpstreamVolcSK" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"><small class="cm-upstream-tencent-only" hidden>腾讯云控制台 → 访问管理 → 新建子用户，只开启编程访问，只授予账单只读策略 QcloudFinanceBillReadOnlyAccess，再创建密钥。不要使用主账号密钥或模型 API Key。消费为 TokenHub 账单的优惠后总价（人民币），按小时汇总。上游充值比例按实际支付与到账填写：无优惠填 1:1；充值有折扣时按实付和到账金额填写（例如付 900 元到账 1000 元，则支付 900、到账 1000）。</small><small class="cm-upstream-volcengine-only">火山引擎控制台 → 访问控制 → 新建子用户，只授予费用中心只读权限后创建 AccessKey。不要使用主账号密钥或模型 API Key。余额为可用余额（人民币）；消费为账单应付金额，仅按天汇总。金额按人民币原值记入，与海纳相同。平台的修正成本按“实际支付”计（本站充值 1 元到账 1 个额度单位），因此上游充值比例按实际支付与到账填写：无优惠填 1:1；有赠送时按实付和到账金额填写（例如付 1000 元到账 1100 元，则支付 1000、到账 1100）。</small></label>
         <label class="cm-upstream-openox wide" hidden><span>OpenOx 后台令牌</span><input id="cmUpstreamOpenOxToken" type="password" autocomplete="new-password" placeholder="已配置时留空保持原连接"><small>登录 https://api.openox.net → 开发者工具 → Application → Local Storage → 当前站点 → auth_token。不是模型 Key；到期需重新登录并导入。余额仅指可用钱包，不含订阅额度；用量包含订阅抵扣，暂不计算现金修正成本和可用天数。订阅订单及退款暂不作为充值流水导入。</small></label>
         <label class="wide"><span>站点地址</span><input id="cmUpstreamBaseURL" type="url" placeholder="https://example.com" autocomplete="url"><small>填写站点根地址，不要追加 API 路径</small><span class="cm-upstream-inline-check"><input id="cmUpstreamCrossDomain" type="checkbox"> 站点地址与渠道域名不同（已核实是同一供应商的控制台，凭据会发往该地址）</span></label>
         <label class="cm-upstream-newapi"><span>用户 ID</span><input id="cmUpstreamUserID" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 123"></label>
@@ -1326,49 +1326,6 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   </aside>
 </div>
 
-<div class="tabpane" id="tab-server" hidden>
-  <div class="toolbar">
-    <label class="muted" style="font-size:13px"><input type="checkbox" id="infraAuto" checked> 自动刷新(60s)</label>
-    <button class="btn" id="infraRefresh">立即刷新</button>
-    <div class="meta" id="infraGenAt">—</div>
-  </div>
-  <div id="infraErr"></div>
-  <div id="infraManagedNotice"></div>
-  <section class="card"><div class="card-header">资源管理 <span class="muted" style="font-weight:400">· 自动发现；失联不自动归档；移除不删除历史业务统计</span></div><div id="infraAssets" style="padding:14px 18px">加载中…</div></section>
-  <section class="card"><div class="card-header">ECS 日志采集 <span class="muted" style="font-weight:400">· 按服务汇总；展开查看具体任务</span></div><div id="ecsLogSources" style="padding:14px 18px">加载中…</div></section>
-
-  <!-- 1. 顶部总览条 -->
-  <div class="banner" id="infraBanner">
-    <div class="banner-main" id="infraBannerMain">—</div>
-    <div class="banner-side" id="infraCounts" style="flex-direction:row;gap:18px;flex-wrap:wrap"></div>
-    <div class="banner-side" style="margin-left:auto"><span>数据更新:<b id="infraFresh">—</b></span></div>
-  </div>
-
-  <!-- 2. 端到端可用性 -->
-  <div class="card"><div class="card-header">🌐 端到端可用性 <span class="muted" style="font-weight:400">· 对各前端域名 HTTPS 探活(状态码 / 延时 / TLS 证书剩余天数 / 是否经 CDN)</span></div>
-    <div class="monitor-table-scroll monitor-table-medium"><table><thead id="thProbe"></thead><tbody id="tbProbe"></tbody></table></div></div>
-
-  <!-- 2b. 源站锁(F-5 看门狗) -->
-  <div class="card"><div class="card-header">🔒 源站锁 <span class="muted" style="font-weight:400">· 已配置端点预期返回 403；其他响应需核验访问边界，不可达或无数据不代表可绕过</span></div>
-    <div class="monitor-table-scroll monitor-table-medium"><table><thead id="thLock"></thead><tbody id="tbLock"></tbody></table></div></div>
-
-  <!-- 3. 数据库 -->
-  <div class="card">
-    <div class="card-header">🗄 数据库 <span class="muted" style="font-weight:400">· 每个数据库的当前值与趋势图放在同一卡片内</span></div>
-    <div id="dbBody" style="padding:16px 20px"><span class="muted">加载中…</span></div>
-  </div>
-
-  <!-- 4. 实例 -->
-  <div class="card"><div class="card-header">🖥 实例与服务 <span class="muted" id="infraInstanceNote" style="font-weight:400">· Lightsail 主机细节来自 agent；ECS/Fargate 服务状态与 CPU/内存来自 AWS，无需容器内 agent</span></div><div class="monitor-table-scroll monitor-table-server"><table><thead id="thInst"></thead><tbody id="tbInst"></tbody></table></div></div>
-
-  <!-- 5. 负载均衡 -->
-  <div class="card"><div class="card-header">⚖️ 负载均衡</div><div id="lbBody" style="padding:16px 20px"><span class="muted">加载中…</span></div></div>
-
-  <!-- 6. 最近告警 -->
-  <div class="card"><div class="card-header">🔔 历史告警 <span class="muted" style="font-weight:400">· 最近 20 条触发记录，不代表当前仍故障；关闭邮件不停止记录，当前状态以上方资源为准</span></div>
-    <div id="infraAlerts" style="padding:14px 18px"><span class="muted">加载中…</span></div></div>
-</div>
-
 <!-- 容量规划只读 Monitor 本地事实；开关关闭时不发起任何查询。 -->
 <div class="tabpane capacity-page" id="tab-capacity" hidden>
   <div class="capacity-toolbar">
@@ -1398,12 +1355,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 
   <section class="capacity-grid-two">
     <div class="capacity-card"><header><div><h2>全站入口节点负载</h2><p>POST 推理路由 RPM、入口总占用与代理上游占用；无业务维度，不随分组/渠道/模型筛选。</p></div></header><div class="capacity-chart small" id="capIngressChart"></div></div>
-    <div class="capacity-card"><header><div><h2>资源指标观察</h2><p>默认当前资源，同一图只显示同单位指标；历史资源可单独查看。不随业务筛选。</p></div></header><div><label>资源 <select id="capInfraResource"><option value="@current">全部当前资源</option><option value="@history">全部区间资源（含历史）</option></select></label> <label>指标 <select id="capInfraMetric"><option value="cpu">CPU（%）</option><option value="connections">连接数</option><option value="disk_queue">磁盘队列</option><option value="resp_ms">响应耗时（ms）</option></select></label></div><div class="capacity-chart small" id="capInfraChart"></div></div>
-  </section>
-
-  <section class="capacity-grid-two">
     <div class="capacity-card"><header><div><h2>业务负载排名</h2><p>用户、分组、渠道、模型 Top 20，用于找到负载来源和局部不稳定。</p></div><select id="capRankType"><option value="users">按用户</option><option value="groups">按分组</option><option value="channels">按渠道</option><option value="models">按模型</option></select></header><div id="capRanking"></div></div>
-    <div class="capacity-card"><header><div><h2>服务容量状态</h2><p>展示已采集实例、数据库、负载均衡的当前证据；数据不足时不给扩容结论。</p></div></header><div id="capComponents"></div></div>
   </section>
 
   <section class="capacity-card capacity-economics" id="capEconomics"><b>扩容成本与利润覆盖</b><span>待上游成本与利润模块完成后接入。</span></section>
@@ -1787,7 +1739,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 
 <script src="/view-refresh.js?v=1"></script>
 <script src="/quantile_display.js?v=1"></script>
-<script src="/stability.js?v=9"></script>
+<script src="/stability.js?v=10"></script>
 <script src="/channel-data-status.js?v=4"></script>
 <script src="/channel-pricing-observations.js?v=1"></script>
 <script src="/channel-management.js?v=22"></script>
@@ -1796,7 +1748,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/customer-analysis.js?v=6"></script>
 <script src="/customer-health.js?v=7"></script>
 <script src="/alerts.js?v=4"></script>
-<script src="/capacity.js?v=2"></script>
+<script src="/capacity.js?v=3"></script>
 <script src="/group-governance.js?v=1"></script>
 <script src="/finance.js?v=59"></script>
 <script src="/model-report-dates.js?v=1"></script>
@@ -1804,8 +1756,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/model-frt.js?v=3"></script>
 <script src="/token-anomaly.js?v=8"></script>
 <script src="/incident.js?v=1"></script>
-<script src="/infra-assets.js?v=1"></script>
-<script src="/ecs-log-sources.js?v=1"></script>
+<script src="/ecs-log-sources.js?v=2"></script>
 <script>
 const params=new URLSearchParams(location.search);
 let WINDOW=parseInt(params.get('window')||'60',10);
@@ -2337,352 +2288,6 @@ document.getElementById('refreshNow').addEventListener('click',load);
 document.getElementById('modelView').addEventListener('change',load);
 document.getElementById('autoRefresh').addEventListener('change',schedule);
 window.addEventListener('resize',()=>{trendChart&&trendChart.resize();sloGauge&&sloGauge.resize();longChart&&longChart.resize();latChart&&latChart.resize();ttftChart&&ttftChart.resize();});
-// ===== 服务端监控(实例 / DB / LB)=====
-let infraTimer=null;
-let infraCharts=[];            // 当前 server tab 内所有 echarts 实例,重渲染前统一 dispose 防泄漏
-const groupSel={};             // 资源名 -> 当前选中的指标组 key(刷新后保留选择)
-const dbExpanded=new Set();    // 已展开的数据库名(刷新后保留展开态)
-const instExpanded=new Set();  // 已展开的实例名(刷新后保留展开态)
-const infraBadge=st=>{const m={ok:['badge-green','正常'],warn:['badge-yellow','注意'],bad:['badge-red','告警'],nosample:['badge-gray','无数据']};const[c,t]=m[st]||m.nosample;return `<span class="badge ${c}">${t}</span>`};
-const fx=(v,n=0)=>v==null?'—':(+v).toFixed(n);
-const kv=(label,val)=>`<span style="display:inline-block;min-width:160px;margin:2px 16px 2px 0"><span class="muted">${label}:</span> <b>${val}</b></span>`;
-const PLACEHOLDER='<span class="muted">待主机 agent</span>';
-const infraCoverageNote=res=>[(res.missing_metrics||[]).length?`<span style="color:var(--yellow)">· 采集不完整：${esc(res.missing_metrics.join(', '))}</span>`:'',res.type==='ecs_service'&&res.metrics?.task_discovery_ok===0?'<span style="color:var(--yellow)">· 任务发现异常，当前任务清单未确认</span>':'',res.type==='ecs_service'&&res.metrics?.registry_write_ok===0?'<span style="color:var(--yellow)">· Monitor 资源目录保存失败；已采 AWS 指标仍保留</span>':''].filter(Boolean).join(' ');
-const cssAttr=s=>String(s).replace(/["\\]/g,'\\$&'); // 属性选择器里安全转义资源名
-// 前端上色用阈值(与后端 Settings 默认一致;权威判级仍以 snapshot 的 status 为准)。
-const infraCpuWarn=70,infraCpuBad=85,infraBurstWarn=20,infraStorageWarn=25,infraStorageBad=15;
-const infraLatWarn=500,infraLatBad=1500,infraCertWarn=30,infraCertBad=7; // 端到端探活:延时(ms)/证书(天)
-// 按「可用率」上色:availPct 越低越告急。warn/bad 为黄/红阈值(可用率低于即变色)。
-const colAvail=(pct,warn=25,bad=15)=>pct==null?'':(pct<bad?'color:var(--red)':(pct<warn?'color:var(--yellow)':'color:var(--green)'));
-// 按「占用率」上色:usedPct 越高越告急。
-const colUsed=(pct,warn=75,bad=85)=>pct==null?'':(pct>bad?'color:var(--red)':(pct>warn?'color:var(--yellow)':'color:var(--green)'));
-// 「用量 / 总量 (XX%)」文本;style 已含颜色。pct 缺失时只显示用量。
-const usageHtml=(used,total,pct,unit,style)=>{
-  if(used==null)return PLACEHOLDER;
-  const u=fx(used,unit==='GB'?1:0)+' '+unit;
-  if(total==null||!(+total>0)||pct==null)return `<b style="${style||''}">${u}</b>`;
-  return `<b style="${style||''}">${u} / ${fx(total,unit==='GB'?1:0)} ${unit} (${fx(pct,0)}%)</b>`;
-};
-
-function lineOpt(pts,color){
-  const x=(pts||[]).map(p=>{const d=new Date(p.ts*1000);return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)});
-  const y=(pts||[]).map(p=>+(+p.value).toFixed(1));
-  return{grid:{left:48,right:12,top:12,bottom:24},xAxis:{type:'category',data:x,axisLabel:{color:'#888',fontSize:10}},yAxis:{type:'value',axisLabel:{color:'#888',fontSize:10}},series:[{type:'line',data:y,showSymbol:false,lineStyle:{color:color,width:2},areaStyle:{color:color,opacity:0.08}}],tooltip:{trigger:'axis'}};
-}
-// 多指标合并到一张图(如 load 1/5/15),带图例。
-function multiLineOpt(seriesDefs){
-  let x=[];
-  for(const sd of seriesDefs){if((sd.pts||[]).length>x.length)x=(sd.pts||[]).map(p=>{const d=new Date(p.ts*1000);return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)});}
-  return{grid:{left:48,right:12,top:28,bottom:24},legend:{top:0,textStyle:{color:'#aaa',fontSize:10}},
-    xAxis:{type:'category',data:x,axisLabel:{color:'#888',fontSize:10}},yAxis:{type:'value',axisLabel:{color:'#888',fontSize:10}},
-    series:seriesDefs.map(sd=>({name:sd.name,type:'line',showSymbol:false,data:(sd.pts||[]).map(p=>+(+p.value).toFixed(2)),lineStyle:{color:sd.color,width:2}})),
-    tooltip:{trigger:'axis'}};
-}
-function disposeInfraCharts(){infraCharts.forEach(c=>{try{c.dispose()}catch(e){}});infraCharts=[];}
-function resizeInfraCharts(){infraCharts.forEach(c=>{try{c.resize()}catch(e){}});}
-// 指标分组定义:一组=若干相关指标(放一起看);tone 决定关键值上色方式。
-function groupsFor(type){
-  if(type==='database')return[
-    {k:'mem',label:'内存',metrics:[{m:'free_mem_mb',label:'已用内存',availableLabel:'可用内存',unit:'MB',color:'#2f7ed8',tone:'usedCap',totalKey:'mem_total_mb'},{m:'swap_mb',label:'Swap',unit:'MB',color:'#e8453c',tone:'raw'}]},
-    {k:'compute',label:'算力',metrics:[{m:'cpu',label:'CPU',unit:'%',color:'#7e57c2',tone:'cpu'},{m:'connections',label:'连接数',unit:'',color:'#26a69a',tone:'raw'}]},
-    {k:'storage',label:'存储',metrics:[{m:'free_storage_gb',label:'已用存储',availableLabel:'可用存储',unit:'GB',color:'#2f7ed8',tone:'usedCap',totalKey:'disk_total_gb'},{m:'disk_queue',label:'磁盘队列',unit:'',color:'#fb8c00',tone:'raw'}]},
-  ];
-  if(type==='ecs_service')return[
-    {k:'compute',label:'算力',metrics:[{m:'cpu',label:'CPU',unit:'%',color:'#7e57c2',tone:'cpu'},{m:'mem_used_pct',label:'内存已用',unit:'%',color:'#2f7ed8',tone:'used'}]},
-    {k:'service',label:'服务副本',metrics:[{m:'running',label:'运行中',unit:'',color:'#26a69a',tone:'raw'},{m:'desired',label:'期望',unit:'',color:'#42a5f5',tone:'raw'},{m:'pending',label:'等待中',unit:'',color:'#fb8c00',tone:'raw'}]},
-    {k:'net',label:'任务网络',metrics:[{m:'net_in_kb',label:'网络入',unit:'KB/s',color:'#26a69a',tone:'raw'},{m:'net_out_kb',label:'网络出',unit:'KB/s',color:'#42a5f5',tone:'raw'}]},
-    {k:'storage',label:'临时存储',metrics:[{m:'disk_used_pct',label:'临时存储已用',unit:'%',color:'#fb8c00',tone:'used'}]},
-    {k:'health',label:'容器健康',metrics:[{m:'health_checked',label:'已配置健康检查',unit:'',color:'#26a69a',tone:'raw'},{m:'unhealthy_containers',label:'不健康容器',unit:'',color:'#e8453c',tone:'raw'},{m:'restart_count',label:'重启次数',unit:'',color:'#fb8c00',tone:'raw'}]},
-  ];
-  return[ // instance(含 Redis 等所有 Lightsail 实例)
-    {k:'compute',label:'算力',metrics:[{m:'cpu',label:'CPU',unit:'%',color:'#7e57c2',tone:'cpu'},{m:'burst',label:'突发额度',unit:'%',color:'#26a69a',tone:'burst'}]},
-    {k:'net',label:'网络',metrics:[{m:'net_out_kb',label:'网络出',unit:'KB/s',color:'#42a5f5',tone:'raw'}]},
-    {k:'mem',label:'内存',metrics:[{m:'mem_avail_mb',label:'已用内存',unit:'MB',color:'#2f7ed8',tone:'usedCap',totalKey:'mem_total_mb'},{m:'swap_mb',label:'Swap',unit:'MB',color:'#e8453c',tone:'raw'}]},
-    {k:'disk',label:'磁盘',metrics:[{m:'disk_used_pct',label:'磁盘已用',unit:'%',color:'#fb8c00',tone:'used'}]},
-    {k:'load',label:'负载',combined:true,metrics:[{m:'load1',label:'load1',unit:'',color:'#ab47bc'},{m:'load5',label:'load5',unit:'',color:'#7e57c2'},{m:'load15',label:'load15',unit:'',color:'#5c6bc0'}]},
-    {k:'container',label:'容器',metrics:[{m:'containers_up',label:'容器存活',unit:'',color:'#26a69a',tone:'raw'}]},
-  ];
-}
-// 图顶部的「关键值 + 颜色」。
-function metricHead(it,me){
-  let dv=me[it.m],style='',extra='',label=it.label;
-  if(it.tone==='usedCap'){
-    // 容量类按惯例显示「已用」:已用 = 总 - 可用(free);高用量上红
-    const total=me[it.totalKey], free=me[it.m];
-    dv=(free!=null&&total!=null)?(total-free):free;
-    const pct=(dv!=null&&total>0)?dv/total*100:null;
-    style=colUsed(pct,75,85);
-    if(pct!=null)extra=` (${fx(pct,0)}%)`;
-    else if(it.availableLabel)label=it.availableLabel;
-  }
-  else if(it.tone==='cpu'){style=colUsed(dv,infraCpuWarn,infraCpuBad);}
-  else if(it.tone==='used'){style=colUsed(dv,100-infraStorageWarn,100-infraStorageBad);}
-  else if(it.tone==='burst'){style=(dv!=null&&dv<infraBurstWarn)?'color:var(--yellow)':'color:var(--green)';}
-  const val=dv==null?'—':fx(dv,it.unit==='GB'?1:(it.unit==='%'?1:0))+(it.unit?(' '+it.unit):'');
-  return `<span class="muted">${label}</span> <b style="${style}">${val}${extra}</b> <span class="muted" style="font-weight:400">· 近6h</span>`;
-}
-function renderContainerDetails(res){
-  const rows=res.containers||[];
-  if(!rows.length)return '';
-  return `<div style="margin:6px 0 14px"><div style="font-size:13px;font-weight:700;margin-bottom:8px">关键容器明细 <span class="muted" style="font-weight:400">· 仅显示 HostAgent 白名单</span></div>`
-    +`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px">${rows.map(c=>{
-      const st=c.status||'nosample', health=c.health?` · health ${esc(c.health)}`:'';
-      return `<div style="border:1px solid rgb(var(--crb-303542));border-radius:8px;padding:9px 11px;background:rgb(var(--crg-171a21));display:flex;justify-content:space-between;gap:12px">`
-        +`<span>${infraBadge(st)} <b>${esc(c.name)}</b></span>`
-        +`<span class="muted" style="text-align:right">${esc(c.state||'unknown')}${health} · 重启 ${Number(c.restart_count||0)} · ${fmtAge(c.age_sec)}</span></div>`;
-    }).join('')}</div></div>`;
-}
-// 在 host 容器里渲染:安全容器明细 + 指标组下拉 + 图表区(每组关联指标并排;combined 组合一张图)。
-function renderResCharts(host,res,defKey){
-  const me=res.metrics||{};
-  const groups=groupsFor(res.type||'instance').filter(g=>g.metrics.some(mm=>me[mm.m]!=null));
-  const containerHTML=renderContainerDetails(res);
-  if(!groups.length){host.innerHTML=containerHTML+'<span class="muted" style="font-size:12px">暂无可画指标(待 host-agent 数据)</span>';return;}
-  let sel=groupSel[res.name];
-  if(!groups.find(g=>g.k===sel))sel=(defKey&&groups.find(g=>g.k===defKey))?defKey:groups[0].k;
-  groupSel[res.name]=sel;
-  const opts=groups.map(g=>`<option value="${g.k}"${g.k===sel?' selected':''}>${g.label}（${g.metrics.map(mm=>mm.label).join(' / ')}）</option>`).join('');
-  host.innerHTML=containerHTML+`<div style="display:flex;align-items:center;gap:8px;margin:6px 0 10px"><span class="muted" style="font-size:12px">指标组</span>`
-    +`<select class="mc-sel" style="background:rgb(var(--crg-1a1d24));color:rgb(var(--cr-dddddd));border:1px solid rgb(var(--crb-333333));border-radius:6px;padding:3px 8px;font-size:12px">${opts}</select></div>`
-    +`<div class="mc-charts" style="display:flex;gap:24px;flex-wrap:wrap"></div>`;
-  const selEl=host.querySelector('.mc-sel');
-  selEl.addEventListener('change',()=>{groupSel[res.name]=selEl.value;drawGroup(host,res,groups.find(g=>g.k===selEl.value));});
-  drawGroup(host,res,groups.find(g=>g.k===sel));
-}
-async function drawGroup(host,res,g){
-  const wrap=host.querySelector('.mc-charts');if(!wrap||!g)return;
-  const me=res.metrics||{};
-  const items=g.combined?[{combined:true}]:g.metrics;
-  const chartHTML=items.map((it,i)=>{
-    const head=g.combined?`<span class="muted">${g.label}</span> <span class="muted" style="font-weight:400">· 近6h</span>`:metricHead(it,me);
-    return `<div style="flex:1;min-width:300px"><div style="font-size:12px;margin-bottom:6px">${head}</div><div class="mc-c" data-i="${i}" style="width:100%;height:180px"></div></div>`;
-  }).join('');
-  let series={};
-  try{const r=await fetch('/infra/series?resource='+encodeURIComponent(res.name)+'&metrics='+encodeURIComponent(g.metrics.map(mm=>mm.m).join(','))+'&hours=6');
-    if(r.status===401){location.href='/login';return}
-    const d=await r.json();if(!r.ok||!d.series)throw new Error(d.error||'趋势数据暂不可用');series=d.series;
-  }catch(e){const previous=wrap.querySelector('[data-series-error]');if(previous)previous.remove();wrap.insertAdjacentHTML('afterbegin','<div data-series-error class="alert">趋势刷新失败:'+esc(e.message)+'；如已有曲线，则为上次成功结果。</div>');return;}
-  wrap.innerHTML=chartHTML;
-  if(typeof echarts==='undefined')return;
-  const cdivs=wrap.querySelectorAll('.mc-c');
-  const waiting='<div class="muted" style="height:48px;display:flex;align-items:center">历史数据积累中（至少需要 2 个采样点）</div>';
-  if(g.combined){
-    const defs=g.metrics.map(mm=>({name:mm.label,color:mm.color,pts:series[mm.m]||[]}));
-    if(!defs.some(sd=>sd.pts.length>=2)){cdivs[0].style.height='48px';cdivs[0].innerHTML=waiting;return;}
-    const ch=echarts.init(cdivs[0]);infraCharts.push(ch);ch.setOption(multiLineOpt(defs));
-  }
-  else{g.metrics.forEach((mm,i)=>{if(!cdivs[i])return;
-    let pts=series[mm.m]||[];
-    if(mm.tone==='usedCap'){const total=me[mm.totalKey];if(total!=null)pts=pts.map(p=>({ts:p.ts,value:total-p.value}));} // 画已用=总-可用
-    if(pts.length<2){cdivs[i].style.height='48px';cdivs[i].innerHTML=waiting;return;}
-    const ch=echarts.init(cdivs[i]);infraCharts.push(ch);ch.setOption(lineOpt(pts,mm.color));});}
-}
-// 状态灯(用于总览条与各行):返回带颜色的圆点。
-const infraDot=st=>`<span class="dot ${st==='ok'?'dot-g':(st==='warn'?'dot-y':(st==='bad'?'dot-r':'dot-x'))}"></span>`;
-// 单个计数项:状态灯 + 文本。
-const countItem=(st,txt)=>`<span>${infraDot(st)} ${txt}</span>`;
-function renderInfraOverview(s){
-  const o=s.overview||{}, st=o.status||'nosample';
-  const b=document.getElementById('infraBanner'), m=document.getElementById('infraBannerMain');
-  const cls=st==='bad'?'bad':(st==='warn'?'warn':'ok');
-  const txt=st==='bad'?'存在告警':(st==='warn'?'部分波动':(st==='nosample'?'暂无数据':'运行正常'));
-  b.className='banner '+cls;
-  m.innerHTML=`<span class="dot ${st==='ok'?'dot-g dot-live':(st==='warn'?'dot-y':(st==='bad'?'dot-r':'dot-x'))}"></span> 服务端整体:${txt}`;
-  const cnt=document.getElementById('infraCounts'), parts=[];
-  // 实例 N✓
-  const instSt=o.instances_total?(o.instances_ok===o.instances_total?'ok':'bad'):'nosample';
-  parts.push(countItem(instSt, o.instances_total?`实例 ${o.instances_ok}/${o.instances_total}✓`:'实例 —'));
-  // DB
-  if(o.db_status&&o.db_status!=='absent') parts.push(countItem(o.db_status, 'DB '+(o.db_status==='ok'?'✓':'异常')));
-  // LB
-  if(o.lb_status&&o.lb_status!=='absent') parts.push(countItem(o.lb_status, 'LB '+(o.lb_status==='ok'?'✓':'异常')));
-  // 端到端
-  if(o.probes_total){
-    const probeSt=o.probes_ok===o.probes_total?'ok':'bad';
-    const probeTxt=o.probes_ok===o.probes_total?`端到端 全通(${o.probes_total})`:`端到端 ${o.probes_total-o.probes_ok} 个异常/${o.probes_total}`;
-    parts.push(countItem(probeSt, probeTxt));
-  }
-  // 源站锁
-  if(o.locks_total){
-    const bad=Number(o.locks_bad)||0,unknown=Number(o.locks_unknown??Math.max(0,o.locks_total-o.locks_ok-bad));
-    const lockSt=bad?'bad':unknown?'nosample':'ok';
-    const lockTxt=`源站锁 ${o.locks_ok}/${o.locks_total} 生效${bad?` · ${bad} 个响应异常`:''}${unknown?` · ${unknown} 个未判定`:''}`;
-    parts.push(countItem(lockSt, lockTxt));
-  }
-  if(o.discovery_total){
-    const discoverySt=o.discovery_ok===o.discovery_total?'ok':'bad';
-    parts.push(countItem(discoverySt,`AWS发现 ${o.discovery_ok}/${o.discovery_total}✓`));
-  }
-  cnt.innerHTML=parts.join('');
-  document.getElementById('infraFresh').textContent=fmtAge(s.data_age_sec);
-}
-function renderProbes(s){
-  const rows=s.probes||[];
-  document.getElementById('thProbe').innerHTML='<tr><th>域名</th><th>状态</th><th class="right">HTTP</th><th class="right">延时</th><th class="right">证书剩余</th><th>经CDN</th><th>新鲜度</th></tr>';
-  const tb=document.getElementById('tbProbe');
-  if(!rows.length){tb.innerHTML='<tr><td colspan="7" class="muted" style="padding:16px">暂无探活数据(配置 MONITOR_PROBE_DOMAINS;首轮探活约 60s 内出)</td></tr>';return}
-  tb.innerHTML=rows.map(p=>{
-    const httpTxt=p.reachable?(`<span style="${p.http_code===200?'color:var(--green)':'color:var(--red)'}">${p.http_code||0}</span>`):'<span style="color:var(--red)">不可达</span>';
-    const latTxt=p.reachable?`<span style="${colUsed(p.latency_ms,infraLatWarn,infraLatBad)}">${fx(p.latency_ms,0)} ms</span>`:'<span class="muted">—</span>';
-    let certTxt='<span class="muted">—</span>';
-    if(p.has_cert){const cs=p.cert_days<=infraCertBad?'color:var(--red)':(p.cert_days<=infraCertWarn?'color:var(--yellow)':'color:var(--green)');certTxt=`<span style="${cs}">${fx(p.cert_days,0)} 天</span>`;}
-    const cdnTxt=p.reachable?(p.via_cdn?'<span style="color:var(--green)">是</span>':'<span style="color:var(--yellow)">否(漂移)</span>'):'<span class="muted">—</span>';
-    return `<tr><td><b>${esc(p.domain)}</b></td><td>${infraBadge(p.status)}</td><td class="right num">${httpTxt}</td><td class="right num">${latTxt}</td><td class="right num">${certTxt}</td><td>${cdnTxt}</td><td class="muted">${fmtAge(p.age_sec)}</td></tr>`;
-  }).join('');
-}
-function renderLocks(s){
-  const rows=s.locks||[];
-  document.getElementById('thLock').innerHTML='<tr><th>源站端点</th><th>状态</th><th class="right">直连返回</th><th>判定</th><th>新鲜度</th></tr>';
-  const tb=document.getElementById('tbLock');
-  if(!rows.length){tb.innerHTML='<tr><td colspan="5" class="muted" style="padding:16px">暂无源站锁数据(配置 MONITOR_ORIGIN_LOCK_TARGETS;走私网,仅部署到实例上可测,本地预览不可达属正常)</td></tr>';return}
-  tb.innerHTML=rows.map(l=>{
-    const known=(l.status==='ok'||l.status==='bad')&&Number(l.http_code)>=100&&Number(l.http_code)<=599;
-    const codeTxt=known?`<span style="${l.locked?'color:var(--green)':'color:var(--red)'}">${l.http_code}</span>`:'<span class="muted">—</span>';
-    const verdict=!known?'<span class="muted">未判定（无有效探测数据）</span>':l.locked?'<span style="color:var(--green)">锁生效</span>':'<span style="color:var(--red)">拦截响应异常（需核验）</span>';
-    return `<tr><td><b>${esc(l.target)}</b></td><td>${infraBadge(l.status)}</td><td class="right num">${codeTxt}</td><td>${verdict}</td><td class="muted">${fmtAge(l.age_sec)}</td></tr>`;
-  }).join('');
-}
-function renderInfraAlerts(s){
-  const box=document.getElementById('infraAlerts'), rows=s.alerts||[];
-  if(!rows.length){box.innerHTML='<span class="attn-empty">✓ 近期无服务端告警</span>';return}
-  box.innerHTML='<div class="attn-list">'+rows.map(a=>{
-    const dotc=a.status==='warn'?'dot-y':'dot-r';
-    return `<div class="attn-item"><span class="dot ${dotc}"></span>
-      <span class="who">${esc(a.detail||a.kind)}</span>
-      ${a.target?`<span class="muted">${esc(a.target)}</span>`:''}
-      <span class="why">${esc(a.when)}</span></div>`;
-  }).join('')+'</div>';
-}
-function renderInfra(s){
-  disposeInfraCharts(); // 重渲染前清掉旧图实例,防泄漏
-  const managed=s.managed_aws||{}, delegated=managed.monitor_enabled===false;
-  const managedNotice=document.getElementById('infraManagedNotice');
-  const dashboardLink=managed.dashboard_url?` <a class="btn" style="margin-left:10px" href="${esc(managed.dashboard_url)}" target="_blank" rel="noopener noreferrer">打开 CloudWatch</a>`:'';
-  managedNotice.innerHTML=delegated?`<div class="card" style="padding:12px 18px"><span class="muted">AWS 托管资源（ECS/Fargate、RDS、ALB）已由 CloudWatch 统一监控。</span>${dashboardLink}</div>`:'';
-  document.getElementById('infraInstanceNote').textContent=delegated?'· Lightsail 主机细节来自 agent；ECS 日志采集状态在上方独立展示':'· Lightsail 主机细节来自 agent；ECS/Fargate 服务状态与 CPU/内存来自 AWS，无需容器内 agent';
-  document.getElementById('infraGenAt').textContent='更新于 '+(s.generated_at||'')+' · 新鲜度 '+fmtAge(s.data_age_sec);
-  renderInfraOverview(s);
-  renderProbes(s);
-  renderLocks(s);
-  renderInfraAlerts(s);
-  const databases=(s.databases&&s.databases.length)?s.databases:(s.database?[s.database]:[]), dbBody=document.getElementById('dbBody');
-  if(!databases.length){dbBody.innerHTML=`<span class="muted">${delegated?'无 Lightsail 数据库数据；RDS 已由 CloudWatch 统一监控':'无数据库数据'}</span>`;}
-  else{
-    dbBody.innerHTML='';
-    databases.forEach(db=>{
-    const me=db.metrics||{};
-    // 内存%:用「已用 = 总 - 可用」展示用量,可用率上色
-    const memAvailPct=me.mem_avail_pct, memTotal=me.mem_total_mb;
-    const memUsed=(memTotal!=null&&me.free_mem_mb!=null)?(memTotal-me.free_mem_mb):null;
-    const memUsedPct=memAvailPct!=null?100-memAvailPct:null;
-    const memHtml=memUsed!=null?usageHtml(memUsed,memTotal,memUsedPct,'MB',colAvail(memAvailPct)):`<b style="${colAvail(memAvailPct)}">${fx(me.free_mem_mb)} MB 可用</b>`;
-    // 存储%:同理
-    const stAvailPct=me.storage_avail_pct, dTotal=me.disk_total_gb;
-    const stUsed=(dTotal!=null&&me.free_storage_gb!=null)?(dTotal-me.free_storage_gb):null;
-    const stUsedPct=stAvailPct!=null?100-stAvailPct:null;
-    const stHtml=stUsed!=null?usageHtml(stUsed,dTotal,stUsedPct,'GB',colAvail(stAvailPct)):`<b style="${colAvail(stAvailPct)}">${fx(me.free_storage_gb,1)} GB 可用</b>`;
-    const dbCard=document.createElement('section');
-    dbCard.style.cssText='border:1px solid #2b3040;border-radius:10px;background:#171a21;padding:14px 16px;margin-bottom:12px';
-    const memLabel=memTotal!=null?'内存(已用/总)':'可用内存';
-    const storageLabel=dTotal!=null?'存储(已用/总)':'可用存储';
-    const open=dbExpanded.has(db.name);
-    const caret=`<span class="db-caret" style="display:inline-block;width:14px;color:#888;transition:transform .15s;${open?'transform:rotate(90deg)':''}">▶</span>`;
-    dbCard.innerHTML=`<div class="db-summary" role="button" tabindex="0" aria-expanded="${open?'true':'false'}" style="cursor:pointer;outline:none">`
-      +`<div style="margin-bottom:8px">${caret} ${infraBadge(db.status)} <b>${esc(db.display_name||db.name)}</b> <span class="muted">· ${esc(db.group||'其他资源')} · ${esc(db.platform||'AWS')} · ${fmtAge(db.age_sec)}</span> ${infraCoverageNote(db)}</div>`
-      +`<div>${kv(memLabel,memHtml)}`
-      +kv(storageLabel,stHtml)
-      +kv('CPU',`<span style="${colUsed(me.cpu,infraCpuWarn,infraCpuBad)}">${fx(me.cpu,1)}%</span>`)
-      +kv('连接数',fx(me.connections))
-      +kv('磁盘队列',fx(me.disk_queue,2))
-      +kv('Swap 使用',`${fx(me.swap_mb)} MB`)+'</div></div>';
-    const chartHost=document.createElement('div');
-    chartHost.style.cssText=`border-top:1px solid #2b3040;padding-top:10px;margin-top:10px;${open?'':'display:none'}`;
-    dbCard.appendChild(chartHost);
-    dbBody.appendChild(dbCard);
-    let rendered=open;
-    if(open)renderResCharts(chartHost, db, 'mem');
-    const summary=dbCard.querySelector('.db-summary'), caretEl=dbCard.querySelector('.db-caret');
-    const toggle=()=>{
-      const nowOpen=chartHost.style.display!=='none';
-      if(nowOpen){
-        chartHost.style.display='none';dbExpanded.delete(db.name);caretEl.style.transform='';summary.setAttribute('aria-expanded','false');
-      }else{
-        chartHost.style.display='';dbExpanded.add(db.name);caretEl.style.transform='rotate(90deg)';summary.setAttribute('aria-expanded','true');
-        if(!rendered){renderResCharts(chartHost, db, 'mem');rendered=true;}
-      }
-    };
-    summary.addEventListener('click',toggle);
-    summary.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}});
-    });
-  }
-  const insts=s.instances||[];
-  document.getElementById('thInst').innerHTML='<tr><th></th><th>实例</th><th>状态</th><th>CPU</th><th>突发额度</th><th>内存(已用/总)</th><th>磁盘</th><th>load</th><th>容器</th><th>网络出</th><th>新鲜度</th></tr>';
-  const tbInst=document.getElementById('tbInst');
-  if(!insts.length){tbInst.innerHTML='<tr><td colspan="11" class="muted" style="padding:16px">无实例数据</td></tr>';}
-  else{tbInst.innerHTML=insts.map((r,idx)=>{const me=r.metrics||{};
-    const isECS=r.type==='ecs_service'||r.platform==='ECS/Fargate';
-    const missingMetric=isECS?'<span class="muted">暂无云监控数据</span>':PLACEHOLDER;
-    const cpuHtml=me.cpu!=null?`<span style="${colUsed(me.cpu,infraCpuWarn,infraCpuBad)}">${fx(me.cpu,1)}%</span>`:missingMetric;
-    const managedNA='<span class="muted">云托管·不适用</span>';
-    const burstHtml=me.burst!=null?`<span style="${me.burst<infraBurstWarn?'color:var(--yellow)':'color:var(--green)'}">${fx(me.burst)}%</span>`:(isECS?managedNA:PLACEHOLDER);
-    // 内存:已用/总(可用率上色);仅当 host-agent 推过 mem_avail_mb
-    let memHtml=missingMetric;
-    if(me.mem_avail_mb!=null){
-      const total=me.mem_total_mb, used=total!=null?(total-me.mem_avail_mb):null;
-      const usedPct=me.mem_used_pct, availPct=usedPct!=null?100-usedPct:null;
-      memHtml=usageHtml(used!=null?used:me.mem_avail_mb,total,usedPct,'MB',colAvail(availPct));
-      if(used==null)memHtml=`<b style="${colAvail(availPct)}">${fx(me.mem_avail_mb)} MB 可用</b>`;
-    }else if(isECS&&me.mem_used_mb!=null&&me.mem_total_mb!=null){
-      memHtml=usageHtml(me.mem_used_mb,me.mem_total_mb,me.mem_used_pct,'MB',colUsed(me.mem_used_pct));
-    }else if(me.mem_used_pct!=null){
-      memHtml=`<b style="${colUsed(me.mem_used_pct)}">${fx(me.mem_used_pct,1)}% 已用</b>`;
-    }
-    const diskHtml=me.disk_used_pct!=null?`<span style="${colUsed(me.disk_used_pct,100-infraStorageWarn,100-infraStorageBad)}">${fx(me.disk_used_pct)}%</span>`:missingMetric;
-    const loadHtml=me.load1!=null?`<b>${fx(me.load1,2)}</b>`:(isECS?managedNA:PLACEHOLDER);
-    // 容器存活:host-agent 接入后填(containers_up/containers_total);缺数据显占位,行始终渲染。
-    let contHtml=missingMetric;
-    if(me.containers_total!=null){const up=me.containers_up!=null?me.containers_up:0,tot=me.containers_total;contHtml=`<span style="${up<tot?'color:var(--red)':'color:var(--green)'}">${isECS?'任务 ':''}${fx(up)}/${fx(tot)}</span>`;}
-    const open=instExpanded.has(r.name);
-    const caret=`<span style="display:inline-block;width:14px;color:#888;transition:transform .15s;${open?'transform:rotate(90deg)':''}">▶</span>`;
-    const groupHeader=idx===0||insts[idx-1].group!==r.group?`<tr><td colspan="11" style="background:rgb(var(--crg-171b25));padding:9px 14px;color:rgb(var(--cr-aeb8d0))"><b>${esc(r.group||'其他资源')}</b></td></tr>`:'';
-    return groupHeader+`<tr class="inst-row" data-name="${esc(r.name)}" style="cursor:pointer">`
-      +`<td>${caret}</td><td><b>${esc(r.display_name||r.name)}</b><div class="muted" style="font-size:11px">${esc(r.platform||'Lightsail')} ${infraCoverageNote(r)}</div></td><td>${infraBadge(r.status)}</td><td>${cpuHtml}</td><td>${burstHtml}</td><td>${memHtml}</td><td>${diskHtml}</td><td>${loadHtml}</td><td>${contHtml}</td><td>${me.net_out_kb!=null?fx(me.net_out_kb)+' KB/s':missingMetric}</td><td class="muted">${fmtAge(r.age_sec)}</td></tr>`
-      +`<tr class="inst-exp" data-name="${esc(r.name)}"${open?'':' style="display:none"'}><td colspan="11" style="background:rgb(var(--crg-15171c));padding:8px 20px 14px"><div class="inst-zone"></div></td></tr>`;
-  }).join('');
-    // 绑定点击展开 + 还原已展开行的图
-    insts.forEach(r=>{
-      const row=tbInst.querySelector(`.inst-row[data-name="${cssAttr(r.name)}"]`);
-      const exp=tbInst.querySelector(`.inst-exp[data-name="${cssAttr(r.name)}"]`);
-      if(!row||!exp)return;
-      row.addEventListener('click',()=>{
-        const nowOpen=exp.style.display!=='none';
-        if(nowOpen){exp.style.display='none';instExpanded.delete(r.name);row.querySelector('span').style.transform='';}
-        else{exp.style.display='';instExpanded.add(r.name);row.querySelector('span').style.transform='rotate(90deg)';renderResCharts(exp.querySelector('.inst-zone'),r,'compute');}
-      });
-      if(instExpanded.has(r.name))renderResCharts(exp.querySelector('.inst-zone'),r,'compute'); // 刷新后重绘已展开
-    });
-  }
-  const lbs=(s.load_balancers&&s.load_balancers.length)?s.load_balancers:(s.lb?[s.lb]:[]), lbBody=document.getElementById('lbBody');
-  if(!lbs.length){lbBody.innerHTML=`<span class="muted">${delegated?'ALB 已由 CloudWatch 统一监控':'无负载均衡数据'}</span>`;}
-  else{lbBody.innerHTML=lbs.map((lb,idx)=>{const me=lb.metrics||{};
-    return `<div style="${idx?'border-top:1px solid #2b3040;padding-top:14px;margin-top:14px;':''}"><div style="margin-bottom:8px">${infraBadge(lb.status)} <b>${esc(lb.display_name||lb.name)}</b> <span class="muted">· ${esc(lb.group||'其他资源')} · ${esc(lb.platform||'AWS')} · ${fmtAge(lb.age_sec)}</span> ${infraCoverageNote(lb)}</div>`
-      +kv('健康节点',fx(me.healthy))+kv('不健康节点',fx(me.unhealthy))+kv('5xx(5min)',fx(me.err_5xx))+kv('响应时间',me.resp_ms!=null?fx(me.resp_ms)+' ms':'—')+'</div>';
-  }).join('');}
-}
-async function loadInfra(){
-  // Independent status requests: a cloud metric failure must not hide logs.
-  if(window.MonitorECSLogSources)void window.MonitorECSLogSources.load();
-  try{
-    const res=await fetch('/infra',{headers:{'Accept':'application/json'}});
-    if(res.status===401){location.href='/login';return}
-    const d=await res.json();const eb=document.getElementById('infraErr');
-    if(!res.ok)throw new Error(d.error||'服务端监控暂不可用');
-    if(d.enabled===false){eb.innerHTML='<div class="alert">服务端监控未启用:设置 <code>MONITOR_INFRA_ENABLED=true</code> + AWS 只读凭证后生效。</div>';return}
-    eb.innerHTML='';if(d.snapshot){renderInfra(d.snapshot);if(d.snapshot.registry_error)eb.innerHTML='<div class="alert">'+esc(d.snapshot.registry_error)+'</div>';}
-    if(window.MonitorInfraAssets)await window.MonitorInfraAssets.load();
-  }catch(e){document.getElementById('infraErr').innerHTML='<div class="alert">刷新失败:'+esc(e.message)+'；如已有展示，则为上次成功结果，本次未更新。</div>'}
-}
-function infraSchedule(){if(infraTimer)clearInterval(infraTimer);if(document.getElementById('infraAuto').checked)infraTimer=setInterval(loadInfra,60000)}
 function monitorHashParams(){return new URLSearchParams(location.hash.replace(/^#/,''))}
 window.monitorNavigationContext=function(){const out={};for(const[k,v]of monitorHashParams())if(k!=='tab')out[k]=v;return out};
 window.monitorNavigate=function(name,context){const q=new URLSearchParams();q.set('tab',name);for(const[k,v]of Object.entries(context||{}))if(v!=null&&v!=='')q.set(k,String(v));history.replaceState(null,'',location.pathname+location.search+'#'+q.toString());switchTab(name,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:name,context:window.monitorNavigationContext()}}))};
@@ -2697,7 +2302,6 @@ function switchTab(name,preserveHash){
   document.getElementById('tab-model').hidden=(name!=='model');
   document.getElementById('tab-stability').hidden=(name!=='stability');
   document.getElementById('tab-channels').hidden=(name!=='channels');
-  document.getElementById('tab-server').hidden=(name!=='server');
   document.getElementById('tab-capacity').hidden=(name!=='capacity');
   document.getElementById('tab-model-statistics').hidden=(name!=='model-statistics');
   document.getElementById('tab-anomalies').hidden=(name!=='anomalies');
@@ -2709,8 +2313,6 @@ function switchTab(name,preserveHash){
 document.getElementById('tab-alerts').hidden=(name!=='alerts');
   document.getElementById('tab-customer-health').hidden=(name!=='customer-health');
   if(window.monitorShellSetTab)window.monitorShellSetTab(name);
-  if(name==='server'){loadInfra();infraSchedule();setTimeout(resizeInfraCharts,80);}
-  else if(infraTimer){clearInterval(infraTimer);}
   if(name==='sync')syncActivate();else syncDeactivate();
   if(name==='usage')usageInit();
   if(name==='usage-logs'&&window.usageLogsActivate)window.usageLogsActivate();
@@ -3011,6 +2613,8 @@ function syncRender(data){
   const costLevel=syncSectionError(costClosure,'渠道成本闭环','syncCostClosure')?'warn':syncRenderCostClosure(cost);
   const financeLevel=syncSectionError(finance,'经营核算事实','syncFinanceFacts')?'warn':syncRenderFinanceFacts(financeFacts);
   const stabilityLevel=syncSectionError(stability,'稳定性采样','syncStability')?'warn':syncRenderStability(health);
+  document.getElementById('syncECSLogs').hidden=!data.ecs_logs_enabled;
+  if(data.ecs_logs_enabled)window.MonitorECSLogSources?.load();
   const readiness=ready.status==='ready'&&!(ready.degraded_reasons||[]).length?'ok':(ready.status==='not_ready'?'bad':'warn');
   document.getElementById('syncOverview').innerHTML=[
     syncCard(readiness,'服务就绪',ready.status==='ready'?'本地服务可用':(ready.status||'不可用'),(ready.degraded_reasons||[]).join('、')||'本地状态已检查'),
@@ -4352,15 +3956,12 @@ function renderUsage(st,balanceUSD,members,totalUsedUSD,byToken,tokenMeta,tokenD
 }
 document.querySelectorAll('.tabs .tab').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab,false)));
 document.getElementById('syncRefresh').addEventListener('click',()=>syncLoadStatus(true));
-document.getElementById('infraRefresh').addEventListener('click',loadInfra);
-document.getElementById('infraAuto').addEventListener('change',infraSchedule);
-window.addEventListener('resize',resizeInfraCharts);
 
 setSeg();const _mePromise=loadMe();load();schedule();
 document.querySelectorAll('#longSeg a').forEach(a=>{a.href='javascript:void 0';a.classList.toggle('active',+a.dataset.d===longDays);a.addEventListener('click',e=>{e.preventDefault();longDays=+a.dataset.d;document.querySelectorAll('#longSeg a').forEach(x=>x.classList.toggle('active',x===a));loadLongTrend();});});
 loadLongTrend();
 // 默认落在「用户用量」;URL hash 带 tab(从报警设置返回/手动刷新)则恢复到该 tab。等 IS_ROOT 就位再渲染,模型/服务端数据后台预载
-_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|server|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED);const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});
+_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED);const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});
 </script>
 </body>
 </html>

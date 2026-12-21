@@ -142,6 +142,10 @@ jobs:
         run: |
           python3 -B -m unittest discover -s deploy -p 'test_release_backup_retention.py' -v
           python3 -B -m unittest discover -s deploy -p 'test_monitor_release*.py' -v
+      - name: Test offsite backup and restore with synthetic data only
+        run: |
+          command -v zstd
+          python3 -B -m unittest discover -s deploy -p 'test_monitor_offsite*.py' -v
       - name: Test offline ECS cutover and rollback guard without credentials
         run: python3 -m unittest discover -s dev -p 'test_ecs_cutover_preflight.py' -v
       - name: Test local image runner safety without Docker or credentials
@@ -243,7 +247,6 @@ jobs:
             test -e /context/go.mod &&
             test -e /context/main.go &&
             test -e /context/monitor/page.html &&
-            test -e /context/cmd/hostagent/main.go &&
             test -e /context/cmd/nginxcollector/main.go &&
             test -e /context/internal/metering/field.go &&
             test -e /context/internal/localresource/errors.go &&
@@ -442,8 +445,6 @@ jobs:
         include:
           - image: newapi-monitor
             dockerfile: Dockerfile
-          - image: newapi-monitor-hostagent
-            dockerfile: cmd/hostagent/Dockerfile
           - image: newapi-monitor-nginxcollector
             dockerfile: cmd/nginxcollector/Dockerfile
           - image: newapi-monitor-ecslogagent
@@ -540,7 +541,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [newapi-monitor, newapi-monitor-hostagent, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
+        image: [newapi-monitor, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
     steps:
       - uses: actions/download-artifact@v4
         with:

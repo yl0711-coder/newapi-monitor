@@ -1,48 +1,12 @@
-# AWS 托管资源监控与 Fargate 采集入口
+# 主机监控交接与 Fargate 日志采集
 
-服务端监控在 `MONITOR_INFRA_ENABLED=true` 时自动发现同一区域内的 Lightsail、ECS/Fargate、RDS 和 ALB。Fargate 没有可登录的宿主机，因此不安装 Lightsail 主机 agent；Monitor 读取 ECS 服务期望/运行/等待任务数、任务当前健康状态、任务预留容量，以及 CloudWatch CPU、内存。启用 Container Insights 后，还会自动出现网络、临时磁盘已用量和重启次数。RDS 和 ALB 同样使用 AWS 只读控制面与 CloudWatch。
+本版本起，实例指标与站点探测由 Lightsail / CloudWatch 承接。Monitor 不再负责资源发现、主机上报、探活和证书告警，旧的 MONITOR_INFRA_* 配置不再生效。已有监控表仅保留结构和历史行，不执行清表、压缩或回填。
 
-生产 Monitor IAM 身份除现有 Lightsail 权限外，需要以下只读权限：
+- 发版前检查每台目标主机的原生告警、内存/磁盘新样本、站点可用性/延迟与证书，以及通知订阅。旧平台特有的源站锁等规则不能直接视为已迁移。
+- 发版后验收登录、同步状态、ECS 动态日志详情（启用时）、业务容量与排障功能。原 ECS 日志状态接口移到管理员只读路径 `/sync/ecs-log-sources`。保留 ECS 发现权限、CloudWatch Logs 排障和所有日志采集器。
+- 新版验证通过后，再逐台核对旧主机采集器的所有权与健康检查依赖，更新对应检查清单，停用旧 hostagent。不要移除拒绝请求、Nginx、ECS 日志采集器或新主机指标上报服务，也不要撤销共用的采集凭据。
+- 回退按运维手册恢复原镜像与配套数据。如需恢复旧监控，使用原版本的部署定义和固定镜像，核对采样后再决定是否切换通知。
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "ecs:ListClusters",
-        "ecs:ListServices",
-        "ecs:DescribeServices",
-        "ecs:ListTasks",
-        "ecs:DescribeTasks",
-        "rds:DescribeDBInstances",
-        "elasticloadbalancing:DescribeLoadBalancers",
-        "elasticloadbalancing:DescribeTargetGroups",
-        "elasticloadbalancing:DescribeTargetHealth",
-        "cloudwatch:GetMetricStatistics"
-      ],
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": {
-          "aws:RequestedRegion": "us-west-2"
-        }
-      }
-    }
-  ]
-}
-```
-
-任一资源类别暂未授权时，该类别本轮采集失败但已有 Lightsail、页面和其他业务任务继续运行；不会让 Monitor 启动失败。
-
-## Fargate 与 Lightsail 指标口径
-
-- 两者都有：CPU、内存使用率和服务/容器健康。Fargate 的任务预留内存会与标准内存百分比组合成已用/总量。
-- Fargate 额外按 ECS 服务显示：期望任务、运行任务、等待任务、容器健康检查、重启次数。
-- Fargate 不存在可归属给租户的宿主机 Load、Swap 和 Lightsail 突发额度，页面明确显示“不适用”，不能用虚构的 0 代替。
-- 未启用 Container Insights 时，基础 CPU、内存已用/总量、任务预留临时磁盘总量和任务副本状态仍可用；网络、临时磁盘已用量与重启次数需要 Container Insights。可选指标无数据不会把服务误判为异常。
-
-若要采集完整任务级指标，在 ECS 集群设置中启用 **Container Insights with enhanced observability**。这是 CloudWatch 的计费能力，启用前需要单独确认费用；Monitor 无需重启，指标产生后会在后续采样轮次自动显示。容器没有定义 `HEALTHCHECK` 时，ECS 会返回 `UNKNOWN`，Monitor 不会把它伪装成“已检查且健康”。
 
 ## Fargate 内部日志采集避免 404
 

@@ -172,7 +172,7 @@ func (m *Monitor) tokenMeterCreateExport(c *gin.Context) {
 			if old.ExpiresAt <= now {
 				return errTokenExpired
 			}
-			if err := selection.authorize(tx, g); err != nil {
+			if err := selection.authorize(tx, m.tokenMeterMainTx(tx), g); err != nil {
 				return err
 			}
 			receipt = tokenExportReceipt(old, len(q.Selection))
@@ -181,7 +181,7 @@ func (m *Monitor) tokenMeterCreateExport(c *gin.Context) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if err := selection.authorize(tx, g); err != nil {
+		if err := selection.authorize(tx, m.tokenMeterMainTx(tx), g); err != nil {
 			return err
 		}
 		var count int64

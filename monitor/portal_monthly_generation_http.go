@@ -110,8 +110,9 @@ func (m *Monitor) RegisterPortalRoutesWithGeneration(r *gin.Engine, service Mont
 	if err := m.registerMonthlyGenerationAPI(r, service); err != nil {
 		return err
 	}
+	m.registerPeriodBillAPI(r, service)
 	calendar, ok := service.(MonthlyGenerationCalendarService)
-	m.registerPortalRoutes(r, true, ok && calendar.MonthlyCalendarEnabled())
+	m.registerPortalRoutes(r, true, ok && calendar.MonthlyCalendarEnabled(), periodBillsOf(service) != nil)
 	return nil
 }
 

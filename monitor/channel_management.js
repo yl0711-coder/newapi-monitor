@@ -1119,14 +1119,18 @@ function renderFinanceChannelRows(){
   const channels=cm.financeChannels||[];
   if(!channels.length){target.innerHTML='<div class="cm-no-groups">该主域名当前没有可配置的实际渠道</div>';return}
   target.innerHTML=channels.map(channel=>{
-    const groups=financeChannelGroups(channel);
-    const configured=groups.map(group=>group.finance||{}).filter(finance=>finance.upstream_configured);
+    // 渠道级配置独立于报表日期和统计分组。仅旧版域名分组配置沿用原回退。
+    const saved=channel.saved_rate;
+    const configured=saved
+      ? [{...saved,upstream_configured:!saved.conflict,upstream_conflict:saved.conflict}]
+      : financeChannelGroups(channel).map(group=>group.finance||{}).filter(finance=>finance.upstream_configured);
     const first=configured[0]||{};
     const conflict=configured.some(finance=>finance.upstream_conflict||finance.upstream_group_name!==first.upstream_group_name||finance.upstream_multiplier!==first.upstream_multiplier||finance.upstream_discount_factor!==first.upstream_discount_factor);
     const upstreamGroupName=configured.find(finance=>String(finance.upstream_group_name||'').trim())?.upstream_group_name||'';
     const multiplier=conflict?'':(first.upstream_configured?first.upstream_multiplier:'');
     const discount=conflict?'':(first.upstream_configured?(first.upstream_discount_factor||1):'');
-    const state=conflict?'<small class="cm-finance-channel-warning">历史配置不一致，请重新确认</small>':'';
+    const state=conflict?'<small class="cm-finance-channel-warning">历史配置不一致，请重新确认</small>':
+      saved?.previous_groups_only?'<small class="cm-finance-channel-warning">服务分组已变更，当前显示原配置</small><label class="cm-rate-reapply"><input type="checkbox" data-cm-rate-reapply>将此配置应用到当前分组</label>':'';
     return `<article class="cm-finance-domain-channel"><div class="cm-finance-domain-channel-name"><b>#${esc(channel.id)} ${esc(channel.name)}</b>${state}<button type="button" class="cm-token-open" data-cm-token-open="${esc(channel.id)}" aria-expanded="false">上游令牌 ID（可选）</button></div><div class="cm-finance-channel-status">${statusLabel(channel)}</div><label class="cm-finance-upstream-group"><input type="text" maxlength="128" value="${esc(upstreamGroupName)}" data-cm-domain-rate="group-name" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游分组名" placeholder="填写上游对应分组"></label><label><input type="number" min="0.000001" step="0.0001" inputmode="decimal" value="${multiplier}" data-cm-domain-rate="multiplier" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游基础倍率"></label><label><input type="number" min="0.000001" step="0.0001" inputmode="decimal" value="${discount}" data-cm-domain-rate="discount" data-channel-id="${esc(channel.id)}" aria-label="#${esc(channel.id)} 上游折扣系数"></label><div class="cm-token-panel" data-cm-token-panel="${esc(channel.id)}" hidden></div></article>`;
   }).join('');
   target.insertAdjacentHTML('afterbegin','<div class="cm-finance-domain-channel-head"><span>渠道</span><span>状态</span><span>上游分组名</span><span>上游基础倍率</span><span>上游折扣系数</span></div>');
@@ -1348,12 +1352,18 @@ async function saveFinance(){
     if(paid==null||credit==null){showFinanceMessage('上游充值支付和到账都必须填写大于 0 的数字。',true);return}
     const rates=[];
     for(const input of document.querySelectorAll('[data-cm-domain-rate="multiplier"]')){
-      const groupNameInput=input.closest('.cm-finance-domain-channel')?.querySelector('[data-cm-domain-rate="group-name"]');
-      const discountInput=input.closest('.cm-finance-domain-channel')?.querySelector('[data-cm-domain-rate="discount"]');
+      const row=input.closest('.cm-finance-domain-channel');
+      const groupNameInput=row.querySelector('[data-cm-domain-rate="group-name"]');
+      const discountInput=row.querySelector('[data-cm-domain-rate="discount"]');
+      const reapply=row.querySelector('[data-cm-rate-reapply]');
+      // 批量接口会按最新分组重建提交的每一行，不能把只读回显当成用户修改。
+      const changed=[groupNameInput,input,discountInput].some(field=>field.value!==field.defaultValue);
+      if(!changed&&!reapply?.checked)continue;
+      if(reapply&&!reapply.checked){showFinanceMessage(`#${input.dataset.channelId} 的服务分组已变更，请先确认将配置应用到当前分组。`,true);return}
       const multiplier=Number(input.value),discount=Number(discountInput?.value);
       const groupName=String(groupNameInput?.value||'').trim();
       const hasMultiplier=input.value.trim()!==''||!!discountInput?.value.trim()||!!groupName;
-      if(!hasMultiplier)continue;
+      if(!hasMultiplier){showFinanceMessage(`#${input.dataset.channelId} 不能通过清空输入框删除已保存的配置。`,true);return}
       if(!Number.isFinite(multiplier)||multiplier<=0||!Number.isFinite(discount)||discount<=0){showFinanceMessage(`#${input.dataset.channelId} 的上游基础倍率和折扣系数必须同时填写大于 0 的数字。`,true);return}
       rates.push({channel_id:+input.dataset.channelId,upstream_group_name:groupName,upstream_multiplier:multiplier,upstream_discount_factor:discount});
     }
@@ -1365,6 +1375,7 @@ async function saveFinance(){
     if(res.status===401){location.href='/login';return}
     let data=await res.json();
     if(res.status===409&&data.confirmation_required){
+      if(kind==='domain'&&cm.financeDomain.finance?.version>0&&cm.financeDomain.finance.version!==data.current_version)throw new Error('倍率版本已变更，请刷新页面后重新核对。');
       const globalImpact=kind==='site'&&+data.affected_domains>0?`\n\n将为 ${data.affected_domains} 个主域名追加版本。`:'';
       const current=kind==='site'?'全站计价配置':`当前版本 v${data.current_version}`;
       const next=kind==='site'?'新版本':`v${data.next_version}`;
@@ -1403,7 +1414,7 @@ function resetUpstreamDiagnostic(clearRecovery=true){
 function renderUpstreamDiagnostic(data){
   const box=$('cmUpstreamDiagnostic');if(!box)return;
   const labels={ok:'通过',warning:'需确认',error:'异常',skipped:'未检测'};
-  const providers={newapi:'NewAPI',sub2api:'Sub2API',aicodewith:'AICodeWith（春秋）',tokenforce:'海南海纳（TokenForce MaaS）',openox:'OpenOx',orion:'Orion',volcengine:'火山引擎（方舟）',unknown:'尚未识别'};
+  const providers={newapi:'NewAPI',sub2api:'Sub2API',aicodewith:'AICodeWith（春秋）',tokenforce:'海南海纳（TokenForce MaaS）',openox:'OpenOx',orion:'Orion',volcengine:'火山引擎（方舟）',tencent:'腾讯云（TokenHub）',unknown:'尚未识别'};
   const confidence={configured:'按已保存类型测试',compatible:'兼容接口特征',suspected:'仅疑似，需确认',unknown:'信息不足'};
   box.hidden=false;
   box.innerHTML=`<h3>检测结果：${esc(providers[data.provider]||'尚未识别')}</h3><small>${esc(confidence[data.confidence]||'信息不足')}</small>
@@ -1502,11 +1513,15 @@ function syncUpstreamFields(){
   if(provider==='tokenforce'&&$('cmUpstreamUnitPerUSD'))$('cmUpstreamUnitPerUSD').value='1';
   document.querySelectorAll('.cm-upstream-openox').forEach(el=>el.hidden=provider!=='openox');
   document.querySelectorAll('.cm-upstream-orion').forEach(el=>el.hidden=provider!=='orion');
-  document.querySelectorAll('.cm-upstream-volcengine').forEach(el=>el.hidden=provider!=='volcengine');
+  document.querySelectorAll('.cm-upstream-volcengine').forEach(el=>el.hidden=provider!=='volcengine'&&provider!=='tencent');
+  document.querySelectorAll('.cm-upstream-volcengine-only').forEach(el=>el.hidden=provider!=='volcengine');
+  document.querySelectorAll('.cm-upstream-tencent-only').forEach(el=>el.hidden=provider!=='tencent');
+  if($('cmUpstreamVolcAKLabel'))$('cmUpstreamVolcAKLabel').textContent=provider==='tencent'?'SecretId':'AccessKey ID';
+  if($('cmUpstreamVolcSKLabel'))$('cmUpstreamVolcSKLabel').textContent=provider==='tencent'?'SecretKey':'Secret Access Key';
   const sub2AuthMode=$('cmUpstreamAuthMode')?.value||'password';
   document.querySelectorAll('.cm-upstream-sub2-password').forEach(el=>el.hidden=provider!=='sub2api'||sub2AuthMode!=='password');
   document.querySelectorAll('.cm-upstream-sub2-refresh').forEach(el=>el.hidden=provider!=='sub2api'||sub2AuthMode!=='refresh_token');
-  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine';
+  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine'||provider==='tencent';
   const usageOption=document.querySelector('.cm-upstream-usage-option');
   if(usageOption)usageOption.hidden=!usageSupported;
   if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent=provider==='aicodewith'?'同步按 Key 消费账单':provider==='sub2api'?'同步消费汇总（Sub2API）':provider==='tokenforce'?'同步调用明细（TokenForce）':'同步消费日志（NewAPI）';
@@ -1529,6 +1544,10 @@ function syncUpstreamFields(){
   if(provider==='volcengine'){
     if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent='同步按日账单（火山引擎）';
     if($('cmUpstreamUsageHelp'))$('cmUpstreamUsageHelp').textContent='读取费用中心账单明细的应付金额（人民币），按中国自然日汇总；最近三天反复复核，结算前标记待结算，不伪造小时明细';
+  }
+  if(provider==='tencent'){
+    if($('cmUpstreamUsageLabel'))$('cmUpstreamUsageLabel').textContent='同步按小时账单（腾讯云 TokenHub）';
+    if($('cmUpstreamUsageHelp'))$('cmUpstreamUsageHelp').textContent='每小时读取费用中心账单明细，只统计 TokenHub 的优惠后总价（人民币）；出账有延迟，最近约 8 小时不显示，24 小时内标记待结算';
   }
 }
 function upstreamState(status,enabled=true){
@@ -1569,7 +1588,7 @@ function renderUpstreamStatus(account){
   el.innerHTML=`<div class="cm-upstream-status-head"><div><small>${esc(account.provider_name||account.provider||'上游账户')}</small><b>${esc(account.account_masked||'已配置账户')}</b></div><span>${account.enabled?'后台自动同步已开启':'后台自动同步已停用'}</span></div>
     <div class="cm-upstream-status-grid">
       <section class="cm-upstream-status-lane"><header><b>余额快照</b><span class="cm-upstream-status-chip ${balanceState.level}">${balanceState.label}</span></header><strong>${esc(balance)}</strong><span>最近成功 ${esc(dateTime(account.last_success_at))}<br>下次计划 ${esc(dateTime(account.next_sync_at))}</span>${nativeBalance}${account.unit_assumed?'<em>NewAPI 未公开换算单位，暂按默认 500,000 quota / USD 展示</em>':''}${balanceError}</section>
-      <section class="cm-upstream-status-lane"><header><b>上游消费账单</b><span class="cm-upstream-status-chip ${usageState.level}">${usageState.label}</span></header>${account.usage_sync_enabled&&!account.usage_worker_enabled?'<strong>全局灰度闸门已关闭</strong><span>配置已保留，当前不会访问上游；余额同步不受影响。</span>':account.usage_sync_enabled?`<strong>${esc(adapter)} · ${esc(granularity)}</strong><span>当天水位 ${esc(dateTime(account.usage_data_until))}<br>最近成功 ${esc(dateTime(account.usage_last_success_at))} · 下次 ${esc(dateTime(account.usage_next_sync_at))}</span><div class="cm-upstream-status-progress"><span><small>当天追平</small><b>${esc(usageState.label)}</b></span><span><small>历史任务</small><b class="${esc(historyState.level)}">${esc(backfill)}</b></span></div>${usageError}${historyError}${historyProgress}`:'<strong>消费同步未开启</strong><span>开启后才会低频读取该上游；页面查询始终只读 Monitor 本地 SQLite。</span>'}</section>
+      <section class="cm-upstream-status-lane"><header><b>上游消费账单</b><span class="cm-upstream-status-chip ${usageState.level}">${usageState.label}</span></header>${account.usage_sync_enabled&&!account.usage_worker_enabled?'<strong>全局灰度闸门已关闭</strong><span>配置已保留，当前不会访问上游；余额同步不受影响。</span>':account.usage_sync_enabled?`<strong>${esc(adapter)} · ${esc(granularity)}</strong><span>当天水位 ${esc(dateTime(account.usage_data_until))}<br>最近成功 ${esc(dateTime(account.usage_last_success_at))} · 下次 ${esc(dateTime(account.usage_next_sync_at))}</span><div class="cm-upstream-status-progress"><span><small>当天追平</small><b>${esc(usageState.label)}</b></span><span><small>历史任务</small><b class="${esc(historyState.level)}">${esc(backfill)}</b></span></div>${usageError}${account.usage_review_progress?`<span>${account.provider==='tencent'?'账单采集':'已入账时段复核'}：${esc(account.usage_review_progress)}</span>`:''}${historyError}${historyProgress}`:'<strong>消费同步未开启</strong><span>开启后才会低频读取该上游；页面查询始终只读 Monitor 本地 SQLite。</span>'}</section>
     </div>`;
   el.hidden=false;
 }
@@ -1713,7 +1732,7 @@ async function saveUpstream(){
   if(!cm.upstreamDomain||!cm.report?.finance?.can_edit)return;
   const provider=$('cmUpstreamProvider').value,baseURL=$('cmUpstreamBaseURL').value.trim();
   if(!baseURL){showUpstreamMessage('请填写站点地址。',true);return}
-  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine';
+  const usageSupported=provider==='newapi'||provider==='sub2api'||provider==='aicodewith'||provider==='tokenforce'||provider==='openox'||provider==='orion'||provider==='volcengine'||provider==='tencent';
   const payload={domain:cm.upstreamDomain.domain,provider,base_url:baseURL,cross_domain_base_url:!!$('cmUpstreamCrossDomain')?.checked,enabled:$('cmUpstreamEnabled').checked,usage_sync_enabled:usageSupported&&$('cmUpstreamUsageEnabled').checked};
   if(provider==='newapi'){
     payload.user_id=Number($('cmUpstreamUserID').value);payload.access_token=$('cmUpstreamAccessToken').value.trim();payload.session_id=$('cmUpstreamSessionID').value.trim();payload.clear_session_id=!!$('cmUpstreamClearSession')?.checked;
@@ -1724,6 +1743,10 @@ async function saveUpstream(){
   }else if(provider==='orion'){
     payload.access_token=$('cmUpstreamOrionKey').value.trim();
     if(!payload.access_token&&cm.upstreamConfig?.provider!=='orion'){showUpstreamMessage('首次连接请填写 Orion 管理密钥（smk_ 开头）。',true);return}
+  }else if(provider==='tencent'){
+    payload.access_key_id=$('cmUpstreamVolcAK').value.trim();payload.secret_access_key=$('cmUpstreamVolcSK').value.trim();
+    if(!!payload.access_key_id!==!!payload.secret_access_key){showUpstreamMessage('SecretId 和 SecretKey 需要一起填写。',true);return}
+    if(!payload.access_key_id&&cm.upstreamConfig?.provider!=='tencent'){showUpstreamMessage('首次连接请填写腾讯云账单只读子账号的 SecretId 和 SecretKey。',true);return}
   }else if(provider==='volcengine'){
     payload.access_key_id=$('cmUpstreamVolcAK').value.trim();payload.secret_access_key=$('cmUpstreamVolcSK').value.trim();
     if(!!payload.access_key_id!==!!payload.secret_access_key){showUpstreamMessage('AccessKey ID 和 Secret Access Key 需要一起填写。',true);return}

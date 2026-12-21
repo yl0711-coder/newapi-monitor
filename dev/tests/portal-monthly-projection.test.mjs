@@ -10,7 +10,7 @@ const html=readFileSync(new URL('../../monitor/portal.html',import.meta.url),'ut
 const ctx=vm.createContext({});
 for(const name of ['esc','fmtNum'])vm.runInContext(html.match(new RegExp(`^const ${name}=.*$`,'m'))[0],ctx);
 vm.runInContext(html.match(/^function fmtLogTime\([^]*?^.*?;}/m)[0],ctx);
-for(const name of ['monthlyMoney','monthlySummaryPrecision','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','monthlyTokens','renderMonthlyMembers','renderMonthlyTokenRows','monthlyCentsOf','monthlyCentsMoney','monthlySubNet','renderMonthlySubscription','renderMonthlyStatement','renderMonthlyList']){
+for(const name of ['billTerms','monthlyMoney','monthlySummaryPrecision','monthlyDisplayUnits','monthlyDisplayCentsMoney','monthlyDisplayResidual','monthlyDisplayNonzero','monthlyNetDisplayResidual','monthlyDisplayNetColumnResidual','monthlyWalletDisplayResidual','monthlyWalletDisplayClosing','monthlyDisplayWallet','monthlyMemberDisplayProjection','monthlyTokens','renderMonthlyMembers','renderMonthlyTokenRows','monthlyCentsOf','monthlyCentsMoney','monthlySubNet','renderMonthlySubscription','renderMonthlyStatement','renderMonthlyList']){
   vm.runInContext(html.match(new RegExp(`^function ${name}\\([^]*?^}`,'m'))[0],ctx);
 }
 const text=markup=>markup.replace(/<[^>]*>/g,'').replace(/&(amp|lt|gt|quot|#39);/g,(_,k)=>({amp:'&',lt:'<',gt:'>',quot:'"','#39':"'"}[k]));
@@ -48,8 +48,8 @@ test('monthly token breakdown keeps same-name IDs and users separate and preserv
 
 test('token money alignment is scoped and overrides legacy last-column styling',()=>{
  const css=html.match(/<style>([^]*?)<\/style>/)[1];
- const old=css.indexOf('#monthlyContent .bill-sheet td:last-child{text-align:left}');
- const fixed=css.indexOf('#monthlyContent .bill-token-member td.money{text-align:right}');
+ const old=css.indexOf(':is(#monthlyContent,#periodContent) .bill-sheet td:last-child{text-align:left}');
+ const fixed=css.indexOf(':is(#monthlyContent,#periodContent) .bill-token-member td.money{text-align:right}');
  assert.ok(old>=0&&fixed>old);
  assert.doesNotMatch(css,/#monthlyContent\s+td\.money\s*\{/);
 });

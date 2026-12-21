@@ -52,7 +52,7 @@ function billSyncNote(domain){
   else if(account.usage_worker_enabled===false)label='消费同步已暂停';
   if(!label){
     if(!usage.available)label='暂无区间消费账单';
-    else if(usage.provisional)label=account.provider==='openox'?'上游估算待结算':account.provider==='volcengine'?'火山账单待结算':'消费待日账单核对';
+    else if(usage.provisional)label=account.provider==='openox'?'上游估算待结算':account.provider==='volcengine'?'火山账单待结算':account.provider==='tencent'?'腾讯云账单待结算':'消费待日账单核对';
     else if(usage.complete!==true)label='区间消费尚未同步完整';
     else if(account.usage_fresh===false)label='消费同步延迟';
     else if(account.usage_fresh!==true)label='消费同步时效待确认';
@@ -93,9 +93,10 @@ function internalCostReasons(usage){
 }
 // The latest hours of a provisional bill may still be in the upstream's
 // settlement or our hourly sync; a wider gap is reported as an issue.
-const provisionalTailHours=2;
+// Tencent Cloud charges an hour up to about six hours later.
+const provisionalTailHours=provider=>provider==='tencent'?8:2;
 function provisionalBillReason(account){
-  return account.provider==='openox'?'OpenOx 含上游估算记录，金额暂定；不会根据单价重建扣款':account.provider==='volcengine'?'火山引擎最近一天的账单仍在出账，金额会随复核更新；结束 24 小时后定稿':'春秋当前日小时金额来自已采集明细，尚待跨日后与日账单总数核对；迟到或修正记录可能更新金额';
+  return account.provider==='openox'?'OpenOx 含上游估算记录，金额暂定；不会根据单价重建扣款':account.provider==='volcengine'?'火山引擎最近一天的账单仍在出账，金额会随复核更新；结束 24 小时后定稿':account.provider==='tencent'?'腾讯云最近 24 小时的账单可能仍有补扣，金额会随复核更新':'春秋当前日小时金额来自已采集明细，尚待跨日后与日账单总数核对；迟到或修正记录可能更新金额';
 }
 // pendingBills lists accounts whose only open item is a still-settling bill.
 function pendingBills(report){
@@ -142,7 +143,7 @@ function issues(report,pending){
           const gap=(usage.expected_hours||0)-(usage.completed_hours||0);
           if(!usage.complete&&(!usage.provisional||gap>0)){
             const coverage=`账单已覆盖 ${usage.completed_hours||0}/${usage.expected_hours||0} 小时，汇总仅含已校验金额`;
-            if(usage.provisional&&gap<=provisionalTailHours)pendingReasons.push(coverage);
+            if(usage.provisional&&gap<=provisionalTailHours(account.provider))pendingReasons.push(coverage);
             else reasons.push(coverage);
           }
           if(!usage.adjusted_cost_available)reasons.push(usage.adjusted_cost_status==='subscription_cost_unallocated'?'OpenOx 用量含订阅抵扣，未完成现金成本分摊，不计入修正成本':usage.adjusted_cost_status==='bucket_boundary_ambiguous'?'充值比例在账单桶中途变化，修正消费无法精确拆分':'缺少对应时段充值比例证据，未计入修正消费汇总');

@@ -201,7 +201,7 @@ func (r *ecsArchiveReplayer) scanEntry(ctx context.Context, reader ecsarchive.Re
 }
 
 func (r *ecsArchiveReplayer) saveScan(ctx context.Context, state ECSLogArchiveScan) error {
-	return r.m.infraAssetWrite(ctx, 3*time.Second, func(tx *gorm.DB) error { return tx.Save(&state).Error })
+	return r.m.ecsLogWrite(ctx, 3*time.Second, func(tx *gorm.DB) error { return tx.Save(&state).Error })
 }
 func (r *ecsArchiveReplayer) scanFailure(ctx context.Context, state ECSLogArchiveScan, code string, now time.Time) error {
 	state.LastFailure, state.LastError = now.Unix(), code

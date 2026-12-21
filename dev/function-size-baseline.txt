@@ -49,7 +49,6 @@ monitor Monitor.buildChannelEconomicsReportMode 418 87
 monitor Monitor.buildChannelManagementReport 400 75
 monitor Monitor.buildFinanceOperatingReport 168 31
 monitor Monitor.buildFinancePeriodComponent 128 23
-monitor Monitor.buildInfraSnapshotContext 203 46
 monitor Monitor.buildModelStatisticsSelectedRead 276 30
 monitor Monitor.buildPortalOverview 136 22
 monitor Monitor.buildStabilityReportWithDetails 391 70
@@ -66,7 +65,6 @@ monitor Monitor.createStoreBackupSet 131 23
 monitor Monitor.decideChannelPricingProposalHandler 193 38
 monitor Monitor.enqueueUsageFactHistoryRepairWithRequest 199 35
 monitor Monitor.ensureUsageFactMembershipAtContext 193 40
-monitor Monitor.evaluateInfraAlerts 124 32
 monitor Monitor.executeUsageFactHistoryBackfill 127 24
 monitor Monitor.executeUsageFactHistoryDiscovery 283 47
 monitor Monitor.executeUsageFactHistoryTail 211 42

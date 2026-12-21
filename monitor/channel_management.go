@@ -99,6 +99,43 @@ const (
 	upstreamUsageIntegrityWindowMismatch = "window_mismatch"
 )
 
+// 仅供倍率编辑器回显，不能用于成本计算。即使统计范围内没有任何业务分组，
+// 也要让管理员看到该物理渠道已经保存的配置。
+type channelEditorRate struct {
+	UpstreamGroupName      string  `json:"upstream_group_name"`
+	UpstreamMultiplier     float64 `json:"upstream_multiplier"`
+	UpstreamDiscountFactor float64 `json:"upstream_discount_factor"`
+	PreviousGroupsOnly     bool    `json:"previous_groups_only,omitempty"`
+	Conflict               bool    `json:"conflict,omitempty"`
+}
+
+func (s channelFinanceSnapshot) editorRate(channelID int) *channelEditorRate {
+	if s.channelCostConflict[channelID] {
+		return &channelEditorRate{Conflict: true}
+	}
+	// 优先使用当前关联分组的一致值，忽略已移除分组遗留的不同值。
+	rate, current := s.channelCanonicalCost[channelID]
+	if !current {
+		// 所有关联分组都已换掉时，仅允许回显唯一一致的旧配置。
+		found := false
+		for _, saved := range s.channelGroupCost[channelID] {
+			if found && !sameChannelFinanceCost(rate, saved) {
+				return &channelEditorRate{Conflict: true}
+			}
+			rate, found = saved, true
+		}
+		if !found {
+			return nil
+		}
+	}
+	return &channelEditorRate{
+		UpstreamGroupName:      strings.TrimSpace(rate.UpstreamGroupName),
+		UpstreamMultiplier:     rate.Multiplier,
+		UpstreamDiscountFactor: normalizedUpstreamDiscountFactor(rate.DiscountFactor),
+		PreviousGroupsOnly:     !current,
+	}
+}
+
 type ChannelManagementChannel struct {
 	ID               int                      `json:"id"`
 	Name             string                   `json:"name"`
@@ -107,6 +144,7 @@ type ChannelManagementChannel struct {
 	Status           int                      `json:"status"`
 	Current          bool                     `json:"current"`
 	ConfiguredGroups []string                 `json:"configured_groups"`
+	SavedRate        *channelEditorRate       `json:"saved_rate,omitempty"`
 	ModelCount       int                      `json:"model_count"`
 	Stability        *float64                 `json:"stability"`
 	StabilityBasis   string                   `json:"stability_basis,omitempty"`
@@ -828,7 +866,51 @@ func projectUpstreamUsageBuckets(rows []ChannelUpstreamUsageHour, scope stabilit
 	return result, nil
 }
 
-func (m *Monitor) buildChannelManagementReport(ctx context.Context, scope stabilityScope, now int64) (*ChannelManagementReport, error) {
+func managementVendors(domain *channelDomainBuild, finance channelFinanceSnapshot, canEdit bool) []ChannelManagementVendor {
+	vendors := make([]ChannelManagementVendor, 0, len(domain.Vendors))
+	for _, vendor := range domain.Vendors {
+		sort.Slice(vendor.Channels, func(i, j int) bool {
+			leftRank, rightRank := channelManagementStatusRank(vendor.Channels[i]), channelManagementStatusRank(vendor.Channels[j])
+			if leftRank != rightRank {
+				return leftRank < rightRank
+			}
+			if usageAggLess(vendor.Channels[i].Usage, vendor.Channels[j].Usage) {
+				return true
+			}
+			if usageAggLess(vendor.Channels[j].Usage, vendor.Channels[i].Usage) {
+				return false
+			}
+			return vendor.Channels[i].ID < vendor.Channels[j].ID
+		})
+		outChannels := make([]ChannelManagementChannel, 0, len(vendor.Channels))
+		for _, ch := range vendor.Channels {
+			var savedRate *channelEditorRate
+			if canEdit && ch.Current {
+				savedRate = finance.editorRate(ch.ID)
+			}
+			outChannels = append(outChannels, ChannelManagementChannel{
+				ID: ch.ID, Name: ch.Name, Host: ch.BaseHost, Vendor: ch.Vendor, Status: ch.Status, Current: ch.Current,
+				ConfiguredGroups: ch.ConfiguredGroups, ModelCount: ch.ModelCount, SavedRate: savedRate,
+				Stability: ch.Usage.stability(), StabilityBasis: ch.Usage.stabilityBasis(), Usage: ch.Usage.metrics(), Groups: managementGroups(ch.Groups, ch.ConfiguredGroups, ch.BaseDomain, ch.ID, finance),
+			})
+		}
+		vendors = append(vendors, ChannelManagementVendor{Name: vendor.Name, Usage: vendor.Usage.metrics(), Channels: outChannels})
+	}
+	sort.Slice(vendors, func(i, j int) bool {
+		a := domain.Vendors[vendors[i].Name].Usage
+		b := domain.Vendors[vendors[j].Name].Usage
+		if usageAggLess(a, b) {
+			return true
+		}
+		if usageAggLess(b, a) {
+			return false
+		}
+		return vendors[i].Name < vendors[j].Name
+	})
+	return vendors
+}
+
+func (m *Monitor) buildChannelManagementReport(ctx context.Context, scope stabilityScope, now int64, canEdit bool) (*ChannelManagementReport, error) {
 	scope = channelFinalizedScope(scope, now)
 	if scope.FromTs >= scope.ToTs {
 		return nil, fmt.Errorf("所选范围尚无可定稿的完整小时，请稍后查询或选择更早的区间")
@@ -1084,42 +1166,7 @@ func (m *Monitor) buildChannelManagementReport(ctx context.Context, scope stabil
 
 	responseDomains := make([]ChannelManagementDomain, 0, len(domains))
 	for _, domain := range domains {
-		vendors := make([]ChannelManagementVendor, 0, len(domain.Vendors))
-		for _, vendor := range domain.Vendors {
-			sort.Slice(vendor.Channels, func(i, j int) bool {
-				leftRank, rightRank := channelManagementStatusRank(vendor.Channels[i]), channelManagementStatusRank(vendor.Channels[j])
-				if leftRank != rightRank {
-					return leftRank < rightRank
-				}
-				if usageAggLess(vendor.Channels[i].Usage, vendor.Channels[j].Usage) {
-					return true
-				}
-				if usageAggLess(vendor.Channels[j].Usage, vendor.Channels[i].Usage) {
-					return false
-				}
-				return vendor.Channels[i].ID < vendor.Channels[j].ID
-			})
-			outChannels := make([]ChannelManagementChannel, 0, len(vendor.Channels))
-			for _, ch := range vendor.Channels {
-				outChannels = append(outChannels, ChannelManagementChannel{
-					ID: ch.ID, Name: ch.Name, Host: ch.BaseHost, Vendor: ch.Vendor, Status: ch.Status, Current: ch.Current,
-					ConfiguredGroups: ch.ConfiguredGroups, ModelCount: ch.ModelCount,
-					Stability: ch.Usage.stability(), StabilityBasis: ch.Usage.stabilityBasis(), Usage: ch.Usage.metrics(), Groups: managementGroups(ch.Groups, ch.ConfiguredGroups, ch.BaseDomain, ch.ID, finance),
-				})
-			}
-			vendors = append(vendors, ChannelManagementVendor{Name: vendor.Name, Usage: vendor.Usage.metrics(), Channels: outChannels})
-		}
-		sort.Slice(vendors, func(i, j int) bool {
-			a := domain.Vendors[vendors[i].Name].Usage
-			b := domain.Vendors[vendors[j].Name].Usage
-			if usageAggLess(a, b) {
-				return true
-			}
-			if usageAggLess(b, a) {
-				return false
-			}
-			return vendors[i].Name < vendors[j].Name
-		})
+		vendors := managementVendors(domain, finance, canEdit)
 		upstream := upstreamAccounts[domain.Domain]
 		if assessment, ok := assessments[domain.Domain]; ok {
 			upstream.Assessment = &assessment
@@ -1300,12 +1347,13 @@ func (m *Monitor) serveChannelManagementReport(c *gin.Context) {
 	scope.Group, scope.Model, scope.Vendor, scope.ChannelID = "", "", "", 0
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 6*time.Second)
 	defer cancel()
-	report, err := m.buildChannelManagementReport(ctx, scope, time.Now().Unix())
+	canEdit := c.GetInt("urole") >= roleRoot
+	report, err := m.buildChannelManagementReport(ctx, scope, time.Now().Unix(), canEdit)
 	if err != nil {
 		writeStabilityReadError(c, err)
 		return
 	}
-	report.Finance.CanEdit = c.GetInt("urole") >= roleRoot
+	report.Finance.CanEdit = canEdit
 	report.CostClosure = ChannelCostClosureCapability{
 		Enabled: m.cfg.ChannelCostClosureEnabled,
 		Domains: append([]string(nil), m.cfg.ChannelCostClosureDomains...),

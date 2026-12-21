@@ -1,4 +1,4 @@
-/* Read-only ECS log status. Resource controls remain in infra_assets.js. */
+/* Read-only ECS log status on the sync dashboard. */
 (() => {
   'use strict';
   const TIMEOUT_MS = 10000;
@@ -88,7 +88,7 @@
     root().querySelectorAll('select[data-select], button[data-page]').forEach(el=>{el.disabled=true;});
     try {
       const query = new URLSearchParams({service:chosen.service,phase:chosen.phase,page:String(chosen.page)});
-      const response = await fetch('/infra/ecs-log-sources?'+query, {headers:{Accept:'application/json'},cache:'no-store',signal:request.signal});
+      const response = await fetch('/sync/ecs-log-sources?'+query, {headers:{Accept:'application/json'},cache:'no-store',signal:request.signal});
       if (current !== sequence) return;
       if (response.status === 401) {location.href='/login';return;}
       const data = await response.json();

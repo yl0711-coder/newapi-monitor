@@ -1,6 +1,6 @@
 /* Monitor 管理端框架与稳定性报表。
  * 选择器全部限制在 monitor-shell / stability-page 下，避免改写 Usage Portal，
- * 也避免改变用户用量、模型监控、服务端监控内部组件的既有样式。 */
+ * 也避免改变用户用量、模型监控内部组件的既有样式。 */
 
 body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:hidden}
 .monitor-shell{width:100%;min-height:100vh;display:grid;grid-template-columns:212px minmax(0,1fr);background:var(--bg);transition:grid-template-columns .18s ease}
@@ -54,7 +54,6 @@ body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:
 .monitor-table-scroll>table{width:100%}
 .monitor-table-scroll th{white-space:nowrap}
 .monitor-table-model>table{min-width:1120px}
-.monitor-table-server>table{min-width:1180px}
 .monitor-table-admin>table{min-width:980px}
 .monitor-table-medium>table{min-width:720px}
 .monitor-table-scroll::-webkit-scrollbar{height:9px}.monitor-table-scroll::-webkit-scrollbar-thumb{background:rgb(var(--crg-394155));border-radius:999px;border:2px solid rgb(var(--crb-171b26))}.monitor-table-scroll::-webkit-scrollbar-track{background:rgb(var(--crg-171b26))}
@@ -378,6 +377,8 @@ body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:
 .cm-finance-domain-channel input:focus{border-color:rgb(var(--crb-786dff));box-shadow:0 0 0 2px rgb(var(--cra-786dff) / calc(.08 * var(--cr-af)))}
 .cm-finance-upstream-group input{font-size:14px}
 .cm-finance-channel-warning{display:block!important;margin-top:8px;color:rgb(var(--cr-e6ad4f))!important}
+.cm-finance-domain-channel .cm-rate-reapply{display:flex;gap:6px;align-items:center;margin-top:6px;cursor:pointer}
+.cm-finance-domain-channel .cm-rate-reapply input{width:15px;height:15px;margin:0;padding:0}
 .cm-finance-domain-channel .cm-no-groups{color:rgb(var(--cr-8793a7));font-size:13px}
 .cm-token-open{margin-top:7px;padding:3px 0;border:0;background:none;color:rgb(var(--cr-aaa4ff));font-size:12px;cursor:pointer}
 .cm-token-panel{grid-column:1/-1;padding:14px;border:1px solid rgb(var(--crb-354056));border-radius:9px;background:rgb(var(--crg-191f2c));min-width:0}

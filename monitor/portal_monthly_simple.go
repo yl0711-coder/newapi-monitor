@@ -99,6 +99,8 @@ type SimpleMonthlyGeneration struct {
 	maxAttempts   int
 	settle        time.Duration // gap between the two snapshot reads
 	onDemand      *simpleOnDemand
+	periods       *periodBills // day/week/quarter/half-year/year bills; nil in on-demand mode
+	readMu        sync.Mutex   // one bill reads the replica at a time
 
 	// Registration time of an account never changes, so it is read from the
 	// replica once and kept: customer clicks and calendar reads then answer
@@ -186,7 +188,7 @@ func (m *Monitor) NewSimpleMonthlyGeneration() (*SimpleMonthlyGeneration, error)
 	if m == nil || m.storeDB == nil || m.usageFactsDB == nil || m.prodDB == nil || !m.cfg.PortalMonthlyStatementEnabled {
 		return nil, errors.New("simple monthly generation requires the NewAPI read connection, usage facts and enabled monthly statements")
 	}
-	if err := m.storeDB.AutoMigrate(&PortalMonthlySimpleJob{}, &PortalMonthlySimpleBoundary{}, &PortalMonthlySimpleAudit{}, &PortalMonthlySimpleSubscription{}); err != nil {
+	if err := m.storeDB.AutoMigrate(&PortalMonthlySimpleJob{}, &PortalMonthlySimpleBoundary{}, &PortalMonthlySimpleAudit{}, &PortalMonthlySimpleSubscription{}, &PortalPeriodBill{}); err != nil {
 		return nil, err
 	}
 	g := newSimpleMonthlyGeneration(m, newSimpleReplicaSource(m.prodDB), simpleLocalFacts{db: m.usageFactsDB})
@@ -204,6 +206,8 @@ func newSimpleMonthlyGeneration(m *Monitor, src simpleBillSource, facts simpleFa
 		plans: map[int64]simplePlan{}, subOverrides: map[int64]simplePlan{}}
 	if m.cfg.LogChainOnDemandOnly {
 		g.onDemand = &simpleOnDemand{jobs: map[int64]simpleOnDemandJob{}}
+	} else {
+		g.periods = newPeriodBills()
 	}
 	return g
 }
@@ -450,6 +454,7 @@ func (g *SimpleMonthlyGeneration) Start(ctx context.Context) error {
 	g.requeueHeld(ctx)
 	g.m.goGuarded("monthly_bill_warm_registrations", func() { g.warmRegistrations(ctx) })
 	g.m.goSupervised(ctx, "monthly_bill_generation", g.loop)
+	g.m.goSupervised(ctx, "period_bill_generation", g.periodLoop)
 	return nil
 }
 
@@ -505,6 +510,8 @@ func (g *SimpleMonthlyGeneration) runOne(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
 	runCtx, cancel := context.WithTimeout(ctx, simpleJobTimeout)
 	started := time.Now()
 	err := g.generate(runCtx, job)
@@ -685,9 +692,15 @@ func (g *SimpleMonthlyGeneration) generate(ctx context.Context, job PortalMonthl
 		frozen[simpleBoundaryKey{b.UserID, b.Month}] = simpleFrozen{Raw: b.Raw, Cents: b.Cents}
 	}
 	ref := fmt.Sprintf("newapi-replica-snapshot@%d;usage-daily-facts<%d", snap.CapturedAt, tailFrom)
-	out, err := simpleBuildOrgMonth(simpleOrgInput{GroupID: job.GroupID, Month: job.Month, Members: ids, Snapshot: snap, Days: days,
+	in := simpleOrgInput{GroupID: job.GroupID, Month: job.Month, Members: ids, Snapshot: snap, Days: days,
 		SourceFloor: floors, Frozen: frozen, ResidualLimit: g.residualLimit, Now: g.now(), SourceRef: ref,
-		Plans: g.plans, SubOverrides: g.subOverrides})
+		Plans: g.plans, SubOverrides: g.subOverrides}
+	var out simpleOrgOutput
+	if job.Month >= periodLedgerStart {
+		out, err = g.ledgerMonth(ctx, in)
+	} else {
+		out, err = simpleBuildOrgMonth(in)
+	}
 	if err != nil {
 		return err
 	}

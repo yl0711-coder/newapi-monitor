@@ -309,10 +309,13 @@
 .bill-sheet .bill-total td{background:white;font-weight:400}.bill-sheet .bill-metrics td{text-align:center;font-size:18px;font-weight:600;color:#204f78;padding:19px 14px}
 .bill-sheet .bill-balance td{background:white;color:#204f78;font-weight:600;padding:15px}.bill-sheet .bill-balance td:last-child{text-align:right;font-size:18px}
 .bill-member-sheet{min-width:1120px;margin-top:18px}.bill-member-sheet td:first-child{overflow-wrap:anywhere}.bill-member-sheet .money{white-space:nowrap}.bill-member-sheet small{display:block;color:#576779}.bill-note{color:var(--muted);font-size:13px;margin:8px 0}
-#monthlyContent .bill-sheet td:last-child{text-align:left}#monthlyContent .bill-sheet .bill-title{text-align:center}#monthlyContent .bill-sheet .bill-section{text-align:left}#monthlyContent .bill-sheet .bill-columns th,#monthlyContent .bill-sheet .bill-metrics td{text-align:center}#monthlyContent .bill-sheet .bill-balance td:last-child{text-align:right}
-#monthlyContent .bill-member-sheet td.money{text-align:right}
-#monthlyContent .bill-token-member td.money{text-align:right}
-@media(max-width:600px){#monthlyContent{padding:12px!important}.bill-sheet th,.bill-sheet td{padding:9px 11px}}
+:is(#monthlyContent,#periodContent) .bill-sheet td:last-child{text-align:left}:is(#monthlyContent,#periodContent) .bill-sheet .bill-title{text-align:center}:is(#monthlyContent,#periodContent) .bill-sheet .bill-section{text-align:left}:is(#monthlyContent,#periodContent) .bill-sheet .bill-columns th,:is(#monthlyContent,#periodContent) .bill-sheet .bill-metrics td{text-align:center}:is(#monthlyContent,#periodContent) .bill-sheet .bill-balance td:last-child{text-align:right}
+:is(#monthlyContent,#periodContent) .bill-member-sheet td.money{text-align:right}
+:is(#monthlyContent,#periodContent) .bill-token-member td.money{text-align:right}
+#periodDay{border:1px solid var(--border);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;background:var(--surface);color:var(--text)}
+.bill-list td,.bill-list th{white-space:nowrap}.bill-list .num{text-align:right;font-variant-numeric:tabular-nums}.bill-list .bill-state{padding-left:32px}.bill-actions{display:inline-flex;gap:8px;align-items:center}
+@media(max-width:600px){.bill-list,.bill-list tbody{display:block}.bill-list thead{display:none}.bill-list tr{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:12px 0;border-bottom:1px solid var(--border)}.bill-list tr:last-child{border-bottom:0}.bill-list td,.bill-list .num,.bill-list .bill-state{display:block;padding:0;border:0;text-align:left;white-space:normal}.bill-list .bill-label{font-weight:600;order:-2}.bill-list .bill-state{order:-1;text-align:right}.bill-list td[data-label]:not(.bill-state){grid-column:1}.bill-list td[data-label]:not(.bill-state)::before{content:attr(data-label) " ";color:var(--muted);font-size:12px}.bill-list .bill-act{grid-column:2;grid-row:2/span 3;align-self:center}}
+@media(max-width:600px){.bill-type-suffix{display:none}:is(#monthlyContent,#periodContent){padding:12px!important}.bill-sheet th,.bill-sheet td{padding:9px 11px}}
 </style>
 </head>
 <body>
@@ -1250,21 +1253,24 @@ function monthlyMemberDisplayProjection(d){
   });
   return {correction,rounding,rows,totals,residuals};
 }
+// Wording of a bill: monthly bills say 月初/月末/本月, other periods 期初/期末/本期.
+function billTerms(d){return d?.period?{open:'期初',close:'期末',now:'本期',title:({day:'日',week:'周',quarter:'季度',half:'半年',year:'年度'})[d.period.split(':')[0]]||''}:{open:'月初',close:'月末',now:'本月',title:'月度'};}
 function renderMonthlyMembers(d){
+  const w=billTerms(d);
   if(![1,2].includes(d.member_details_version)||!Array.isArray(d.members)||!d.members.length)return '';
   const {correction,rounding,rows,totals,residuals}=monthlyMemberDisplayProjection(d),cols=7+Number(correction)+Number(rounding);
-  const tokenDetails=d.token_details_version===1?`<h3>用户与令牌消费明细</h3>${d.members.map((m,i)=>`<details class="bill-token-member" data-monthly-token-member="${i}" data-token-loaded="1" open><summary>${esc(m.username||'—')} · ID ${esc(m.user_id)} · 总消费 ${monthlyMoney(m.consumption?.amount)}</summary><div class="bill-token-body">${renderMonthlyTokenRows(m)}</div></details>`).join('')}<p class="bill-note">按令牌 ID 区分，名称为本期留存名称；改名或同名不会合并不同 ID。历史未记录令牌的消费单独列示，计入用户合计。仅展示消费归属，不展示令牌密钥。</p>`:'';
+  const tokenDetails=d.token_details_version===1?`<h3>用户与令牌消费明细</h3>${d.members.map((m,i)=>`<details class="bill-token-member" data-monthly-token-member="${i}" data-token-loaded="1" open><summary>${esc(m.username||'—')} · ID ${esc(m.user_id)} · 总消费 ${monthlyMoney(m.consumption?.amount)}</summary><div class="bill-token-body">${renderMonthlyTokenRows(m,w)}</div></details>`).join('')}<p class="bill-note">按令牌 ID 区分，名称为本期留存名称；改名或同名不会合并不同 ID。历史未记录令牌的消费单独列示，计入用户合计。仅展示消费归属，不展示令牌密钥。</p>`:'';
   const values=a=>a.map(v=>`<td class="money">${monthlyMoney(v)}</td>`).join('');
   const row=(m,i)=>`<tr data-monthly-member="${esc(m.user_id)}"><td>${esc(m.username||'—')}<small>ID ${esc(m.user_id)}</small></td>${values(rows[i])}</tr>`;
   const footer=d.members.length>1&&totals.every(v=>monthlyDisplayUnits(v)!==null)&&residuals.every(v=>v!==null)?`${residuals.some(monthlyDisplayNonzero)?'<tr data-monthly-member-rounding><td>分项舍入尾差</td>'+values(residuals)+'</tr>':''}<tr class="bill-total" data-monthly-member-total><td>组织合计</td>${values(totals)}</tr>`:'';
-  return `<div class="bill-scroll"><table class="bill-sheet bill-member-sheet"><colgroup><col style="width:22%">${'<col>'.repeat(cols-1)}</colgroup><thead><tr><th colspan="${cols}" class="bill-section">账号收支明细</th></tr><tr class="bill-columns"><th>账号</th><th>月初余额（元）</th><th>到账（含赠送）（元）</th><th>余额扣减（元）</th><th>消费（元）</th><th>退款（元）</th>${correction?'<th>余额校正（元）</th>':''}<th>月末余额（元）</th></tr></thead><tbody>${d.members.map(row).join('')}${footer}</tbody></table></div><p class="bill-note">各账号独立核算：月初余额 + 到账 + 余额扣减 − 消费 + 退款${correction?' + 余额校正':''} = 月末余额。${correction?'余额校正为独立列示的账户余额核对调整，不计入充值或消费。':''}</p>${tokenDetails}`;
+  return `<div class="bill-scroll"><table class="bill-sheet bill-member-sheet"><colgroup><col style="width:22%">${'<col>'.repeat(cols-1)}</colgroup><thead><tr><th colspan="${cols}" class="bill-section">账号收支明细</th></tr><tr class="bill-columns"><th>账号</th><th>${w.open}余额（元）</th><th>到账（含赠送）（元）</th><th>余额扣减（元）</th><th>消费（元）</th><th>退款（元）</th>${correction?'<th>余额校正（元）</th>':''}<th>${w.close}余额（元）</th></tr></thead><tbody>${d.members.map(row).join('')}${footer}</tbody></table></div><p class="bill-note">各账号独立核算：${w.open}余额 + 到账 + 余额扣减 − 消费 + 退款${correction?' + 余额校正':''} = ${w.close}余额。${correction?'余额校正为独立列示的账户余额核对调整，不计入充值或消费。':''}</p>${tokenDetails}`;
 }
-function renderMonthlyTokenRows(m){
+function renderMonthlyTokenRows(m,w){
   const tokens=m.token_consumption||[],residuals=['amount','refund','net'].map(k=>monthlyDisplayResidual(m.consumption?.[k],tokens.map(r=>[r[k]])));
   const netTail=[m.consumption,...tokens].some(r=>monthlyDisplayNonzero(monthlyNetDisplayResidual(r)));
   const extra=value=>netTail?'<td class="money">'+monthlyMoney(value)+'</td>':'';
   const tail=residuals.some(monthlyDisplayNonzero)?`<tr data-monthly-token-rounding><td colspan="2">分项舍入尾差</td>${residuals.map(v=>'<td class="money">'+monthlyMoney(v)+'</td>').join('')}${extra(monthlyDisplayNetColumnResidual(residuals))}</tr>`:'';
-  return `<div class="bill-scroll"><table class="bill-sheet"><thead><tr class="bill-columns"><th>令牌名称</th><th>令牌 ID</th><th>消费（元）</th><th>退款（元）</th><th>净消费（元）</th>${netTail?'<th>净额舍入尾差（元）</th>':''}</tr></thead><tbody>${tokens.map(r=>`<tr data-monthly-token-user="${esc(m.user_id)}" data-monthly-token="${esc(r.token_id)}"><td>${esc(r.name)}</td><td>${r.token_id===0?'—':esc(r.token_id)}</td><td class="money">${monthlyMoney(r.amount)}</td><td class="money">${monthlyMoney(r.refund)}</td><td class="money">${monthlyMoney(r.net)}</td>${extra(monthlyNetDisplayResidual(r))}</tr>`).join('')||'<tr><td colspan="'+(netTail?6:5)+'">本月无令牌消费或退款记录</td></tr>'}${tail}<tr class="bill-total"><td colspan="2">用户合计</td><td class="money">${monthlyMoney(m.consumption?.amount)}</td><td class="money">${monthlyMoney(m.consumption?.refund)}</td><td class="money">${monthlyMoney(m.consumption?.net)}</td>${extra(monthlyNetDisplayResidual(m.consumption))}</tr></tbody></table></div>`;
+  return `<div class="bill-scroll"><table class="bill-sheet"><thead><tr class="bill-columns"><th>令牌名称</th><th>令牌 ID</th><th>消费（元）</th><th>退款（元）</th><th>净消费（元）</th>${netTail?'<th>净额舍入尾差（元）</th>':''}</tr></thead><tbody>${tokens.map(r=>`<tr data-monthly-token-user="${esc(m.user_id)}" data-monthly-token="${esc(r.token_id)}"><td>${esc(r.name)}</td><td>${r.token_id===0?'—':esc(r.token_id)}</td><td class="money">${monthlyMoney(r.amount)}</td><td class="money">${monthlyMoney(r.refund)}</td><td class="money">${monthlyMoney(r.net)}</td>${extra(monthlyNetDisplayResidual(r))}</tr>`).join('')||'<tr><td colspan="'+(netTail?6:5)+'">'+(w?.now||'本月')+'无令牌消费或退款记录</td></tr>'}${tail}<tr class="bill-total"><td colspan="2">用户合计</td><td class="money">${monthlyMoney(m.consumption?.amount)}</td><td class="money">${monthlyMoney(m.consumption?.refund)}</td><td class="money">${monthlyMoney(m.consumption?.net)}</td>${extra(monthlyNetDisplayResidual(m.consumption))}</tr></tbody></table></div>`;
 }
 function expandMonthlyTokens(event){
   const node=event.target,root=$('monthlyContent');
@@ -1291,12 +1297,13 @@ function renderMonthlySubscription(sub,d){
   if(!sub||sub.version!==1)return '';
   const names=new Map((d.members||[]).map(m=>[m.user_id,m.username||'—']));
   const t=v=>v?esc(fmtLogTime(v)):'—';
-  const orders=(sub.orders||[]).length?`<div class="bill-scroll"><table class="bill-sheet"><thead><tr><th colspan="7" class="bill-section">订阅服务（本月开通）</th></tr><tr class="bill-columns"><th>订阅记录编号</th><th>订阅服务名称</th><th>数量（张）</th><th>金额（元）</th><th>服务开始时间</th><th>服务到期时间</th><th>服务状态</th></tr></thead><tbody>${sub.orders.map(o=>`<tr><td>SUB-${esc(o.user_id)}-${String(o.id).padStart(6,'0')}</td><td>${esc(o.name)}${o.trial?'（试用）':''}</td><td class="center">${esc(o.quantity)}</td><td class="money">${monthlyMoney(monthlyCentsMoney(o.price_cents))}</td><td>${t(o.start)}</td><td>${t(o.end)}</td><td>${o.active?'服务中':'已到期'}</td></tr>`).join('')}</tbody></table></div>`:'';
+  const orders=(sub.orders||[]).length?`<div class="bill-scroll"><table class="bill-sheet"><thead><tr><th colspan="7" class="bill-section">订阅服务（${billTerms(d).now}开通）</th></tr><tr class="bill-columns"><th>订阅记录编号</th><th>订阅服务名称</th><th>数量（张）</th><th>金额（元）</th><th>服务开始时间</th><th>服务到期时间</th><th>服务状态</th></tr></thead><tbody>${sub.orders.map(o=>`<tr><td>SUB-${esc(o.user_id)}-${String(o.id).padStart(6,'0')}</td><td>${esc(o.name)}${o.trial?'（试用）':''}</td><td class="center">${esc(o.quantity)}</td><td class="money">${monthlyMoney(monthlyCentsMoney(o.price_cents))}</td><td>${t(o.start)}</td><td>${t(o.end)}</td><td>${o.active?'服务中':'已到期'}</td></tr>`).join('')}</tbody></table></div>`:'';
   const users=sub.users||[];
   const usage=users.length?`<div class="bill-scroll"><table class="bill-sheet"><thead><tr><th colspan="4" class="bill-section">套餐内消费（由订阅额度支付，不扣余额）</th></tr><tr class="bill-columns"><th>账号</th><th>令牌名称</th><th>令牌 ID</th><th>套餐内消费（元）</th></tr></thead><tbody>${users.flatMap(u=>(u.tokens||[]).map(k=>`<tr><td>${esc(names.get(u.user_id)||'—')}<small>ID ${esc(u.user_id)}</small></td><td>${esc(k.name||'—')}</td><td>${esc(k.token_id)}</td><td class="money">${monthlyMoney(monthlyCentsMoney((k.consume_cents||0)-(k.refund_cents||0)))}</td></tr>`)).join('')}</tbody></table></div>`:'';
   return orders+usage;
 }
 function renderMonthlyStatement(d,sub){
+  const w=billTerms(d);
   const cr=d.credits||{},s=d.consumption,rows=Array.isArray(cr.rows)?cr.rows:[];
   const subNet=monthlySubNet(sub),walletCents=s?monthlyCentsOf(s.amount):null,walletNetCents=s?monthlyCentsOf(s.net):null;
   // Subscription usage is shown net of its own refunds (they return to the
@@ -1309,11 +1316,11 @@ function renderMonthlyStatement(d,sub){
   const balance=monthlyDisplayWallet({opening:d.month_opening_balance,credit_total:cr.known_total,adjustment:cr.adjustment,consumption:s,balance_correction:cr.balance_correction,closing:d.month_end_balance},d.display_balances==null?null:d.display_balances.version===1?(d.display_balances.organization??{}):{});
   const fundingTails=[['recharge',cr.recharge_total,'充值分项舍入尾差'],['gift',cr.gift_total,'赠送分项舍入尾差'],['adjustment',cr.adjustment,'扣减分项舍入尾差']].map(([kind,value,label])=>[label,monthlyDisplayResidual(value,rows.filter(r=>r.kind===kind).map(r=>[r.amount]))]);
   return `<div class="bill-scroll"><table class="bill-sheet"><colgroup><col style="width:8%"><col style="width:22%"><col style="width:16%"><col style="width:20%"><col style="width:18%"><col style="width:16%"></colgroup><tbody>
-    <tr><th class="bill-title" colspan="6">${esc(d.account||'—')} · 月度消费账单</th></tr>
+    <tr><th class="bill-title" colspan="6">${esc(d.account||'—')} · ${w.title}消费账单</th></tr>
     <tr><td colspan="2" class="bill-label">组织名称</td><td colspan="4">${esc(d.account||'—')}</td></tr>
     <tr><td colspan="2" class="bill-label">服务类型</td><td>MaaS 云计算服务</td><td class="bill-label">账单期间（北京时间）</td><td colspan="2">${esc(d.from)} 至 ${esc(d.to)}</td></tr>
-    <tr><th colspan="6" class="bill-section">本月收支汇总</th></tr>
-    ${d.month_opening_balance!=null?total('月初余额（元）',money(d.display_balances==null?d.month_opening_balance:balance?.opening)):''}
+    <tr><th colspan="6" class="bill-section">${w.now}收支汇总</th></tr>
+    ${d.month_opening_balance!=null?total(w.open+'余额（元）',money(d.display_balances==null?d.month_opening_balance:balance?.opening)):''}
     ${total('充值合计',money(cr.recharge_total),cr.recharge_count==null?'待核验':esc(cr.recharge_count)+' 次')}
     ${total('赠送合计',money(cr.gift_total))}
     ${tail('到账汇总舍入尾差（元）',monthlyDisplayResidual(cr.known_total,[[cr.recharge_total],[cr.gift_total]]))}
@@ -1325,10 +1332,10 @@ function renderMonthlyStatement(d,sub){
     ${s&&s.refund!=='0.000000'?total('退款金额（元）',money(s.refund),subNet?'退回余额':'')+tail('净消费舍入尾差（元）',monthlyDisplayResidual(netShown,[[totalShown],[s.refund,-1]]))+total('净消费（元）',money(netShown)):''}
     ${cr.available&&cr.adjustment&&cr.adjustment!=='0.000000'?total('余额扣减调整（元）',money(cr.adjustment)):''}
     ${cr.balance_correction?total('余额校正（元）',money(cr.balance_correction)):''}
-    <tr class="bill-balance"><td colspan="2">月末余额（元）</td><td colspan="4">${balance===null?'待核验':money(balance.closing)}</td></tr>
+    <tr class="bill-balance"><td colspan="2">${w.close}余额（元）</td><td colspan="4">${balance===null?'待核验':money(balance.closing)}</td></tr>
     <tr><th colspan="6" class="bill-section">额度变动记录</th></tr>
     <tr class="bill-columns"><th>序号</th><th>时间（北京时间）</th><th>被操作账号</th><th>金额（元）</th><th>操作类型</th><th>备注</th></tr>
-    ${cr.available?(rows.map((r,i)=>`<tr><td class="center">${i+1}</td><td>${esc(fmtLogTime(r.at))}</td><td>${esc(r.username||'—')}${Number.isSafeInteger(r.user_id)&&r.user_id>0?' · ID '+esc(r.user_id):''}</td><td class="money">${monthlyMoney(r.amount)}</td><td>${esc(r.method||'待核验')}</td><td>${r.kind==='gift'?'赠送额度':''}</td></tr>`).join('')||'<tr><td colspan="6">本月无额度变动</td></tr>'):'<tr><td colspan="6">额度变动记录暂不可用（不代表零充值）</td></tr>'}
+    ${cr.available?(rows.map((r,i)=>`<tr><td class="center">${i+1}</td><td>${esc(fmtLogTime(r.at))}</td><td>${esc(r.username||'—')}${Number.isSafeInteger(r.user_id)&&r.user_id>0?' · ID '+esc(r.user_id):''}</td><td class="money">${monthlyMoney(r.amount)}</td><td>${esc(r.method||'待核验')}</td><td>${r.kind==='gift'?'赠送额度':''}</td></tr>`).join('')||'<tr><td colspan="6">'+w.now+'无额度变动</td></tr>'):'<tr><td colspan="6">额度变动记录暂不可用（不代表零充值）</td></tr>'}
     ${cr.available?fundingTails.filter(([,value])=>monthlyDisplayNonzero(value)).map(([label,value])=>`<tr data-monthly-funding-rounding><td colspan="3">${label}</td><td class="money">${money(value)}</td><td colspan="2">仅显示舍入，不是交易</td></tr>`).join(''):''}
     </tbody></table></div>${renderMonthlySubscription(sub,d)}${renderMonthlyMembers(d)}`;
 }

@@ -88,11 +88,9 @@ func TestSyncStatusPageRendersBothStabilityMigrationsWithCorrectFields(t *testin
 }
 
 func TestSyncStatusPageAllowsHashNavigation(t *testing.T) {
-	// 白名单是完整字面量断言：新增 tab 时必须同步改这里。
-	// 这样既保证 #tab=sync 仍可直达，也能挡住"误删某个 tab 名"的回归。
-	// finance 来自 main；model-statistics/customer-health 来自本地功能，两边只增不减。
-	if !strings.Contains(pageHTML, `/^(sync|model|server|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/`) {
-		t.Fatal("同步状态页必须能由 #tab=sync 直接打开")
+	// 完整校验可直达的标签页，避免误删现有入口或恢复已下线的 server。
+	if !strings.Contains(pageHTML, `/^(sync|model|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/`) {
+		t.Fatal("页面 hash 导航白名单与预期不符，请核对所有标签页（含 sync）")
 	}
 	if !strings.Contains(string(stabilityJS), `sync:{title:'数据同步状态'`) {
 		t.Fatal("同步状态页必须更新统一页面标题")

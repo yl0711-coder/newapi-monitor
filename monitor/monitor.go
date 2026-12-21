@@ -84,6 +84,15 @@ type Monitor struct {
 	// nginxEvidenceDB 是短期、高基数的入口请求证据库。它与主库、用量事实库
 	// 分离；损坏、锁或满盘只会关闭 evidence lane，不影响现有 Monitor 页面。
 	nginxEvidenceDB *gorm.DB
+	// tokenMeterDB holds the high-churn Token metering tables. A file-backed
+	// main store keeps them in a separate SQLite file so their write lock never
+	// delays configuration saves or sampler writes. Nil means the main store.
+	tokenMeterDB *gorm.DB
+	// tokenMeterMigrating is true while rows from the main store are copied.
+	tokenMeterMigrating      atomic.Bool
+	tokenMeterMigrationTotal atomic.Int64
+	tokenMeterMigrationDone  atomic.Int64
+	tokenMeterMigrationRetry atomic.Bool
 	// cloudWatchLogs 是独立、惰性初始化的只读证据 lane。默认关闭且不从
 	// New/Start/现有路由触发；它不复用生产 MySQL 或 Usage 的查询闸门。
 	cloudWatchLogs *cloudWatchLogsRuntime
@@ -250,10 +259,6 @@ type Monitor struct {
 
 	snapMu    sync.Mutex
 	snapCache map[snapshotCacheKey]cachedSnap // 按窗口和视图隔离缓存
-	// 基础设施最新快照与容量时序都会在本地 SQLite 上执行聚合。生产容器的
-	// /tmp 只有 16 MiB；把这两类管理页重查询串行化，避免并发临时表互相
-	// 挤占空间。它不参与采集/写入，也不改变任何业务或稳定性口径。
-	infraAggregateMu sync.Mutex
 	// 来源映射是版本化半开区间；SQLite 没有可表达“区间不重叠”的唯一约束，
 	// 因此同一进程内的检查+追加必须串行。生产仅一个 source lease 实例可写。
 	channelCostBindingMu sync.Mutex
@@ -551,6 +556,9 @@ func validateMonitorStartupSettings(s Settings) (Settings, []ECSLogPolicy, error
 	if strings.TrimSpace(s.UsageFactsStorePath) == "" && storeUsesFile(s.StorePath) {
 		s.UsageFactsStorePath = filepath.Join(filepath.Dir(s.StorePath), "usage-facts.db")
 	}
+	if strings.TrimSpace(s.TokenMeterStorePath) == "" && storeUsesFile(s.StorePath) {
+		s.TokenMeterStorePath = filepath.Join(filepath.Dir(s.StorePath), tokenMeterStoreFile)
+	}
 	// Preserve the existing validation order and optional-module policies.
 	for _, validate := range []func(Settings) error{
 		validateUsageFactsSettings, validateUpstreamPricingLedgerSettings,
@@ -711,7 +719,7 @@ func validateLocalAuthBypassSettings(s Settings) error {
 	if s.SourceWorkerEnabled || s.SourceLeaseRequired || s.UpstreamSyncEnabled || s.UpstreamUsageSyncEnabled || s.UpstreamPricingLedgerEnabled || s.UpstreamErrorLogSyncEnabled || s.UpstreamFundsSyncEnabled || s.ChannelCostClosureEnabled {
 		return errors.New("本地免登录模式要求关闭来源 worker、来源租约和全部上游同步")
 	}
-	if s.NginxEnabled || s.InfraEnabled || s.CloudWatchLogsEnabled || strings.TrimSpace(s.HeartbeatURL) != "" || !s.AlertsDisabled {
+	if s.NginxEnabled || s.CloudWatchLogsEnabled || strings.TrimSpace(s.HeartbeatURL) != "" || !s.AlertsDisabled {
 		return errors.New("本地免登录模式要求关闭 Nginx/AWS 主动采集、CloudWatch Logs 读取、外部心跳和所有告警")
 	}
 	return nil
@@ -896,9 +904,6 @@ func (m *Monitor) Start(ctx context.Context) {
 	}
 	if m.cfg.NginxEnabled {
 		m.startNginxMaintenance(ctx)
-	}
-	if m.cfg.InfraEnabled {
-		m.goGuarded("infra_start", func() { m.startInfra(ctx) })
 	}
 	m.startCloudWatchPreRoute(ctx)
 	m.startEgressTimeoutWatch(ctx)
@@ -1167,6 +1172,11 @@ func (m *Monitor) Close() {
 				_ = db.Close()
 			}
 		}
+		if m.tokenMeterDB != nil && m.tokenMeterDB != m.storeDB {
+			if db, err := m.tokenMeterDB.DB(); err == nil {
+				_ = db.Close()
+			}
+		}
 		if m.nginxEvidenceDB != nil && m.nginxEvidenceDB != m.storeDB && m.nginxEvidenceDB != m.usageFactsDB {
 			if db, err := m.nginxEvidenceDB.DB(); err == nil {
 				_ = db.Close()
@@ -1214,13 +1224,6 @@ func (m *Monitor) writeCleanShutdownMarkers() {
 func (m *Monitor) shutdownSignal() chan struct{} {
 	m.shutdownInitOnce.Do(func() { m.shutdown = make(chan struct{}) })
 	return m.shutdown
-}
-
-// InfraEnabled 报告服务端监控页是否可读。生产主动采样由
-// MONITOR_INFRA_ENABLED 单独控制；本机可只开放已落盘快照，不因页面验收
-// 而启动 AWS/域名探测。所有采样与告警路径仍只检查 cfg.InfraEnabled。
-func (m *Monitor) InfraEnabled() bool {
-	return m.cfg.InfraEnabled || m.cfg.InfraSnapshotReadOnly
 }
 
 // ---- 页面数据结构 ----

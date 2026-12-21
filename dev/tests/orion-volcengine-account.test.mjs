@@ -60,3 +60,21 @@ test('Volcengine save sends AK/SK together and clears both on failure',async()=>
   const half=await save('volcengine',{cmUpstreamVolcAK:'AKfixture'});
   assert.equal(half.sent,undefined);assert.match(half.messages.join(' '),/一起填写/);
 });
+
+test('Tencent form reuses the key pair fields with its own labels and help',async()=>{
+  const {$,groups}=formContext('tencent');
+  assert.equal(groups.get('.cm-upstream-volcengine')[0].hidden,false);
+  assert.equal(groups.get('.cm-upstream-volcengine-only')[0].hidden,true);
+  assert.equal(groups.get('.cm-upstream-tencent-only')[0].hidden,false);
+  assert.equal($('cmUpstreamVolcAKLabel').textContent,'SecretId');assert.equal($('cmUpstreamVolcSKLabel').textContent,'SecretKey');
+  assert.match($('cmUpstreamUsageLabel').textContent,/腾讯云/);
+  const volc=formContext('volcengine');
+  assert.equal(volc.groups.get('.cm-upstream-tencent-only')[0].hidden,true);
+  assert.equal(volc.$('cmUpstreamVolcAKLabel').textContent,'AccessKey ID');
+  assert.match(page,/<option value="tencent">/);
+  const saved=await save('tencent',{cmUpstreamVolcAK:'AKIDfixture',cmUpstreamVolcSK:'SKfixture'});
+  assert.equal(saved.sent.provider,'tencent');assert.equal(saved.sent.access_key_id,'AKIDfixture');assert.equal(saved.sent.usage_sync_enabled!==undefined,true);
+  assert.equal(saved.$('cmUpstreamVolcSK').value,'');
+  const half=await save('tencent',{cmUpstreamVolcSK:'SKfixture'});
+  assert.equal(half.sent,undefined);assert.match(half.messages.join(' '),/SecretId/);
+});

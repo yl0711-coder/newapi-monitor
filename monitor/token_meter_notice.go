@@ -359,7 +359,7 @@ func stageTokenMeterNotice(tx *gorm.DB, ev TokenMeterEvent, tr tokenMeterNoticeT
 }
 
 func (m *Monitor) stageTokenMeterEvents(ctx context.Context, now int64, enabled bool) error {
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	var events []TokenMeterEvent
 	if err := db.Where("status='dirty'").Order("last_seen_at,event_key").Limit(12).Find(&events).Error; err != nil {
 		return err
@@ -485,7 +485,7 @@ func tokenMeterMailAttemptStatus(err error) (string, string) {
 // Reference cold start alone never enters this lane.
 func (m *Monitor) stageTokenMeterGaps(ctx context.Context, now int64, enabled bool) error {
 	var states []TokenMeterState
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	epoch := strings.TrimSpace(m.cfg.UsageFactsHistorySourceEpoch)
 	if err := db.Where("source_epoch=? AND task IN ?", epoch, []string{"live", "ingest", "assess", "repair"}).Find(&states).Error; err != nil {
 		return err
@@ -572,6 +572,13 @@ func boundedTokenMeterNotices(tx *gorm.DB, condition string, args ...any) *gorm.
 }
 
 func tokenMeterNoticeClaim(tx *gorm.DB, now int64, enabled bool) (TokenMeterNotice, error) {
+	return tokenMeterNoticeClaimWith(tx, tx, now, enabled)
+}
+
+// tokenMeterNoticeClaimWith claims one notice in tx and keeps the attempt
+// budget in the main store's alert log. With separate stores the attempt is
+// recorded before tx commits: a failed commit can only overcount the budget.
+func tokenMeterNoticeClaimWith(tx, main *gorm.DB, now int64, enabled bool) (TokenMeterNotice, error) {
 	var n TokenMeterNotice
 	// If a process died in SMTP, acceptance is unknown. A later owner must
 	// preserve that distinction and reuse the exact same Message-ID.
@@ -592,7 +599,7 @@ func tokenMeterNoticeClaim(tx *gorm.DB, now int64, enabled bool) (TokenMeterNoti
 		return n, q.Error
 	}
 	var attempts int64
-	logs := tx.Model(&AlertLog{}).Where("kind=?", "token_meter_attempt")
+	logs := main.Model(&AlertLog{}).Where("kind=?", "token_meter_attempt")
 	if err := logs.Session(&gorm.Session{}).Where("ts>?", now-86400).Count(&attempts).Error; err != nil || attempts >= tokenMeterDailyAttempts {
 		return n, err
 	}
@@ -615,13 +622,17 @@ func tokenMeterNoticeClaim(tx *gorm.DB, now int64, enabled bool) (TokenMeterNoti
 	}
 	n.Attempts++
 	n.LeaseOwner = owner
-	if err := tx.Create(&AlertLog{Ts: now, Kind: "token_meter_attempt", Target: n.EventKey, Detail: n.ID}).Error; err != nil {
+	if err := main.Create(&AlertLog{Ts: now, Kind: "token_meter_attempt", Target: n.EventKey, Detail: n.ID}).Error; err != nil {
 		return TokenMeterNotice{}, err
 	}
 	return n, nil
 }
 
 func finishTokenMeterNotice(tx *gorm.DB, n TokenMeterNotice, status, reason string, now int64) error {
+	return finishTokenMeterNoticeWith(tx, tx, n, status, reason, now)
+}
+
+func finishTokenMeterNoticeWith(tx, main *gorm.DB, n TokenMeterNotice, status, reason string, now int64) error {
 	patch := map[string]any{"status": status, "last_error": reason, "lease_owner": "", "lease_until": 0}
 	if status == "sent" {
 		patch["sent_at"] = now
@@ -636,7 +647,7 @@ func finishTokenMeterNotice(tx *gorm.DB, n TokenMeterNotice, status, reason stri
 	if q.Error != nil || q.RowsAffected != 1 {
 		return q.Error
 	}
-	return tx.Create(&AlertLog{Ts: now, Kind: "token_meter_" + status, Target: n.EventKey, Detail: n.ID}).Error
+	return main.Create(&AlertLog{Ts: now, Kind: "token_meter_" + status, Target: n.EventKey, Detail: n.ID}).Error
 }
 
 func (m *Monitor) runTokenMeterDelivery(ctx context.Context, now time.Time) error {
@@ -662,11 +673,11 @@ func (m *Monitor) tokenMeterDeliver(ctx context.Context, now time.Time, send fun
 	}
 	var n TokenMeterNotice
 	var ev TokenMeterEvent
-	db := m.storeDB.WithContext(ctx)
+	db := m.tokenMeterStore().WithContext(ctx)
 	err := retryUpstreamLocalStore(ctx, func() error {
 		return db.Transaction(func(tx *gorm.DB) error {
 			var err error
-			n, err = tokenMeterNoticeClaim(tx, ts, enabled)
+			n, err = tokenMeterNoticeClaimWith(tx, m.tokenMeterMainTx(tx), ts, enabled)
 			if err != nil || n.ID == "" {
 				return err
 			}
@@ -688,6 +699,8 @@ func (m *Monitor) tokenMeterDeliver(ctx context.Context, now time.Time, send fun
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	return errors.Join(stageErr, retryUpstreamLocalStore(finishCtx, func() error {
-		return m.storeDB.WithContext(finishCtx).Transaction(func(tx *gorm.DB) error { return finishTokenMeterNotice(tx, n, status, reason, ts) })
+		return m.tokenMeterStore().WithContext(finishCtx).Transaction(func(tx *gorm.DB) error {
+			return finishTokenMeterNoticeWith(tx, m.tokenMeterMainTx(tx), n, status, reason, ts)
+		})
 	}))
 }

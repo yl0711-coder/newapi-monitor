@@ -53,14 +53,15 @@ type syncUpstreamStatus struct {
 }
 
 type syncOverviewResponse struct {
-	Version     int                                        `json:"version"`
-	SnapshotAt  int64                                      `json:"snapshot_at"`
-	Runtime     syncStatusSection[readyStatusResponse]     `json:"runtime"`
-	Usage       syncStatusSection[syncUsageStatus]         `json:"usage"`
-	Stability   syncStatusSection[stabilityHealthResponse] `json:"stability"`
-	Upstream    syncStatusSection[syncUpstreamStatus]      `json:"upstream"`
-	CostClosure syncStatusSection[syncChannelCostStatus]   `json:"cost_closure"`
-	Finance     syncStatusSection[syncFinanceStatus]       `json:"finance"`
+	Version        int                                        `json:"version"`
+	SnapshotAt     int64                                      `json:"snapshot_at"`
+	ECSLogsEnabled bool                                       `json:"ecs_logs_enabled"`
+	Runtime        syncStatusSection[readyStatusResponse]     `json:"runtime"`
+	Usage          syncStatusSection[syncUsageStatus]         `json:"usage"`
+	Stability      syncStatusSection[stabilityHealthResponse] `json:"stability"`
+	Upstream       syncStatusSection[syncUpstreamStatus]      `json:"upstream"`
+	CostClosure    syncStatusSection[syncChannelCostStatus]   `json:"cost_closure"`
+	Finance        syncStatusSection[syncFinanceStatus]       `json:"finance"`
 }
 
 type syncStatusSnapshot struct {
@@ -184,7 +185,8 @@ func (m *Monitor) buildSyncStatusSnapshotWith(ctx context.Context, now time.Time
 	snapshot := &syncStatusSnapshot{
 		Overview: syncOverviewResponse{
 			Version: 1, SnapshotAt: nowUnix,
-			Runtime: syncStatusSection[readyStatusResponse]{Available: true, CheckedAt: nowUnix, Data: ready},
+			ECSLogsEnabled: ecsLogRuntimeEnabled(m.cfg),
+			Runtime:        syncStatusSection[readyStatusResponse]{Available: true, CheckedAt: nowUnix, Data: ready},
 		},
 	}
 

@@ -7,10 +7,10 @@ function fixture(){
   const calls=[],elements=new Map();
   const element=id=>{if(!elements.has(id))elements.set(id,{textContent:'',innerHTML:'',classList:{toggle(){}},insertAdjacentHTML(_,html){this.innerHTML=html+this.innerHTML}});return elements.get(id)};
   const f={confirm:true,response:null};
-  const context=vm.createContext({window:{confirm:()=>f.confirm},document:{addEventListener(){},getElementById:element},URLSearchParams,AbortController,setTimeout,clearTimeout,location:{},
+  const context=vm.createContext({window:{confirm:()=>f.confirm},document:{addEventListener(){},getElementById:element,querySelectorAll:()=>f.rates||[]},URLSearchParams,AbortController,setTimeout,clearTimeout,location:{},
     fetch:async(url,options)=>{calls.push({url,options});return f.response?await f.response(url,options):{ok:true,status:200,json:async()=>f.config}}});
   const js=readFileSync(new URL('../../monitor/channel_management.js',import.meta.url),'utf8'),end=js.lastIndexOf('})();');
-  vm.runInContext(js.slice(0,end)+'\nglobalThis.api={cm,tokenEditors,canonicalTokenInput,tokenEditorAction,tokenEditorHasPending,tokenReadinessText,renderFinanceChannelRows,financeDialogCanLeave,openFinance,openSiteFinance,closeFinance,showFinanceMessage};\n'+js.slice(end),context);
+  vm.runInContext(js.slice(0,end)+'\nglobalThis.api={cm,tokenEditors,canonicalTokenInput,tokenEditorAction,tokenEditorHasPending,tokenReadinessText,renderFinanceChannelRows,saveFinance,financeDialogCanLeave,openFinance,openSiteFinance,closeFinance,showFinanceMessage};\n'+js.slice(end),context);
   f.api=context.api;f.calls=calls;f.element=element;
   f.config={domain:'sub2.example',channel_id:185,provider:'sub2api',account_epoch:'a'.repeat(64),upstream_token_id:'575',revision:1,state:'pending_verification',attribution_verified:false};
   f.api.cm.financeMode='domain';f.api.cm.financeDomain={domain:'sub2.example'};f.api.cm.report={finance:{can_edit:true}};
@@ -115,6 +115,61 @@ test('row renders optional isolated panel and escapes upstream channel labels',(
   const f=fixture();f.api.cm.financeChannels=[{id:185,name:'<img onerror=alert(1)>',current:true,status:1,groups:[],configured_groups:[]}];f.api.renderFinanceChannelRows();
   const html=f.element('cmFinanceDomainChannelRows').innerHTML;
   assert.match(html,/data-cm-token-panel="185" hidden/);assert.match(html,/上游令牌 ID（可选）/);assert.doesNotMatch(html,/<img/);assert.match(html,/data-cm-domain-rate="multiplier"/);
+});
+test('saved channel rate is independent of usage, test-group filtering and prior groups',()=>{
+  const f=fixture();
+  const saved={upstream_group_name:'<up-A>',upstream_multiplier:0.18,upstream_discount_factor:0.8};
+  function render(rate,groups=[]){
+    f.api.cm.financeChannels=[{id:185,current:true,status:1,name:'fixture',groups,saved_rate:rate}];
+    f.api.renderFinanceChannelRows();
+    return f.element('cmFinanceDomainChannelRows').innerHTML;
+  }
+  const old={name:'old',finance:{upstream_configured:true,upstream_group_name:'other',upstream_multiplier:9,upstream_discount_factor:1}};
+  for(const groups of [[],[old]]){
+    const html=render(saved,groups);
+    assert.match(html,/value="&lt;up-A&gt;" data-cm-domain-rate="group-name"/);
+    assert.match(html,/value="0.18" data-cm-domain-rate="multiplier"/);
+    assert.match(html,/value="0.8" data-cm-domain-rate="discount"/);
+    assert.doesNotMatch(html,/data-cm-rate-reapply|<up-A>|value="other"/);
+  }
+  const prior=render({...saved,previous_groups_only:true});
+  assert.match(prior,/当前显示原配置/);
+  assert.match(prior,/data-cm-rate-reapply>/);
+  assert.match(prior,/value="0.18"/);
+  const conflict=render({conflict:true},[old]);
+  assert.match(conflict,/历史配置不一致/);
+  assert.doesNotMatch(conflict,/value="other"|value="9"/);
+  assert.match(render(undefined,[old]),/value="other"/);
+});
+test('editing one rate never reapplies an untouched rate after a group change',async()=>{
+  const f=fixture();
+  f.element('cmFinanceUpPaid').value=f.element('cmFinanceUpCredit').value='1';
+  f.api.cm.financeDomain.finance={version:32};
+  f.response=async()=>({ok:false,status:409,json:async()=>({confirmation_required:true,current_version:32,next_version:33})});
+  f.confirm=false;
+  const reapply={checked:false};
+  function input(id,box){
+    const row={querySelector:s=>s.includes('reapply')?box:s.includes('discount')?{value:'1',defaultValue:'1'}:{value:'up',defaultValue:'up'}};
+    return {dataset:{channelId:String(id)},closest:()=>row,defaultValue:'0.18',value:'0.18'};
+  }
+  f.rates=[input(193,null),input(312,reapply),input(281,null)];
+  f.rates[0].value='0.35';
+  await f.api.saveFinance();
+  const sent=()=>JSON.parse(f.calls.at(-1).options.body).rates.map(r=>r.channel_id);
+  assert.deepEqual(sent(),[193]);
+  f.rates[1].value='0.25';
+  await f.api.saveFinance();
+  assert.equal(f.calls.length,1);
+  assert.match(f.element('cmFinanceMessage').textContent,/#312/);
+  f.rates[1].value='0.18';
+  reapply.checked=true;
+  await f.api.saveFinance();
+  assert.deepEqual(sent(),[193,312]);
+  f.confirm=true;
+  f.api.cm.financeDomain.finance.version=31;
+  await f.api.saveFinance();
+  assert.equal(f.calls.length,3);
+  assert.match(f.element('cmFinanceMessage').textContent,/版本已变更/);
 });
 test('rate submission blocks token actions, dialog close and scope switches',async()=>{
   const f=fixture();await f.api.tokenEditorAction(f.panel,'load');

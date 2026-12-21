@@ -511,7 +511,6 @@ func TestManualStoreBackupIsAsyncSingleFlightAndKeepsStoresReadable(t *testing.T
 	t.Setenv("MONITOR_USAGE_FACTS_HISTORY_SOURCE_EPOCH", "restore-source-epoch-20260817")
 	t.Setenv("MONITOR_UPSTREAM_SYNC_ENABLED", "false")
 	t.Setenv("MONITOR_STABILITY_ENABLED", "false")
-	t.Setenv("MONITOR_INFRA_ENABLED", "false")
 	restoreSettings := LoadSettings()
 	// Restore onto a new volume follows the normal offline migration gate.
 	// Pin the actual restored pair and certify both closed files before boot.

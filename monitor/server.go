@@ -6,14 +6,12 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 
 	"github.com/yl0711-coder/newapi-monitor/monitor/public"
 )
@@ -22,9 +20,6 @@ import (
 
 //go:embed page.html
 var pageHTML string
-
-//go:embed infra_assets.js
-var infraAssetsJS string
 
 //go:embed ecs_log_sources.js
 var ecsLogSourcesJS string
@@ -385,10 +380,6 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		c.Data(http.StatusOK, "text/css; charset=utf-8", incidentCSS)
 	})
 	r.GET("/api/brand", m.brandHandler) // 公开:站点名,供前端设置页面标题
-	r.GET("/infra-assets.js", func(c *gin.Context) {
-		c.Header("Cache-Control", "no-cache")
-		c.Data(http.StatusOK, "application/javascript; charset=utf-8", []byte(infraAssetsJS))
-	})
 	r.GET("/ecs-log-sources.js", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache")
 		c.Data(http.StatusOK, "application/javascript; charset=utf-8", []byte(ecsLogSourcesJS))
@@ -398,7 +389,6 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	r.POST("/internal/ecs/v1/register", m.registerECSLogHTTP)
 	r.POST("/internal/ecs/v1/ingest/:lane", m.ingestECSLogHTTP)
 	r.POST("/internal/ecs/v1/heartbeat/:lane", m.heartbeatECSLogHTTP)
-	r.POST("/internal/host", m.ingestHost)                       // 机器对机器:接收各节点主机 agent 推送的 OS 内存/磁盘(token 鉴权)
 	r.POST("/internal/nginx", m.ingestNginx)                     // 机器对机器:接收已脱敏的 Nginx 分钟聚合(token 鉴权,默认关闭)
 	r.POST("/internal/nginx-errors", m.ingestNginxErrors)        // 机器对机器:error.log 节点侧分类分钟计数，不接收原文
 	r.POST("/internal/nginx-evidence/v1", m.ingestNginxEvidence) // 机器对机器:独立请求证据 lane，默认关闭
@@ -472,10 +462,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		view.POST("/logchain/investigations", noStoreSensitive, m.serveCreateLogChainInvestigation)
 		view.GET("/logchain/investigations/:id", noStoreSensitive, m.serveGetLogChainInvestigation)
 		view.POST("/logchain/investigations/:id/cancel", noStoreSensitive, m.serveCancelLogChainInvestigation)
-		view.GET("/infra", m.serveInfra) // 服务端健康监控(实例/DB/LB)快照
-		view.GET("/infra/assets", noStoreSensitive, m.serveInfraAssets)
-		view.GET("/infra/ecs-log-sources", noStoreSensitive, m.serveECSLogSources)
-		view.GET("/infra/series", m.serveInfraSeries)                                        // 按需取某资源某些指标的近 N 小时序列(展开图用)
+		view.GET("/sync/ecs-log-sources", noStoreSensitive, m.serveECSLogSources)
 		view.GET("/capacity/report", m.serveCapacityReport)                                  // 容量规划:只读 Monitor 本地三类脱敏事实
 		view.GET("/group-governance/report", noStoreSensitive, m.serveGroupGovernanceReport) // 分组治理:只读本地快照
 		view.GET("/group-governance/users", noStoreSensitive, m.serveGroupGovernanceUsers)   // 分组实际关联用户，本地分页
@@ -495,7 +482,6 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	}
 
 	// 仅超级管理员:报警配置(看 + 改)
-	r.POST("/infra/assets/action", m.requireRole(roleRoot), m.serveInfraAssetAction)
 	root := r.Group("/alert", m.requireRole(roleRoot))
 	{
 		root.GET("", func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(alertPageHTML)) })
@@ -794,230 +780,6 @@ func validIngestBatchID(id string) bool {
 		return false
 	}
 	return true
-}
-
-// serveInfra 返回服务端健康监控(实例/DB/LB)快照;未启用则 enabled:false。
-func (m *Monitor) serveInfra(c *gin.Context) {
-	if !m.InfraEnabled() {
-		c.JSON(http.StatusOK, gin.H{"enabled": false})
-		return
-	}
-	snap, err := m.computeInfraSnapshotContext(c.Request.Context(), time.Now().Unix())
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"enabled": true, "error": "基础设施本地数据读取失败或超时，请稍后重试"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"enabled": true, "snapshot": snap})
-}
-
-// serveInfraSeries 按需返回某资源(resource)若干指标(metrics 逗号分隔)近 N 小时(hours,默认6,封顶24)的时序。
-// 展开实例/切换指标组时前端才拉,避免快照一次性塞满所有图。结果:{series:{metric:[{ts,value}]}}。
-const maxInfraSeriesMetrics = 8
-
-func (m *Monitor) serveInfraSeries(c *gin.Context) {
-	if !m.InfraEnabled() {
-		c.JSON(http.StatusOK, gin.H{"enabled": false})
-		return
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), infraReadTimeout)
-	defer cancel()
-	resource := strings.TrimSpace(c.Query("resource"))
-	if resource == "" || len(resource) > 253 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "resource required"})
-		return
-	}
-	if m.infraExcluded(resource) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "resource is not monitored"})
-		return
-	}
-	delegated, err := m.delegatedManagedAWSResource(ctx, resource)
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "resource registry unavailable"})
-		return
-	}
-	if delegated {
-		c.JSON(http.StatusGone, gin.H{"error": "managed AWS resource metrics are delegated to CloudWatch", "managed_aws": m.managedAWSInfraView()})
-		return
-	}
-	assets, incarnations, registryErr := m.infraAssetProjectionContext(ctx)
-	if registryErr != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "resource registry unavailable"})
-		return
-	}
-	asset, managed := assets[resource]
-	if !visibleInfraAsset(asset, managed) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "resource is archived or removed"})
-		return
-	}
-	hours := 6
-	if v, err := strconv.Atoi(c.Query("hours")); err == nil && v > 0 {
-		hours = v
-	}
-	if hours > 24 {
-		hours = 24
-	}
-	since := time.Now().Unix() - int64(hours)*3600
-	if incarnations[resource] > 1 {
-		since = max(since, infraGenerationStart(asset.FirstSeen))
-	}
-	requested := make([]string, 0, maxInfraSeriesMetrics)
-	for _, met := range strings.Split(c.Query("metrics"), ",") {
-		met = strings.TrimSpace(met)
-		if met == "" {
-			continue
-		}
-		if !validInfraSeriesMetric(met) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid metric"})
-			return
-		}
-		requested = append(requested, met)
-		if len(requested) > maxInfraSeriesMetrics {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "too many metrics"})
-			return
-		}
-	}
-	series := map[string][]InfraPoint{}
-	for _, met := range requested {
-		points, err := m.storeInfraSeriesContext(ctx, resource, met, since)
-		if err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "基础设施趋势读取失败或超时，请稍后重试"})
-			return
-		}
-		series[met] = points
-	}
-	c.JSON(http.StatusOK, gin.H{"enabled": true, "series": series})
-}
-
-func validInfraSeriesMetric(metric string) bool {
-	switch metric {
-	case "cpu", "status_failed", "net_out_kb", "net_in_kb", "burst",
-		"connections", "free_storage_gb", "disk_queue", "free_mem_mb", "swap_mb",
-		"mem_total_mb", "disk_total_gb", "healthy", "unhealthy", "err_5xx", "resp_ms",
-		"available", "desired", "running", "pending", "containers_total", "containers_up",
-		"unhealthy_containers", "health_checked", "mem_used_mb", "disk_used_gb", "restart_count",
-		"mem_avail_mb", "disk_used_pct", "load1", "load5", "load15":
-		return true
-	}
-	return false
-}
-
-// ingestHost 接收各节点主机 agent 推来的 OS 指标(内存/磁盘/load),写 infra_samples(rtype=host)。
-// 复用 MONITOR_INGEST_TOKEN 鉴权;未配置则接口关闭(503)。只接非敏感数值和
-// 显式白名单内的容器 name/state/health/restart_count，不含密钥、配置或业务数据。
-type hostContainerInput struct {
-	Name         string `json:"name"`
-	State        string `json:"state"`
-	Health       string `json:"health"`
-	RestartCount int    `json:"restart_count"`
-}
-
-func (m *Monitor) ingestHost(c *gin.Context) {
-	if !m.checkIngest(c) {
-		return
-	}
-	// 指标用指针:agent 某项采集失败会省略该字段,这里就不写——避免「缺失=0」被算成异常(如可用 0=已用 100%)。
-	var in struct {
-		Node            string   `json:"node"`
-		MemTotalMB      *float64 `json:"mem_total_mb"`
-		MemAvailMB      *float64 `json:"mem_avail_mb"`
-		SwapUsedMB      *float64 `json:"swap_used_mb"`
-		DiskUsedPct     *float64 `json:"disk_used_pct"`
-		Load1           *float64 `json:"load1"`
-		Load5           *float64 `json:"load5"`
-		Load15          *float64 `json:"load15"`
-		ContainersUp    *float64 `json:"containers_up"`
-		ContainersTotal *float64 `json:"containers_total"`
-		// 指针用于区分旧版 agent 的“字段不存在”和新版 agent 的“明确空列表”。
-		// 前者保留已有快照，后者表示白名单为空并清空该节点的容器明细。
-		Containers *[]hostContainerInput `json:"containers"`
-		Ts         int64                 `json:"ts"`
-	}
-	if err := c.ShouldBindJSON(&in); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	node := clip(in.Node, 128)
-	if node == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "node required"})
-		return
-	}
-	receivedAt := time.Now().Unix()
-	// 健康水位必须使用 Monitor 的接收时间。客户端时钟漂移（尤其未来时间）
-	// 不能让一台已断报主机永久显示为“刚更新”。客户端 ts 仅是传输元数据。
-	bucket := receivedAt / 60 * 60
-	var rows []InfraSample
-	addP := func(metric string, p *float64) {
-		if p != nil {
-			rows = append(rows, InfraSample{BucketTs: bucket, Resource: node, RType: "host", Metric: metric, Value: *p})
-		}
-	}
-	addP("mem_avail_mb", in.MemAvailMB)
-	addP("swap_mb", in.SwapUsedMB) // 与 DB 的 swap_mb 统一键名(均为「已用 Swap MB」)
-	addP("disk_used_pct", in.DiskUsedPct)
-	addP("load1", in.Load1)
-	addP("load5", in.Load5)
-	addP("load15", in.Load15)
-	if in.MemTotalMB != nil && *in.MemTotalMB > 0 {
-		addP("mem_total_mb", in.MemTotalMB)
-	}
-	if in.ContainersTotal != nil {
-		addP("containers_total", in.ContainersTotal)
-		addP("containers_up", in.ContainersUp)
-	}
-	var snapshots []HostContainerSnapshot
-	if in.Containers != nil {
-		if len(*in.Containers) > 64 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "too many containers"})
-			return
-		}
-		seen := make(map[string]struct{}, len(*in.Containers))
-		snapshots = make([]HostContainerSnapshot, 0, len(*in.Containers))
-		for _, item := range *in.Containers {
-			name := clip(strings.TrimSpace(strings.TrimPrefix(item.Name, "/")), 128)
-			if name == "" {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "container name required"})
-				return
-			}
-			if _, exists := seen[name]; exists {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate container name"})
-				return
-			}
-			seen[name] = struct{}{}
-			restarts := item.RestartCount
-			if restarts < 0 {
-				restarts = 0
-			}
-			snapshots = append(snapshots, HostContainerSnapshot{
-				Node: node, Name: name, State: safeContainerState(item.State),
-				Health: safeContainerHealth(item.Health), RestartCount: restarts, LastSeen: receivedAt,
-			})
-		}
-	}
-	if len(rows) == 0 && in.Containers == nil {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "stored": 0, "containers_stored": 0})
-		return
-	}
-	// Bind the identity before writing any metrics; retry only the entire local
-	// transaction. A late old-generation sample must not update current charts.
-	err := m.acceptInfraHostReport(c.Request.Context(), node, receivedAt, in.Ts, func(tx *gorm.DB) error {
-		if err := upsertInfraWithDB(tx, rows); err != nil {
-			return err
-		}
-		if in.Containers != nil {
-			return replaceHostContainerSnapshotsWithDB(tx, node, snapshots)
-		}
-		return nil
-	})
-	if errors.Is(err, errInfraHostGeneration) {
-		c.JSON(http.StatusConflict, gin.H{"error": "host generation or sample time is ambiguous; send a fresh sample"})
-		return
-	}
-	if err != nil {
-		slog.Warn("主机资源及指标入库失败", "err", err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "resource registration failed; retry report"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "stored": len(rows), "containers_stored": len(snapshots)})
 }
 
 // clip 截断字符串到 n 字节,防御异常长输入。

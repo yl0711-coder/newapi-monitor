@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,7 +23,7 @@ type tokenMeterLifecycle struct {
 }
 
 func (m *Monitor) startTokenMeterLocal(parent context.Context) {
-	if m.storeDB == nil || m.cfg.LocalSnapshotOnly || m.cfg.LogChainOnDemandOnly {
+	if m.tokenMeterStore() == nil || m.cfg.LocalSnapshotOnly || m.cfg.LogChainOnDemandOnly {
 		return
 	}
 	l := &m.tokenMeterLifecycle
@@ -33,45 +34,116 @@ func (m *Monitor) startTokenMeterLocal(parent context.Context) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l.cancel = cancel
-	task := func(name string, interval time.Duration, run func(context.Context, time.Time) error) {
+	task := func(name string, pace tokenMeterPace, run func(context.Context, time.Time) (int, error)) {
 		l.wg.Add(1)
 		m.goGuarded(name, func() {
 			defer l.wg.Done()
+			delay := pace.base
 			for ctx.Err() == nil {
+				if m.tokenMeterMigrating.Load() {
+					// Tables are being copied into the metering store.
+					if !waitSourceLifecycle(ctx, pace.base) {
+						return
+					}
+					continue
+				}
 				now := time.Now()
-				work, stop := context.WithTimeout(ctx, min(interval, 25*time.Second))
+				work, stop := context.WithTimeout(ctx, min(pace.base, 25*time.Second))
 				var err error
+				var rows int
 				m.runGuarded(name, func() {
 					defer stop()
-					err = run(work, now)
+					rows, err = run(work, now)
 				})
 				if err != nil && ctx.Err() == nil {
-					slog.Warn("Token metering local worker yielded", "interval_seconds", int(interval.Seconds()))
+					slog.Warn("Token metering local worker yielded", "interval_seconds", int(pace.base.Seconds()))
 				}
-				if !waitSourceLifecycle(ctx, interval) {
+				delay = pace.next(delay, rows, err)
+				if !waitSourceLifecycle(ctx, delay) {
 					return
 				}
 			}
 		})
 	}
-	task("token_meter_cleanup", 15*time.Minute, m.cleanupTokenMeter)
+	if m.tokenMeterMigrating.Load() || m.tokenMeterLegacyCleanupPending() {
+		l.wg.Add(1)
+		m.goGuarded("token_meter_store_migration", func() {
+			defer l.wg.Done()
+			if m.tokenMeterMigrating.Load() {
+				m.runTokenMeterStoreMigration(ctx)
+				return
+			}
+			m.runTokenMeterLegacyCleanup(ctx)
+		})
+	}
+	task("token_meter_cleanup", fixedTokenMeterPace(15*time.Minute), withoutTokenMeterRows(m.cleanupTokenMeter))
 	if !m.cfg.TokenMeterEnabled {
-		task("token_meter_delivery", 15*time.Minute, m.runTokenMeterDelivery)
+		task("token_meter_delivery", fixedTokenMeterPace(15*time.Minute), withoutTokenMeterRows(m.runTokenMeterDelivery))
 		return
 	}
-	task("token_meter_assessment", 5*time.Second, m.runTokenMeterAssessmentRound)
-	task("token_meter_delivery", 15*time.Second, m.runTokenMeterDelivery)
+	task("token_meter_assessment", tokenMeterAssessmentPace, m.runTokenMeterAssessmentRound)
+	task("token_meter_delivery", fixedTokenMeterPace(15*time.Second), withoutTokenMeterRows(m.runTokenMeterDelivery))
 }
 
-func (m *Monitor) runTokenMeterAssessmentRound(c context.Context, now time.Time) error {
-	// Commit independent short batches within the local worker's time budget.
+// tokenMeterPace spaces local metering rounds. A round with due rows keeps
+// the base interval. An empty round or a failed one waits longer, doubling up
+// to its limit, so an idle or contended store is not polled with writes
+// every few seconds. The first productive round restores the base interval.
+type tokenMeterPace struct {
+	base, idle, failure time.Duration
+}
+
+var tokenMeterAssessmentPace = tokenMeterPace{base: 5 * time.Second, idle: 30 * time.Second, failure: time.Minute}
+
+func fixedTokenMeterPace(d time.Duration) tokenMeterPace {
+	return tokenMeterPace{base: d, idle: d, failure: d}
+}
+
+func (p tokenMeterPace) next(prev time.Duration, rows int, err error) time.Duration {
+	limit := p.idle
+	switch {
+	case err != nil:
+		limit = p.failure
+	case rows > 0:
+		return p.base
+	}
+	return min(limit, max(p.base, 2*prev))
+}
+
+func withoutTokenMeterRows(run func(context.Context, time.Time) error) func(context.Context, time.Time) (int, error) {
+	return func(ctx context.Context, now time.Time) (int, error) { return 0, run(ctx, now) }
+}
+
+func (m *Monitor) runTokenMeterAssessmentRound(c context.Context, now time.Time) (int, error) {
+	return runTokenMeterBatches(c, now, m.assessTokenMeter)
+}
+
+func runTokenMeterBatches(c context.Context, now time.Time, assess func(context.Context, time.Time) (int, error)) (int, error) {
+	total := 0
+	deadline, bounded := c.Deadline()
 	for i := 0; i < 8; i++ {
-		n, err := m.assessTokenMeter(c, now)
-		if err != nil || n < 32 {
-			return err
+		if err := c.Err(); err != nil {
+			return total, err
+		}
+		started := time.Now()
+		n, err := assess(c, now)
+		if err != nil {
+			return total, err // A rolled-back batch is not progress.
+		}
+		total += n
+		if n < 32 {
+			break
+		}
+		// Each batch commits independently. Leave a 25% cushion over the
+		// last batch or yield to the next round without a failure backoff.
+		if bounded {
+			spent := time.Since(started)
+			if time.Until(deadline) < spent+spent/4 {
+				break
+			}
 		}
 	}
-	return nil
+	return total, nil
 }
 
 func (m *Monitor) cancelTokenMeterLocal() {
@@ -99,7 +171,7 @@ func (m *Monitor) runTokenMeterSource(ctx context.Context) {
 }
 
 func (m *Monitor) runTokenMeterSourceRound(ctx context.Context, now time.Time) {
-	if !m.cfg.TokenMeterEnabled || m.cfg.LocalSnapshotOnly || m.cfg.LogChainOnDemandOnly {
+	if !m.cfg.TokenMeterEnabled || m.cfg.LocalSnapshotOnly || m.cfg.LogChainOnDemandOnly || m.tokenMeterMigrating.Load() {
 		return
 	}
 	work, stop := context.WithTimeout(ctx, backgroundSourceLowWaitTimeout+5*time.Second)
@@ -167,13 +239,22 @@ var errTokenMeterCapacity = errors.New("token observation capacity reached")
 // The main-store reserve has precedence over this row budget.
 const tokenMeterDefaultObservationLimit = 1600000
 
+// The reserve protects the main store and, when separate, the metering file.
 func (m *Monitor) tokenMeterDiskRoom() error {
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(filepath.Dir(m.cfg.StorePath), &fs); err != nil {
-		return err
+	dirs := []string{filepath.Dir(m.cfg.StorePath)}
+	if m.tokenMeterDB != nil && strings.TrimSpace(m.cfg.TokenMeterStorePath) != "" {
+		if dir := filepath.Dir(m.cfg.TokenMeterStorePath); dir != dirs[0] {
+			dirs = append(dirs, dir)
+		}
 	}
-	if fs.Bavail*uint64(fs.Bsize) < (8<<30)+(256<<20) {
-		return errTokenMeterCapacity
+	for _, dir := range dirs {
+		var fs syscall.Statfs_t
+		if err := syscall.Statfs(dir, &fs); err != nil {
+			return err
+		}
+		if fs.Bavail*uint64(fs.Bsize) < (8<<30)+(256<<20) {
+			return errTokenMeterCapacity
+		}
 	}
 	return nil
 }
@@ -241,7 +322,7 @@ func (m *Monitor) cleanupTokenMeter(ctx context.Context, now time.Time) error {
 		}
 		remaining := tables[:0]
 		for _, stmt := range tables {
-			res := m.storeDB.WithContext(ctx).Exec(stmt.sql, stmt.cut)
+			res := m.tokenMeterStore().WithContext(ctx).Exec(stmt.sql, stmt.cut)
 			if res.Error != nil {
 				return res.Error
 			}

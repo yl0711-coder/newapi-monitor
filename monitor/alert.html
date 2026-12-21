@@ -69,7 +69,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   <p class="muted" style="margin:-6px 0 10px">各栏目独立控制。关闭的栏目命中规则时<b>不发邮件</b>,但仍会写入报警记录。</p>
   <label class="ck"><input type="checkbox" id="model_alerts_enabled"> 📈 模型监控·错误 <span class="muted">· 错误率 / 错误突发 / 采样器掉线 / SLO 燃烧</span></label><br>
   <label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="anomaly_alerts_enabled"> 📉 模型监控·交付异常 <span class="muted">· 异常率 / 已扣费未交付 / 异常成簇(独立于上一项)</span></label><br>
-  <label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="server_alerts_enabled"> 🖥 服务端监控 <span class="muted">· 实例 / 数据库内存与存储 / 负载均衡 / 站点探活 / 证书 / 源站锁</span></label>
+  <label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="server_alerts_enabled"> 运行保障告警 <span class="muted">· 采集异常、快照校验等内部告警</span></label>
   <br><label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="upstream_balance_alerts_enabled"> 💰 渠道余额预警 <span class="muted">· 按最近完整自然日的上游账面消费计算余额可用天数</span></label>
 </div>
 

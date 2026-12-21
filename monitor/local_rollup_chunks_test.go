@@ -209,11 +209,11 @@ func TestChunkedRollupRunsOneStatementPerHour(t *testing.T) {
 	}
 }
 
-// Startup rollups and the probe/infra/problem writers run concurrently right
+// Startup rollups and problem writers run concurrently right
 // after a restart. Injected BUSY_SNAPSHOT failures (what a WAL read-to-write
 // upgrade returns without waiting) and real lock contention from the rollups
 // must not surface to the writers.
-func TestStartupRollupsAndProbeWritesDoNotSurfaceBusy(t *testing.T) {
+func TestStartupRollupsAndProblemWritesDoNotSurfaceBusy(t *testing.T) {
 	const h = int64(3600)
 	base := int64(1_700_000_000) / h * h
 	m := newTestMonitor(t)
@@ -221,14 +221,14 @@ func TestStartupRollupsAndProbeWritesDoNotSurfaceBusy(t *testing.T) {
 	seedRollupFixture(t, m, base)
 	var injected atomic.Int32
 	injected.Store(3)
-	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("test:infra_busy_snapshot", func(db *gorm.DB) {
-		if (db.Statement.Table == "infra_samples" || db.Statement.Table == "stability_problem_samples") && injected.Add(-1) >= 0 {
+	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("test:problem_busy_snapshot", func(db *gorm.DB) {
+		if db.Statement.Table == "stability_problem_samples" && injected.Add(-1) >= 0 {
 			_ = db.AddError(localBusyTestError{})
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.storeDB.Callback().Create().Remove("test:infra_busy_snapshot") })
+	t.Cleanup(func() { _ = m.storeDB.Callback().Create().Remove("test:problem_busy_snapshot") })
 
 	var wg sync.WaitGroup
 	rollupErr := make(chan error, 1)
@@ -247,9 +247,6 @@ func TestStartupRollupsAndProbeWritesDoNotSurfaceBusy(t *testing.T) {
 	var writeErrs []error
 	for i := int64(0); i < 20; i++ {
 		bucket := base + 40*h + i*60
-		if err := m.upsertInfra(context.Background(), []InfraSample{{BucketTs: bucket, Resource: "probe.example.test", RType: "probe", Metric: "status_code", Value: 200}}); err != nil {
-			writeErrs = append(writeErrs, err)
-		}
 		if err := m.upsertStabilityProblems([]StabilityProblemSample{{BucketTs: bucket, Source: "newapi", SignatureHash: "fixture", ChannelID: 1,
 			ModelName: "model-a", Grp: "g1", Count: 1, TrafficClassVersion: stabilityTrafficClassificationVersion}}); err != nil {
 			writeErrs = append(writeErrs, err)
@@ -273,9 +270,9 @@ func TestStartupRollupsAndProbeWritesDoNotSurfaceBusy(t *testing.T) {
 	if injected.Load() >= 0 {
 		t.Fatalf("injected BUSY_SNAPSHOT errors were not all exercised: %d left", injected.Load())
 	}
-	var infra int64
-	if err := m.storeDB.WithContext(context.Background()).Model(&InfraSample{}).Count(&infra).Error; err != nil || infra != 20 {
-		t.Fatalf("infra rows=%d err=%v", infra, err)
+	var written int64
+	if err := m.storeDB.Model(&StabilityProblemSample{}).Where("signature_hash = ?", "fixture").Count(&written).Error; err != nil || written != 20 {
+		t.Fatalf("problem rows=%d err=%v", written, err)
 	}
 }
 
@@ -342,16 +339,12 @@ func TestChunkedStabilityRollupEnqueuesWrittenHoursEvenOnFailure(t *testing.T) {
 	}
 }
 
-// Shutdown cancels the bounded local-write retries of infra samples and the
-// live problem cursor instead of letting them run to their budget.
+// Shutdown cancels the local-write retries of the live problem cursor.
 func TestLocalWriteRetriesHonorCallerContext(t *testing.T) {
 	m := newTestMonitor(t)
 	m.cfg.StabilityEnabled = true
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := m.upsertInfra(ctx, []InfraSample{{BucketTs: 60, Resource: "probe.example.test", RType: "probe", Metric: "status_code", Value: 200}}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("upsertInfra err=%v, want canceled", err)
-	}
 	if _, err := m.loadOrExtendStabilityProblemLiveCursor(ctx, 60, 120, 120); !errors.Is(err, context.Canceled) {
 		t.Fatalf("live cursor err=%v, want canceled", err)
 	}

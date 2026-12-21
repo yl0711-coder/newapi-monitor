@@ -251,7 +251,7 @@ func TestVolcengineStuckProvisionalDayIsReread(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := ChannelUpstreamAccount{Domain: "volc.test", Provider: upstreamProviderVolcengine, UsageDataUntil: now - 600, UsageBackfillDone: true}
-	plan, err := m.prioritizeVolcengineSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30))
+	plan, err := m.prioritizeCloudBillSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,12 +259,12 @@ func TestVolcengineStuckProvisionalDayIsReread(t *testing.T) {
 		t.Fatalf("stuck day not re-read: %+v", plan)
 	}
 	row.UsageBackfillNextSyncAt = now + 60 // history backoff is respected
-	if plan, _ := m.prioritizeVolcengineSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30)); plan.backfillTo > plan.backfillFrom {
+	if plan, _ := m.prioritizeCloudBillSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30)); plan.backfillTo > plan.backfillFrom {
 		t.Fatalf("history backoff ignored: %+v", plan)
 	}
 	row.UsageBackfillNextSyncAt = 0
 	m.storeDB.Model(&ChannelUpstreamUsageHour{}).Where("domain = ? AND hour_ts = ?", "volc.test", stuck).Update("provisional", false)
-	if plan, _ := m.prioritizeVolcengineSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30)); plan.backfillTo > plan.backfillFrom {
+	if plan, _ := m.prioritizeCloudBillSettlement(context.Background(), row, now, planUpstreamUsageSync(row, now, 30)); plan.backfillTo > plan.backfillFrom {
 		t.Fatalf("settled days must not be re-read: %+v", plan)
 	}
 }

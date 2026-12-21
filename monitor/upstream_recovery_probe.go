@@ -27,8 +27,8 @@ func (t *upstreamRecoveryProbeTransport) RoundTrip(r *http.Request) (*http.Respo
 	return t.base.RoundTrip(r)
 }
 
-// upstreamProbeReadOnlyRequest allows GET, plus the read-only Volcengine
-// billing actions, which its OpenAPI only accepts as signed POSTs.
+// upstreamProbeReadOnlyRequest allows GET, plus the read-only Volcengine and
+// Tencent Cloud billing actions, which their APIs only accept as signed POSTs.
 func upstreamProbeReadOnlyRequest(r *http.Request) bool {
 	if r.Method == http.MethodGet {
 		return true
@@ -36,13 +36,17 @@ func upstreamProbeReadOnlyRequest(r *http.Request) bool {
 	if r.Method != http.MethodPost || r.URL == nil {
 		return false
 	}
-	endpoint, err := url.Parse(volcengineBillingEndpoint)
-	if err != nil || r.URL.Scheme != endpoint.Scheme || r.URL.Host != endpoint.Host {
-		return false
+	sameHost := func(raw string) bool {
+		endpoint, err := url.Parse(raw)
+		return err == nil && r.URL.Scheme == endpoint.Scheme && r.URL.Host == endpoint.Host
 	}
-	switch r.URL.Query().Get("Action") {
-	case "QueryBalanceAcct", "ListBillDetail":
-		return true
+	if sameHost(tencentBillingEndpoint) {
+		action := r.Header.Get("X-TC-Action")
+		return action == "DescribeAccountBalance" || action == "DescribeBillDetail"
+	}
+	if sameHost(volcengineBillingEndpoint) {
+		action := r.URL.Query().Get("Action")
+		return action == "QueryBalanceAcct" || action == "ListBillDetail"
 	}
 	return false
 }
@@ -137,15 +141,8 @@ func (m *Monitor) probeUpstreamRecovery(ctx context.Context, row ChannelUpstream
 		default:
 			return errDiagnosticShape
 		}
-	case volcengineCredential:
-		switch task {
-		case "balance":
-			_, _, err = readVolcengineBalance(ctx, client, cred)
-		case "usage", "usage_history":
-			_, err = fetchVolcengineBillPage(ctx, client, cred, time.Unix(day, 0).In(cstLocation), 0, pacer)
-		default:
-			return errDiagnosticShape
-		}
+	case volcengineCredential, tencentCredential:
+		err = probeCloudBill(ctx, client, cred, task, day, pacer)
 	case aiCodeWithCredential:
 		if task == "balance" {
 			_, _, err = syncAICodeWithBalanceSnapshot(ctx, client, row, cred)
@@ -216,7 +213,7 @@ func upstreamRecoveryTaskAllowed(s Settings, row ChannelUpstreamAccount, task st
 	if !row.Enabled || s.LocalSnapshotOnly {
 		return false
 	}
-	supported := row.Provider == upstreamProviderNewAPI || row.Provider == upstreamProviderSub2API || row.Provider == upstreamProviderTokenForce || row.Provider == upstreamProviderAICodeWith || row.Provider == upstreamProviderOpenOx || row.Provider == upstreamProviderOrion || row.Provider == upstreamProviderVolcengine
+	supported := row.Provider == upstreamProviderNewAPI || row.Provider == upstreamProviderSub2API || row.Provider == upstreamProviderTokenForce || row.Provider == upstreamProviderAICodeWith || row.Provider == upstreamProviderOpenOx || row.Provider == upstreamProviderOrion || row.Provider == upstreamProviderVolcengine || row.Provider == upstreamProviderTencent
 	if !supported {
 		return false
 	}

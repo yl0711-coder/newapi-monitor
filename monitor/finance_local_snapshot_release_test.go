@@ -128,7 +128,7 @@ func TestFinanceLocalSnapshotReadOnlyParity(t *testing.T) {
 		t.Fatal("evidence coverage changed on immutable snapshot")
 	}
 	channelScope := stabilityScope{FromTs: prior.Channels.Meta.FromTs, ToTs: prior.Channels.Meta.ToTs}
-	channels, err := m.buildChannelManagementReport(ctx, channelScope, prior.Channels.Meta.GeneratedAt)
+	channels, err := m.buildChannelManagementReport(ctx, channelScope, prior.Channels.Meta.GeneratedAt, false)
 	if err != nil {
 		t.Fatal(err)
 	}

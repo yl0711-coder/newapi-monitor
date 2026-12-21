@@ -23,6 +23,8 @@ type Settings struct {
 	TokenMeterMultiple          int
 	TokenMeterHistoricalSamples int
 	TokenMeterVerifiedSources   []tokenMeterVerifiedSource
+	// MONITOR_TOKEN_METER_STORE_PATH; defaults to token-meter.db beside a file-backed main store.
+	TokenMeterStorePath string
 	// Operator-authorized supplier, channels, epoch and historical time range for frozen exports.
 	TokenMeterExportScopesJSON string
 	ECSLogEnabled              bool // Default-off authenticated ECS collection receiver.
@@ -76,7 +78,7 @@ type Settings struct {
 	HourRetentionDays    int    // 小时级汇总(rollup)留存天数,默认 90;支撑长期趋势 + 同比环比
 	BackfillHours        int    // 来源 epoch 启动缺口上限,默认且自动硬限 1 小时；更久缺口走维护回填
 	// 历史稳定性报表只使用 Monitor 本地汇总。开关关闭时不采集原始错误、
-	// 不执行稳定性长期汇总，但不影响原有模型/用量/服务端监控。
+	// 不执行稳定性长期汇总，但不影响原有模型/用量。
 	StabilityEnabled          bool // MONITOR_STABILITY_ENABLED,默认 true
 	StabilityQueryMaxDays     int  // MONITOR_STABILITY_QUERY_MAX_DAYS,默认 90,页面最大查询范围
 	StabilityRetentionDays    int  // MONITOR_STABILITY_RETENTION_DAYS,默认 181,至少覆盖两个最大查询周期
@@ -289,7 +291,6 @@ type Settings struct {
 
 	// 被拒请求采集:接收各节点 newapi-reject-collector 推送的鉴权 token。
 	// 留空 = 关闭接收接口(POST /internal/rejections 返回 503),不接受任何推送。
-	// 同一 token 也用于 POST /internal/host(各节点主机 agent 推送 OS 内存/磁盘)。
 	IngestToken string // MONITOR_INGEST_TOKEN
 	// CloudWatch Logs 只读排障底座。默认关闭；阶段 1 只允许内部固定查询，
 	// 不注册页面/API、不启动后台任务，也不接受任意区域、日志组或查询语句。
@@ -319,68 +320,14 @@ type Settings struct {
 	CloudWatchNginxEnabled       bool // MONITOR_CLOUDWATCH_NGINX_ENABLED，默认 false
 	CloudWatchNginxPollSeconds   int  // MONITOR_CLOUDWATCH_NGINX_POLL_SECONDS，默认 300
 	CloudWatchNginxLookbackHours int  // MONITOR_CLOUDWATCH_NGINX_LOOKBACK_HOURS，默认 168
-	// 服务端健康监控(实例/数据库/负载均衡):自动发现 Lightsail、ECS/Fargate、
-	// RDS 与 ALB，并从各服务控制面和 CloudWatch 只读拉取。
-	// 默认【关】——关时完全不调 AWS、不影响模型监控与现网行为。
-	InfraEnabled bool // MONITOR_INFRA_ENABLED(=true 才启用主动采样/探测)
-	// InfraManagedAWSDisabled 只关闭 ECS/Fargate、RDS 与 ALB 的基础设施
-	// 指标采集和展示。使用反向布尔值是为了让旧配置与 Settings 零值保持
-	// 原行为；仅当 MONITOR_INFRA_MANAGED_AWS_ENABLED=false 时关闭。
-	InfraManagedAWSDisabled     bool
-	InfraManagedAWSDashboardURL string // MONITOR_INFRA_MANAGED_AWS_DASHBOARD_URL，可选 CloudWatch HTTPS 入口
 	// CapacityEnabled 只开放容量规划的本地读取页。它不启动 worker、
 	// 不访问 NewAPI/MySQL/Nginx/AWS，只联合展示已落盘的脱敏事实。
 	CapacityEnabled bool // MONITOR_CAPACITY_ENABLED，默认 false
 	// 分组治理是独立灰度功能：后台低频读取 NewAPI 当前分组配置与引用，
 	// 只把脱敏快照写入 Monitor SQLite；页面请求绝不回源生产库。
-	GroupGovernanceEnabled     bool // MONITOR_GROUP_GOVERNANCE_ENABLED，默认 false
-	GroupGovernanceSyncMinutes int  // MONITOR_GROUP_GOVERNANCE_SYNC_MINUTES，默认 10，最小 5
-	// InfraSnapshotReadOnly 只开放已落入 Monitor SQLite 的服务端快照和曲线。
-	// 它不启动 AWS、域名、源站锁探测，也不评估/发送基础设施告警；
-	// 仅用于本机验收和其他只读快照场景。
-	InfraSnapshotReadOnly bool   // MONITOR_INFRA_SNAPSHOT_READ_ONLY，默认 false
-	AWSRegion             string // AWS_REGION,如 us-west-2；凭证使用 SDK 默认链（ECS 生产用 Task Role）
-	InfraSampleSeconds    int    // MONITOR_INFRA_SAMPLE_SECONDS,默认 300(AWS 指标本就 5min 分辨率)
-	InfraRetentionDays    int    // MONITOR_INFRA_RETENTION_DAYS,默认 7
-	// MONITOR_INFRA_RESOURCES:逗号分隔,显式指定要监控的资源,留空=自动发现。
-	// 格式 type:name,type∈ instance/database/lb,如 "instance:Master,database:DB-X,lb:LB-X"。
-	// 该显式列表只约束 Lightsail；ECS/RDS/ALB 始终自动发现，避免新部署漏监控。
-	InfraResources string
-	// MONITOR_INFRA_EXCLUDE_RESOURCES:逗号分隔的资源名。用于暂时下线某台实例的
-	// 监控：不再自动采样，也不在现有历史采样的快照、趋势或最近告警中展示。
-	InfraExcludeResources []string
-
-	// 服务端监控告急阈值(百分比)。可用内存/存储「低于」即黄/红;CPU「高于」即黄/红;突发额度「低于」即黄。
-	InfraMemAvailWarnPct     float64 // MONITOR_INFRA_MEM_AVAIL_WARN_PCT,默认 25
-	InfraMemAvailBadPct      float64 // MONITOR_INFRA_MEM_AVAIL_BAD_PCT,默认 15
-	InfraStorageAvailWarnPct float64 // MONITOR_INFRA_STORAGE_AVAIL_WARN_PCT,默认 25
-	InfraStorageAvailBadPct  float64 // MONITOR_INFRA_STORAGE_AVAIL_BAD_PCT,默认 15
-	InfraCPUWarnPct          float64 // MONITOR_INFRA_CPU_WARN_PCT,默认 70
-	InfraCPUBadPct           float64 // MONITOR_INFRA_CPU_BAD_PCT,默认 85
-	InfraBurstWarnPct        float64 // MONITOR_INFRA_BURST_WARN_PCT,默认 20
-	InfraDBFreeMemWarnMB     float64 // MONITOR_INFRA_DB_FREE_MEM_WARN_MB,RDS 无总内存指标时的可用内存黄线,默认 512
-	InfraDBFreeMemBadMB      float64 // MONITOR_INFRA_DB_FREE_MEM_BAD_MB,RDS 无总内存指标时的可用内存红线,默认 256
-	InfraDBConnWarn          float64 // MONITOR_INFRA_DB_CONN_WARN,数据库连接数「高于」即黄,默认 70
-	InfraDBDiskQueueWarn     float64 // MONITOR_INFRA_DB_DISK_QUEUE_WARN,数据库磁盘队列深度「高于」即黄,默认 5
-	InfraLBRespWarnMs        float64 // MONITOR_INFRA_LB_RESP_WARN_MS,负载均衡响应毫秒「高于」即黄,默认 2000
-
-	// 端到端可用性探活:周期性对每个前端域名做 HTTPS 探活 + 读 TLS 证书剩余天数。
-	// 受 MONITOR_INFRA_ENABLED 同一开关控制(关时不探活);探活只读公网,对生产零写入。
-	ProbeDomains       string  // MONITOR_PROBE_DOMAINS,逗号分隔域名;默认见 LoadSettings
-	ProbePath          string  // MONITOR_PROBE_PATH,探活路径,默认 /api/status
-	ProbeSeconds       int     // MONITOR_PROBE_SECONDS,探活间隔秒,默认 60
-	ProbeLatencyWarnMs float64 // MONITOR_PROBE_LATENCY_WARN_MS,默认 500
-	ProbeLatencyBadMs  float64 // MONITOR_PROBE_LATENCY_BAD_MS,默认 1500
-	ProbeCertWarnDays  float64 // MONITOR_PROBE_CERT_WARN_DAYS,默认 30
-	ProbeCertBadDays   float64 // MONITOR_PROBE_CERT_BAD_DAYS,默认 7
-	ProbeExpectCDN     bool    // MONITOR_PROBE_EXPECT_CDN,默认 true;断言四入口确实经 CloudFront(Via 头)
-
-	// 源站锁完整性监控(F-5 看门狗):周期性直连各源站 nginx,不带 X-Origin-Verify 头,
-	// 期望被拦 403。一旦变 200 说明锁失效/被回滚(如重建容器漏了 env),立刻红告警。
-	// 走私网,只有部署到实例上才测得到;本地预览连不到私网会显示「无数据」(不误报)。
-	OriginLockTargets string // MONITOR_ORIGIN_LOCK_TARGETS,逗号分隔源站端点(host:port); 默认关闭，部署时显式配置现用源站
-	OriginLockHost    string // MONITOR_ORIGIN_LOCK_HOST,检查时带的 Host 头,默认 nexusapi.link
-	OriginLockPath    string // MONITOR_ORIGIN_LOCK_PATH,检查路径,默认 /(/ 无内网豁免,无头必 403;勿用 /api/status)
+	GroupGovernanceEnabled     bool   // MONITOR_GROUP_GOVERNANCE_ENABLED，默认 false
+	GroupGovernanceSyncMinutes int    // MONITOR_GROUP_GOVERNANCE_SYNC_MINUTES，默认 10，最小 5
+	AWSRegion                  string // AWS_REGION,如 us-west-2；凭证使用 SDK 默认链（ECS 生产用 Task Role）
 
 	// AlertsDisabled 本地/测试用的硬开关:=true 时 evaluateAlerts 直接返回,一封都不发。
 	// 存在的理由是真实事故:本地测试实例连生产库、库里带真实 SMTP 与真实收件人,
@@ -433,6 +380,7 @@ func LoadSettings() Settings {
 		TokenMeterMultiple:                       min(1000, max(2, envInt("MONITOR_TOKEN_METER_MULTIPLE", 5))),
 		TokenMeterVerifiedSources:                parseTokenMeterVerifiedSources(env("MONITOR_TOKEN_METER_VERIFIED_SOURCES_JSON", "")),
 		TokenMeterHistoricalSamples:              min(192, max(2, envInt("MONITOR_TOKEN_METER_HISTORICAL_SAMPLES", 20))),
+		TokenMeterStorePath:                      strings.TrimSpace(env("MONITOR_TOKEN_METER_STORE_PATH", "")),
 		StoreBackupEnabled:                       env("MONITOR_STORE_BACKUP_ENABLED", "true") == "true",
 		StoreBackupDir:                           strings.TrimSpace(env("MONITOR_STORE_BACKUP_DIR", "")),
 		StoreBackupIntervalHours:                 envInt("MONITOR_STORE_BACKUP_INTERVAL_HOURS", 24),
@@ -582,46 +530,11 @@ func LoadSettings() Settings {
 		CloudWatchNginxEnabled:                   env("MONITOR_CLOUDWATCH_NGINX_ENABLED", "false") == "true",
 		CloudWatchNginxPollSeconds:               envInt("MONITOR_CLOUDWATCH_NGINX_POLL_SECONDS", 300),
 		CloudWatchNginxLookbackHours:             envInt("MONITOR_CLOUDWATCH_NGINX_LOOKBACK_HOURS", 168),
-		InfraEnabled:                             env("MONITOR_INFRA_ENABLED", "") == "true",
-		InfraManagedAWSDisabled:                  env("MONITOR_INFRA_MANAGED_AWS_ENABLED", "true") == "false",
-		InfraManagedAWSDashboardURL:              safeInfraManagedAWSDashboardURL(env("MONITOR_INFRA_MANAGED_AWS_DASHBOARD_URL", "")),
 		CapacityEnabled:                          env("MONITOR_CAPACITY_ENABLED", "false") == "true",
 		GroupGovernanceEnabled:                   env("MONITOR_GROUP_GOVERNANCE_ENABLED", "false") == "true",
 		GroupGovernanceSyncMinutes:               envInt("MONITOR_GROUP_GOVERNANCE_SYNC_MINUTES", 10),
-		InfraSnapshotReadOnly:                    env("MONITOR_INFRA_SNAPSHOT_READ_ONLY", "false") == "true",
 		AWSRegion:                                env("AWS_REGION", "us-west-2"),
-		InfraSampleSeconds:                       envInt("MONITOR_INFRA_SAMPLE_SECONDS", 300),
-		InfraRetentionDays:                       envInt("MONITOR_INFRA_RETENTION_DAYS", 7),
-		InfraResources:                           env("MONITOR_INFRA_RESOURCES", ""),
-		InfraExcludeResources:                    envCSV("MONITOR_INFRA_EXCLUDE_RESOURCES"),
-
-		InfraMemAvailWarnPct:     envFloat("MONITOR_INFRA_MEM_AVAIL_WARN_PCT", 25),
-		InfraMemAvailBadPct:      envFloat("MONITOR_INFRA_MEM_AVAIL_BAD_PCT", 15),
-		InfraStorageAvailWarnPct: envFloat("MONITOR_INFRA_STORAGE_AVAIL_WARN_PCT", 25),
-		InfraStorageAvailBadPct:  envFloat("MONITOR_INFRA_STORAGE_AVAIL_BAD_PCT", 15),
-		InfraCPUWarnPct:          envFloat("MONITOR_INFRA_CPU_WARN_PCT", 70),
-		InfraCPUBadPct:           envFloat("MONITOR_INFRA_CPU_BAD_PCT", 85),
-		InfraBurstWarnPct:        envFloat("MONITOR_INFRA_BURST_WARN_PCT", 20),
-		InfraDBFreeMemWarnMB:     envFloat("MONITOR_INFRA_DB_FREE_MEM_WARN_MB", 512),
-		InfraDBFreeMemBadMB:      envFloat("MONITOR_INFRA_DB_FREE_MEM_BAD_MB", 256),
-		InfraDBConnWarn:          envFloat("MONITOR_INFRA_DB_CONN_WARN", 70),
-		InfraDBDiskQueueWarn:     envFloat("MONITOR_INFRA_DB_DISK_QUEUE_WARN", 5),
-		InfraLBRespWarnMs:        envFloat("MONITOR_INFRA_LB_RESP_WARN_MS", 2000),
-
-		ProbeDomains:       env("MONITOR_PROBE_DOMAINS", "nexusapi.link,pathgo.link,us.nexusapi.link"),
-		ProbePath:          env("MONITOR_PROBE_PATH", "/api/status"),
-		ProbeSeconds:       envInt("MONITOR_PROBE_SECONDS", 60),
-		ProbeLatencyWarnMs: envFloat("MONITOR_PROBE_LATENCY_WARN_MS", 500),
-		ProbeLatencyBadMs:  envFloat("MONITOR_PROBE_LATENCY_BAD_MS", 1500),
-		ProbeCertWarnDays:  envFloat("MONITOR_PROBE_CERT_WARN_DAYS", 30),
-		ProbeCertBadDays:   envFloat("MONITOR_PROBE_CERT_BAD_DAYS", 7),
-		ProbeExpectCDN:     env("MONITOR_PROBE_EXPECT_CDN", "true") == "true",
-
-		OriginLockTargets: envAllowEmpty("MONITOR_ORIGIN_LOCK_TARGETS", ""),
-		OriginLockHost:    env("MONITOR_ORIGIN_LOCK_HOST", "nexusapi.link"),
-		OriginLockPath:    env("MONITOR_ORIGIN_LOCK_PATH", "/"),
-
-		AlertsDisabled: env("MONITOR_ALERTS_DISABLED", "") == "true",
+		AlertsDisabled:                           env("MONITOR_ALERTS_DISABLED", "") == "true",
 	}
 }
 
@@ -648,15 +561,6 @@ func (s Settings) stabilityStorageDays() int {
 
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
-// envAllowEmpty is only for options where an explicit empty value disables
-// the feature. Other settings retain their existing empty-as-default policy.
-func envAllowEmpty(k, def string) string {
-	if v, present := os.LookupEnv(k); present {
 		return v
 	}
 	return def

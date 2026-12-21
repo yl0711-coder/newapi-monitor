@@ -9,7 +9,6 @@ const ST_HEADERS={
   channels:{title:'渠道管理',subtitle:'主域名归并 · 厂商 / 实际渠道 / 服务分组 · 使用排行',icon:'globe'},
   finance:{title:'经营核算',subtitle:'用户侧消耗 · 修正上游成本 · 贡献毛利 · 数据覆盖',icon:'finance'},
   model:{title:'模型监控',subtitle:'分钟级实时状态、告警、SLO、稳定性与响应耗时',icon:'activity'},
-  server:{title:'服务端监控',subtitle:'实例、数据库、负载均衡、域名探活与证书',icon:'chart'},
   capacity:{title:'容量规划',subtitle:'RPM / TPM · 日志稳定率 · 分组与渠道负载 · 服务资源同轴观察',icon:'capacity'},
   'model-statistics':{title:'模型统计',subtitle:'模型请求统计 · 渠道 / 实际服务分组 / 模型首字耗时',icon:'model-statistics'},
   anomalies:{title:'异常监控',subtitle:'Token 异常与事故事实',icon:'alert'},

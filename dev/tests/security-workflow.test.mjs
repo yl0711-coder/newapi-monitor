@@ -63,7 +63,7 @@ test('image scanner blocks unfixed high/critical findings before artifact upload
   assert.ok(scan.indexOf("if: github.event_name != 'pull_request'") > scan.indexOf('Report remaining'));
   assert.doesNotMatch(scan, /packages: write|continue-on-error|docker push/);
   assert.equal((scan.match(/uses: aquasecurity\/trivy-action@[a-f0-9]{40}/g) ?? []).length, 2);
-  for (const image of ['newapi-monitor', 'newapi-monitor-hostagent', 'newapi-monitor-nginxcollector',
+  for (const image of ['newapi-monitor', 'newapi-monitor-nginxcollector',
     'newapi-monitor-ecslogagent', 'newapi-monitor-nginxcollector-ecs']) {
     assert.ok(scan.includes(`image: ${image}\n`));
   }
@@ -85,7 +85,7 @@ test('all production images use the same patched Go build version as CI', () => 
   const ciVersions = [...workflow.matchAll(/go-version:\s*'([^']+)'/g)];
   assert.ok(ciVersions.length > 0, 'CI must retain explicit toolchain pins');
   for (const [, version] of ciVersions) assert.equal(version, patchedVersion);
-  for (const file of ['Dockerfile', 'cmd/hostagent/Dockerfile', 'cmd/nginxcollector/Dockerfile',
+  for (const file of ['Dockerfile', 'cmd/nginxcollector/Dockerfile',
     'cmd/ecslogagent/Dockerfile', 'cmd/nginxcollector/Dockerfile.ecs-isolated', 'cmd/ecssynthetic/Dockerfile']) {
     const dockerfile = read(file);
     const builders = [...dockerfile.matchAll(/^(?:FROM |ARG BUILDER_IMAGE=)golang:([^\s]+)/gm)];

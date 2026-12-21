@@ -22,7 +22,6 @@ func TestECSLogAcceptanceBootWithoutBusinessDatabase(t *testing.T) {
 	// it can leak into this constructor, including a previously enabled worker.
 	t.Setenv("NEWAPI_LOG_DSN", "must-not-be-used")
 	t.Setenv("MONITOR_SOURCE_WORKER_ENABLED", "true")
-	t.Setenv("MONITOR_INFRA_ENABLED", "true")
 	t.Setenv("MONITOR_LOCAL_AUTH_BYPASS", "true")
 	c := acceptanceFixtureConfig()
 	m, h, err := NewECSAcceptance(c, t.TempDir())
@@ -30,7 +29,7 @@ func TestECSLogAcceptanceBootWithoutBusinessDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	if m.prodDB != nil || m.cfg.ProdDSN != "" || m.cfg.sourceWorkerIsEnabled() || m.cfg.InfraEnabled || m.cfg.LocalAuthBypass || m.currentSourceState() != sourceStateDisabled {
+	if m.prodDB != nil || m.cfg.ProdDSN != "" || m.cfg.sourceWorkerIsEnabled() || m.cfg.LocalAuthBypass || m.currentSourceState() != sourceStateDisabled {
 		t.Fatal("acceptance inherited business configuration")
 	}
 	for _, path := range []string{"/", "/healthz", "/api/infra", "/internal/rejections/v2", "/internal/nginx-evidence/v1", "/internal/ecs/v1/register/", "/internal/ecs/v1/ingest/arbitrary", "/internal/ecs/v1/register?x=1", "/internal/ecs/v1/register?", "/internal/ecs/v1/%72egister"} {

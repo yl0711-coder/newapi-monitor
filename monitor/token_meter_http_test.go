@@ -88,6 +88,50 @@ func TestTokenMeterExactTroubleshootingScope(t *testing.T) {
 	}
 }
 
+func TestTokenMeterIngestHealthCoveringQuery(t *testing.T) {
+	f := tokenWebFixture(t)
+	db := f.m.tokenMeterStore()
+	for _, o := range []TokenMeterObservation{
+		{SourceEpoch: "fixture", LogID: 90, CreatedAt: f.at, LinkStatus: "pending", NextCheckAt: f.at + 30},
+		{SourceEpoch: "fixture", LogID: 91, CreatedAt: f.at, LinkStatus: "pending", NextCheckAt: math.MaxInt64},
+		{SourceEpoch: "fixture", LogID: 92, CreatedAt: f.at, LinkStatus: "missing"},
+		{SourceEpoch: "different-epoch", LogID: 90, CreatedAt: f.at, LinkStatus: "pending", NextCheckAt: f.at + 30},
+	} {
+		if err := db.Create(&o).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var plan []struct{ Detail string }
+	if err := db.Raw("EXPLAIN QUERY PLAN "+tokenMeterIngestHealthLinkSQL, int64(math.MaxInt64), "fixture").Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 1 || !strings.Contains(plan[0].Detail, "USING COVERING INDEX idx_tm_ingest_health_cover") {
+		t.Fatalf("expected direct covering scan, without sorting full rows: %+v", plan)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/anomalies/token/health", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: f.admin})
+	w := httptest.NewRecorder()
+	f.r.ServeHTTP(w, req)
+	var got struct {
+		Available bool             `json:"available"`
+		Facts     int              `json:"facts"`
+		Waiting   int              `json:"unresolved_links"`
+		Active    int              `json:"pending_links"`
+		Closed    int              `json:"closed_link_reviews"`
+		States    map[string]int64 `json:"link_states"`
+	}
+	want := map[string]int64{"linked": 4, "unique": 4, "pending": 2, "waiting": 2, "missing": 1}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || !got.Available ||
+		got.Facts != 7 || got.Waiting != 3 || got.Active != 1 || got.Closed != 6 || len(got.States) != len(want) {
+		t.Fatalf("health results changed: HTTP %d, result %+v, decode %v", w.Code, got, err)
+	}
+	for key, n := range want {
+		if got.States[key] != n {
+			t.Errorf("link state %s: got %d want %d", key, got.States[key], n)
+		}
+	}
+}
+
 func tokenWebFixture(t *testing.T) *tokenMeterWebFixture {
 	t.Helper()
 	m := newTestMonitor(t)

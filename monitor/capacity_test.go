@@ -315,7 +315,6 @@ func TestCapacityHandlerExcludesCurrentMinuteAndOldTrafficVersion(t *testing.T) 
 func TestCapacityOptionalSourcesFailOpenButBusinessSourceIsRequired(t *testing.T) {
 	m := newTestMonitor(t)
 	t.Cleanup(m.Close)
-	m.cfg.InfraEnabled = true
 	if err := m.storeDB.Create(&MetricSample{BucketTs: 120, ChannelID: 1, ModelName: "m", Grp: "g", Success: 1}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -328,11 +327,11 @@ func TestCapacityOptionalSourcesFailOpenButBusinessSourceIsRequired(t *testing.T
 	if err != nil || report.Summary.LoggedRequests != 1 {
 		t.Fatalf("可选源缺失不能拖垮业务容量页: report=%+v err=%v", report.Summary, err)
 	}
-	if report.Meta.Sources["pre_route_rejection"].Available || report.Meta.Sources["nginx_ingress"].Available || report.Meta.Sources["infrastructure"].Available {
+	if report.Meta.Sources["pre_route_rejection"].Available || report.Meta.Sources["nginx_ingress"].Available {
 		t.Fatalf("缺失源不得伪报可用: %+v", report.Meta.Sources)
 	}
-	if len(report.Components) != 0 {
-		t.Fatal("失败的基础设施快照不能生成正常组件")
+	if _, ok := report.Meta.Sources["infrastructure"]; ok {
+		t.Fatal("retired infrastructure source must not be returned")
 	}
 	if err := m.storeDB.Migrator().DropTable("metric_samples"); err != nil {
 		t.Fatal(err)

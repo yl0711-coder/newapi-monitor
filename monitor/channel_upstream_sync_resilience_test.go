@@ -279,7 +279,7 @@ func TestChannelManagementKeepsConfiguredTestOnlyDomain(t *testing.T) {
 	if err := m.storeDB.Create(&ChannelUpstreamAccount{Domain: "configured-test.example", Provider: upstreamProviderNewAPI, BaseURL: "https://configured-test.example", UserID: 1, Enabled: true, Credential: "sealed"}).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}

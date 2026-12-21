@@ -28,6 +28,9 @@ func (r migrationContextReader) Read(p []byte) (int, error) {
 }
 
 func copyMigrationSnapshot(ctx context.Context, dst io.Writer, src io.Reader, s preMigrationSnapshotStore) error {
+	if s.SizeBytes <= 0 || s.SizeBytes == 1<<63-1 {
+		return errors.New("invalid decoded snapshot size")
+	}
 	var reader io.Reader = src
 	if s.Encoding != "" {
 		if s.Encoding != "gzip-v1" {
@@ -50,6 +53,65 @@ func copyMigrationSnapshot(ctx context.Context, dst io.Writer, src io.Reader, s 
 		return errors.New("snapshot decoded size mismatch")
 	}
 	return nil
+}
+
+// copyVerifiedRestoreMember hashes the physical source in the same pass that
+// copies it. For gzip this is the encoded digest; gzip decoding validates CRC
+// and decoded length, and the restore caller verifies the staged SQLite and
+// its decoded digest. No source-side SQLite scan or decompressed scratch copy.
+func copyVerifiedRestoreMember(ctx context.Context, dst io.Writer, path string, store preMigrationSnapshotStore) (err error) {
+	wantSize, wantHash := store.SizeBytes, store.FileSHA256
+	if store.Encoding != "" {
+		wantSize, wantHash = store.EncodedBytes, store.EncodedSHA256
+	}
+	if wantSize <= 0 || len(wantHash) != sha256.Size*2 {
+		return errors.New("快照文件大小或摘要无效")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	initial, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !initial.Mode().IsRegular() || initial.Size() != wantSize {
+		return errors.New("快照不是预期大小的普通文件")
+	}
+	if _, err := checkSealedSnapshotSidecars(path); err != nil {
+		return err
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, src.Close()) }()
+	opened, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !snapshotFileUnchanged(initial, opened) {
+		return errors.New("快照文件在打开时已变化")
+	}
+	digest := sha256.New()
+	bounded := &io.LimitedReader{R: migrationContextReader{ctx, src}, N: wantSize}
+	if err := copyMigrationSnapshot(ctx, dst, io.TeeReader(bounded, digest), store); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if bounded.N != 0 || hex.EncodeToString(digest.Sum(nil)) != wantHash {
+		return errors.New("源快照文件哈希/大小与 manifest 不一致")
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !snapshotFileUnchanged(initial, after) {
+		return errors.New("源快照文件在读取期间变化")
+	}
+	_, err = checkSealedSnapshotSidecars(path)
+	return err
 }
 
 func verifyCompressedMigrationSnapshot(ctx context.Context, path string, s preMigrationSnapshotStore, files, pinned bool) error {

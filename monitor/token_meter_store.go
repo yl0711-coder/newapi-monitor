@@ -191,6 +191,16 @@ func migrateTokenMeterMain(db *gorm.DB) error {
 		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_epoch_due_order ON token_meter_observations(source_epoch,next_check_at,created_at,log_id)").Error; err != nil {
 			return err
 		}
+		// Find the assessment frontier without walking the already checked
+		// history (including large evidence rows) inside each write transaction.
+		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_assess_pending ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenMeterPendingAssessmentSQL).Error; err != nil {
+			return err
+		}
+		// The ingest health endpoint groups every retained observation for the epoch.
+		// A covering index avoids paging in the much larger JSON/evidence rows after a cold boot.
+		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_ingest_health_cover ON token_meter_observations(source_epoch,link_status,next_check_at)").Error; err != nil {
+			return err
+		}
 		if err := migrateTokenMeterReport(tx); err != nil {
 			return err
 		}

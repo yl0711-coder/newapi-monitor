@@ -41,7 +41,7 @@ func tokenMeterFrozenVendorIdentity(f TokenMeterFinding) (TokenMeterObservation,
 
 // Renew the private receipt binding in the source commit. A fast repair
 // can observe two rotations before the evaluator gets its next turn.
-func tokenMeterCarryPageReceipts(tx *gorm.DB, epoch string, ids []int64, facts []TokenMeterObservation) error {
+func tokenMeterCarryPageReceipts(tx, main *gorm.DB, epoch string, ids []int64, facts []TokenMeterObservation) error {
 	var existing []TokenMeterObservation
 	const observationFields = "source_epoch,log_id,created_at,user_id,group_name,channel_id,model,mapped_model,protocol,supplier,key_id,request_hmac,previous_key_id,previous_hmac,input_hash,vendor_json"
 	if err := tx.Select(observationFields).
@@ -74,7 +74,7 @@ func tokenMeterCarryPageReceipts(tx *gorm.DB, epoch string, ids []int64, facts [
 			return err
 		}
 		for _, middle := range retained {
-			owner, err := tokenMeterSupplierAt(tx, middle.ChannelID, middle.CreatedAt)
+			owner, err := tokenMeterSupplierAt(main, middle.ChannelID, middle.CreatedAt)
 			if err != nil {
 				return err
 			}
@@ -99,7 +99,7 @@ func tokenMeterCarryPageReceipts(tx *gorm.DB, epoch string, ids []int64, facts [
 		if !ok || prior.InputHash == next.InputHash {
 			continue
 		}
-		owner, err := tokenMeterSupplierAt(tx, next.ChannelID, next.CreatedAt)
+		owner, err := tokenMeterSupplierAt(main, next.ChannelID, next.CreatedAt)
 		if err != nil {
 			return err
 		}

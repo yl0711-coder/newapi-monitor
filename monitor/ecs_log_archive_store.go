@@ -50,7 +50,7 @@ func (r *ecsArchiveReplayer) record(ctx context.Context, o ecsarchive.Object, re
 		o.Key = "invalid:" + hex.EncodeToString(sum[:])
 		node, lane, hash = "", "", ""
 	}
-	return r.m.infraAssetWrite(ctx, 3*time.Second, func(tx *gorm.DB) error {
+	return r.m.ecsLogWrite(ctx, 3*time.Second, func(tx *gorm.DB) error {
 		var previous ECSLogArchiveReceipt
 		err := tx.First(&previous, "object_key = ?", o.Key).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {

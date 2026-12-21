@@ -4,6 +4,8 @@
 
 > **new-api 上游监控** —— 零侵入、只读采样的旁路稳定性监控与邮件报警。
 
+主机健康、内存/磁盘、站点可用性和证书告警由 Lightsail / CloudWatch 承接。Monitor 不再轮询基础设施、接收旧主机上报或发布 hostagent 镜像。旧表保留，不清理历史数据。ECS 动态日志详情移至「同步状态」，业务容量、CloudWatch Logs 排障、内部运行保障告警和拒绝请求采集继续保留。详见 [迁移说明](docs/aws-managed-infra.md)。
+
 [![CI](https://github.com/yl0711-coder/newapi-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/yl0711-coder/newapi-monitor/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yl0711-coder/newapi-monitor)](https://goreportcard.com/report/github.com/yl0711-coder/newapi-monitor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -22,7 +24,7 @@
 
 发布前逐成员核对完整证据、明确冲正和月末余额正反算。已保存账单按所属组织授权读取，保留当期冻结的成员明细，不因以后增员/移组而重算或隐藏；新生成仍严格核对当前完整成员范围。撤权、跨组织访问及已撤回版本拒绝。证据、日志 ID、复核人只保留在内部库，不返回客户。开关默认关闭，不影响原有使用日志及消费明细导出。
 
-开发分支已包含客户按月触发后台生成、核验后保存、重复请求复用、Excel 下载及受控撤回；撤回保留完整审计，重发仍须核验。生成另需显式开启 `MONITOR_PORTAL_MONTHLY_GENERATION_ENABLED=true` 并配置准确的组织/月白名单及事先准备的独立资料库。模式默认 `draft`，不向客户保存；自动保存必须显式选择模式并配置固定的 `MONITOR_PORTAL_MONTHLY_GENERATION_SCOPE_SOURCE`。本轮连续月份使用 `MONITOR_PORTAL_MONTHLY_GENERATION_MODE=automatic-series`，另需已核验的固定起点范围索引；原有 `automatic` 单月模式仍兼容，但不代替连续月份验收。可选私有资料接收循环只接入已经准备并通过核验的资料，不自动补齐缺失证据。已完成合成及单成员、多成员留存真实组织/月的接入、客户生成、查看/下载与恢复验收；**不代表所有组织/月均已准备完成，没有部署上线**。关闭生成仍可查看/下载已保存账单；回退到尚无月度账单功能的旧版本会暂时失去该入口，但不得删除其数据。操作与验收边界见 [月度账单开发与发布说明](docs/usage-monthly-bill.md)。
+开发分支已包含客户按月触发后台生成、核验后保存、重复请求复用、Excel 下载及受控撤回；撤回保留完整审计，重发仍须核验。生成另需显式开启 `MONITOR_PORTAL_MONTHLY_GENERATION_ENABLED=true` 并配置准确的组织/月白名单及事先准备的独立资料库。模式默认 `draft`，不向客户保存；自动保存必须显式选择模式并配置固定的 `MONITOR_PORTAL_MONTHLY_GENERATION_SCOPE_SOURCE`。本轮连续月份使用 `MONITOR_PORTAL_MONTHLY_GENERATION_MODE=automatic-series`，另需已核验的固定起点范围索引；原有 `automatic` 单月模式仍兼容，但不代替连续月份验收。可选私有资料接收循环只接入已经准备并通过核验的资料，不自动补齐缺失证据。已完成合成及单成员、多成员留存真实组织/月的接入、客户生成、查看/下载与恢复验收；**不代表所有组织/月均已准备完成，没有部署上线**。关闭生成仍可查看/下载已保存账单；回退到尚无月度账单功能的旧版本会暂时失去该入口，但不得删除其数据。操作与验收边界见 [月度账单开发与发布说明](docs/usage-monthly-bill.md)。日、周、季度、半年和年度账单见 [周期账单说明](docs/usage-period-bill.md)。
 
 显式 `usage-registered` 策略已在本机接通注册月动态范围、原件派生输入及客户按需生成，不要求逐组织/月增加人工输入；启用仍需独立配置并核验只读来源和资料目录，默认 `exact` 路径不自动改变。本机候选正在完成扩大回归和发布范围核对，尚未上线。文档含历次开发记录，当前状态请先阅读其顶部“当前候选状态”。
 
@@ -100,7 +102,7 @@ docker run -d --name newapi-monitor \
 | `MONITOR_RETENTION_DAYS` | 分钟级本地留存天数 | `7` |
 | `MONITOR_HOUR_RETENTION_DAYS` | 小时级汇总留存天数(长期趋势 + 同比环比) | `90` |
 | `MONITOR_BACKFILL_HOURS` | 来源 epoch 启动缺口配置；自动路径按持久水位且硬限 1 小时 | `1` |
-| `MONITOR_STABILITY_ENABLED` | 历史稳定性报表与原始问题采集开关；关闭不影响原模型/用量/服务端监控 | `true` |
+| `MONITOR_STABILITY_ENABLED` | 历史稳定性报表与原始问题采集开关；关闭不影响原模型/用量 | `true` |
 | `MONITOR_STABILITY_QUERY_MAX_DAYS` | 稳定性报表页面单次最大查询范围 | `90` |
 | `MONITOR_STABILITY_RETENTION_DAYS` | 稳定性本地数据留存；运行时至少取 `2×QUERY_MAX+1`，保证上一周期对比完整 | `181` |
 | `MONITOR_STABILITY_PROBLEM_SAMPLE_SECONDS` | 原始错误签名后台采样间隔；高峰时自动按本地游标续采 | `300` |

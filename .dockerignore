@@ -77,9 +77,6 @@ internal/ecsarchive/**
 !internal/ecsarchive/*.go
 !cmd/
 cmd/**
-!cmd/hostagent/
-cmd/hostagent/**
-!cmd/hostagent/*.go
 !cmd/nginxcollector/
 cmd/nginxcollector/**
 !cmd/nginxcollector/*.go

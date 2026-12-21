@@ -281,7 +281,7 @@ func TestChannelManagementReportExcludesConfiguredInternalAccountUsage(t *testin
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200)
+	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestChannelManagementReportExcludesConfiguredInternalAccountUsage(t *testin
 		t.Fatalf("outside closure: %+v", got)
 	}
 	m.cfg.ChannelCostClosureEnabled, m.cfg.ChannelCostClosureDomains = true, []string{"example.test"}
-	report, err = m.buildChannelManagementReport(context.Background(), scope, hour+7200)
+	report, err = m.buildChannelManagementReport(context.Background(), scope, hour+7200, false)
 	if err != nil {
 		t.Fatal(err)
 	}
