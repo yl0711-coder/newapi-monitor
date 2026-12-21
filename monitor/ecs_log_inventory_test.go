@@ -33,9 +33,14 @@ func TestECSTaskInventoryRejectsIncompleteDescriptions(t *testing.T) {
 		"duplicate": {Tasks: []ecstypes.Task{{TaskArn: aws.String("task-1")}, {TaskArn: aws.String("task-1")}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			client := &fakeECSTaskHealthClient{listOutputs: []*ecs.ListTasksOutput{{TaskArns: []string{"task-1"}}}, describeOutputs: []*ecs.DescribeTasksOutput{output}}
-			got, err := ecsServiceTaskState(context.Background(), client, "cluster", "service")
-			if err == nil || got != (ecsServiceTaskSnapshot{}) {
+			client := ecsInventoryTestClient{
+				list: func(*ecs.ListTasksInput) (*ecs.ListTasksOutput, error) {
+					return &ecs.ListTasksOutput{TaskArns: []string{"task-1"}}, nil
+				},
+				describe: func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) { return output, nil },
+			}
+			got, err := collectECSTaskInventory(context.Background(), client, "cluster", "service")
+			if err == nil || got != nil {
 				t.Fatalf("partial inventory published: %+v, %v", got, err)
 			}
 		})
@@ -112,32 +117,16 @@ func TestECSTaskInventoryDeduplicatesAndBatches(t *testing.T) {
 			return out, nil
 		},
 	}
-	got, err := ecsServiceTaskState(context.Background(), client, "cluster", "service")
-	if err != nil || got.MemoryReservedMB != float64(len(arns)*1024) || describeCalls != 2 {
+	got, err := collectECSTaskInventory(context.Background(), client, "cluster", "service")
+	if err != nil || len(got) != len(arns) || describeCalls != 2 {
 		t.Fatalf("got=%+v err=%v calls=%d", got, err, describeCalls)
 	}
 }
 
-func TestECSTaskInventoryCancellationAndUnknownState(t *testing.T) {
+func TestECSTaskInventoryCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if got, err := collectECSTaskInventory(ctx, ecsInventoryTestClient{}, "cluster", "service"); !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("got=%v err=%v", got, err)
-	}
-	tasks := []ecstypes.Task{{Memory: aws.String("1024")}, {LastStatus: aws.String("STOPPED"), Memory: aws.String("1024")}, {LastStatus: aws.String("RUNNING"), Memory: aws.String("+Inf")}}
-	if got := summarizeECSTasks(tasks); got != (ecsServiceTaskSnapshot{}) {
-		t.Fatalf("unknown state or invalid capacity counted: %+v", got)
-	}
-}
-
-func TestECSTaskDiscoveryFailureIsVisibleWithoutMaskingFailure(t *testing.T) {
-	m := newTestMonitor(t)
-	r := InfraResource{Type: "ecs_service", Metrics: map[string]float64{"task_discovery_ok": 0, "status_failed": 0, "cpu": 1}}
-	if got := m.infraStatus(r); got != "warn" {
-		t.Fatalf("discovery failure status=%s", got)
-	}
-	r.Metrics["status_failed"] = 1
-	if got := m.infraStatus(r); got != "bad" {
-		t.Fatalf("service failure masked: %s", got)
 	}
 }

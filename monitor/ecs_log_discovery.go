@@ -16,7 +16,7 @@ import (
 // Only successful, complete AWS observations are applied. Absence from a
 // RUNNING inventory is never converted into STOPPED. Explicitly describe known
 // missing tasks; a MISSING response remains discovery uncertainty, not exit.
-func (m *Monitor) reconcileECSLogService(ctx context.Context, client ecsTaskHealthAPI, p ECSLogPolicy, now int64) error {
+func (m *Monitor) reconcileECSLogService(ctx context.Context, client ecsTaskInventoryAPI, p ECSLogPolicy, now int64) error {
 	tasks, err := m.collectECSLogTasks(ctx, client, p)
 	if err != nil {
 		if recordErr := m.recordECSLogDiscoveryFailure(ctx, p.ServiceARN, now); recordErr != nil {
@@ -30,7 +30,7 @@ func (m *Monitor) reconcileECSLogService(ctx context.Context, client ecsTaskHeal
 	return nil
 }
 
-func (m *Monitor) collectECSLogTasks(ctx context.Context, client ecsTaskHealthAPI, p ECSLogPolicy) ([]types.Task, error) {
+func (m *Monitor) collectECSLogTasks(ctx context.Context, client ecsTaskInventoryAPI, p ECSLogPolicy) ([]types.Task, error) {
 	service := p.ServiceARN[strings.LastIndex(p.ServiceARN, "/")+1:]
 	tasks, err := collectECSTaskInventory(ctx, client, p.ClusterARN, service)
 	if err != nil {
@@ -91,7 +91,7 @@ func (m *Monitor) observeECSLogTasks(ctx context.Context, p ECSLogPolicy, tasks 
 	if err := validateECSLogObservation(p, tasks, now); err != nil {
 		return err
 	}
-	return m.infraAssetWrite(ctx, 5*time.Second, func(tx *gorm.DB) error {
+	return m.ecsLogWrite(ctx, 5*time.Second, func(tx *gorm.DB) error {
 		var watermark ECSLogDiscovery
 		err := tx.First(&watermark, "service_arn = ?", p.ServiceARN).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -186,7 +186,7 @@ func (m *Monitor) recordECSLogDiscoveryFailure(ctx context.Context, service stri
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 	}
-	return m.infraAssetWrite(ctx, 3*time.Second, func(tx *gorm.DB) error {
+	return m.ecsLogWrite(ctx, 3*time.Second, func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "service_arn"}}, DoUpdates: clause.Assignments(map[string]any{"last_failure": gorm.Expr("MAX(last_failure,excluded.last_failure)")})}).Create(&ECSLogDiscovery{ServiceARN: service, LastFailure: now}).Error
 	})
 }

@@ -1,6 +1,6 @@
 /* Monitor 管理端框架与稳定性报表。
  * 选择器全部限制在 monitor-shell / stability-page 下，避免改写 Usage Portal，
- * 也避免改变用户用量、模型监控、服务端监控内部组件的既有样式。 */
+ * 也避免改变用户用量、模型监控内部组件的既有样式。 */
 
 body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:hidden}
 .monitor-shell{width:100%;min-height:100vh;display:grid;grid-template-columns:212px minmax(0,1fr);background:var(--bg);transition:grid-template-columns .18s ease}
@@ -54,7 +54,6 @@ body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:
 .monitor-table-scroll>table{width:100%}
 .monitor-table-scroll th{white-space:nowrap}
 .monitor-table-model>table{min-width:1120px}
-.monitor-table-server>table{min-width:1180px}
 .monitor-table-admin>table{min-width:980px}
 .monitor-table-medium>table{min-width:720px}
 .monitor-table-scroll::-webkit-scrollbar{height:9px}.monitor-table-scroll::-webkit-scrollbar-thumb{background:rgb(var(--crg-394155));border-radius:999px;border:2px solid rgb(var(--crb-171b26))}.monitor-table-scroll::-webkit-scrollbar-track{background:rgb(var(--crg-171b26))}

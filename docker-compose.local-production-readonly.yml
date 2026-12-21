@@ -115,8 +115,6 @@ services:
 
       # 所有可能向外部系统写入或主动探测的能力保持关闭。
       MONITOR_ALERTS_DISABLED: "true"
-      MONITOR_INFRA_ENABLED: "false"
-      MONITOR_INFRA_SNAPSHOT_READ_ONLY: "true"
       MONITOR_UPSTREAM_SYNC_ENABLED: "false"
       MONITOR_UPSTREAM_USAGE_SYNC_ENABLED: "false"
       MONITOR_UPSTREAM_ERRORLOG_SYNC_ENABLED: "false"

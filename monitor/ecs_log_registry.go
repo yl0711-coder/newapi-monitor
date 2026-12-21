@@ -66,7 +66,7 @@ func (m *Monitor) registerECSLogLease(ctx context.Context, source ECSLogSource, 
 	verifiedDefinition := source.TaskDefinitionARN
 	source.Node = ecsLogNode(source.TaskARN, source.Container, source.RuntimeID)
 	var result ECSLogSource
-	err := m.infraAssetWrite(ctx, 5*time.Second, func(tx *gorm.DB) error {
+	err := m.ecsLogWrite(ctx, 5*time.Second, func(tx *gorm.DB) error {
 		var previous ECSLogSource
 		err := tx.First(&previous, "node = ? AND lane = ?", source.Node, source.Lane).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -124,4 +124,12 @@ func (m *Monitor) registerECSLogLease(ctx context.Context, source ECSLogSource, 
 		return tx.Save(&window).Error
 	})
 	return result, err
+}
+
+func (m *Monitor) ecsLogWrite(ctx context.Context, budget time.Duration, fn func(*gorm.DB) error) error {
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return retryStabilityLocalWrite(ctx, func(attempt context.Context) error {
+		return m.storeDB.WithContext(attempt).Transaction(fn)
+	})
 }

@@ -209,7 +209,7 @@ func (m *Monitor) recordECSLogHeartbeat(c *gin.Context, source ECSLogSource, bod
 		c.JSON(400, gin.H{"error": "invalid ECS heartbeat"})
 		return
 	}
-	err := m.infraAssetWrite(c.Request.Context(), 3*time.Second, func(tx *gorm.DB) error {
+	err := m.ecsLogWrite(c.Request.Context(), 3*time.Second, func(tx *gorm.DB) error {
 		return tx.Model(&ECSLogSource{}).Where("node = ? AND lane = ? AND last_heartbeat < ?", source.Node, source.Lane, at).Update("last_heartbeat", at).Error
 	})
 	if err != nil {

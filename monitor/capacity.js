@@ -18,7 +18,6 @@ function init(){state.inited=true;document.querySelectorAll('[data-cap-hours]').
   $('capSearch')?.addEventListener('input',()=>renderFilters(state.options));
   $('capRefresh')?.addEventListener('click',load);$('capReset')?.addEventListener('click',()=>{for(const id of['capUser','capGroup','capChannel','capModel','capSearch'])$(id).value='';load()});
   for(const id of['capUser','capGroup','capChannel','capModel'])$(id)?.addEventListener('change',load);
-  for(const id of['capInfraResource','capInfraMetric'])$(id)?.addEventListener('change',()=>renderInfra(state.report?.infra||[]));
   $('capRankType')?.addEventListener('change',renderRanking);window.addEventListener('resize',resize)}
 function resize(){Object.values(state.charts).forEach(c=>c&&c.resize())}
 function beijingMinute(v){if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v||''))return 0;const ms=Date.parse(v+':00+08:00');return Number.isFinite(ms)?Math.floor(ms/60000)*60:0}
@@ -26,8 +25,8 @@ function params(){const q=new URLSearchParams(state.from&&state.to?{from:String(
 function clearResults(message){
   state.report=null;state.loaded=false;
   $('capKpis').innerHTML='';$('capRangeMeta').textContent=message;
-  for(const id of['capTrafficChart','capIngressChart','capInfraChart'])state.charts[id]?.clear();
-  for(const id of['capRanking','capComponents'])$(id).innerHTML='<div class="capacity-empty">'+esc(message)+'</div>';
+  for(const id of['capTrafficChart','capIngressChart'])state.charts[id]?.clear();
+  $('capRanking').innerHTML='<div class="capacity-empty">'+esc(message)+'</div>';
   $('capEconomics').querySelector('span').textContent=message;
 }
 async function load(){
@@ -51,10 +50,10 @@ async function load(){
     $('capSources').innerHTML='';
   }
 }
-function renderDisabled(){$('capError').innerHTML='<div class="capacity-alert">容量规划默认关闭。验收通过后设置 <code>MONITOR_CAPACITY_ENABLED=true</code> 开放本地只读页；关闭时不运行 worker、不执行查询。</div>';$('capSources').innerHTML='';$('capKpis').innerHTML='';for(const id of['capTrafficChart','capIngressChart','capInfraChart'])state.charts[id]?.clear();$('capRanking').innerHTML='<div class="capacity-empty">功能未启用</div>';$('capComponents').innerHTML='<div class="capacity-empty">功能未启用</div>'}
-function render(){const d=state.report;renderSources(d.meta.sources||{});renderKPIs(d);renderFilters(d.options||{});renderTraffic(d);renderIngress(d.ingress||[]);renderInfra(d.infra||[]);renderRanking();renderComponents(d.components||[]);$('capRangeMeta').textContent=time(d.meta.from_ts)+' 至 '+time(d.meta.to_ts)+' · '+Math.round(d.meta.bucket_seconds/60)+'分钟/格';$('capEconomics').querySelector('span').textContent=d.economics?.note||'待成本模块接入。';setTimeout(resize,30)}
+function renderDisabled(){$('capError').innerHTML='<div class="capacity-alert">容量规划默认关闭。验收通过后设置 <code>MONITOR_CAPACITY_ENABLED=true</code> 开放本地只读页；关闭时不运行 worker、不执行查询。</div>';$('capSources').innerHTML='';$('capKpis').innerHTML='';for(const id of['capTrafficChart','capIngressChart'])state.charts[id]?.clear();$('capRanking').innerHTML='<div class="capacity-empty">功能未启用</div>'}
+function render(){const d=state.report;renderSources(d.meta.sources||{});renderKPIs(d);renderFilters(d.options||{});renderTraffic(d);renderIngress(d.ingress||[]);renderRanking();$('capRangeMeta').textContent=time(d.meta.from_ts)+' 至 '+time(d.meta.to_ts)+' · '+Math.round(d.meta.bucket_seconds/60)+'分钟/格';$('capEconomics').querySelector('span').textContent=d.economics?.note||'待成本模块接入。';setTimeout(resize,30)}
 function renderSources(src){
-  const names={business_log:'业务日志',pre_route_rejection:'前置拒绝',nginx_ingress:'Nginx 入口',infrastructure:'服务资源'};
+  const names={business_log:'业务日志',pre_route_rejection:'前置拒绝',nginx_ingress:'Nginx 入口'};
   $('capSources').innerHTML=Object.entries(names).map(([k,name])=>{
     const s=src[k]||{},incomplete=k==='business_log'&&s.coverage_complete!==true;
     const cls=s.available&&!incomplete?'ok':s.configured?'warn':'bad';
@@ -91,21 +90,5 @@ function renderTraffic(d){
 }
 function line(name,data,color){return{name,type:'line',data,showSymbol:false,connectNulls:false,smooth:false,lineStyle:{width:1.8,color},itemStyle:{color},areaStyle:name==='业务 RPM'?{color:'rgba(129,140,248,.08)'}:undefined}}
 function renderIngress(rows){const nodes=[...new Set(rows.map(x=>x.node))],colors=['#60a5fa','#a78bfa','#34d399','#f59e0b'],series=[];for(const[n,i]of nodes.map((n,i)=>[n,i])){const own=rows.filter(x=>x.node===n),color=colors[i%colors.length];series.push(line(n+' RPM',own.map(x=>[x.ts*1000,x.rpm]),color));series.push({...line(n+' 入口总占用',own.map(x=>[x.ts*1000,x.estimated_inflight]),color),yAxisIndex:1,lineStyle:{width:1,type:'solid',color}});series.push({...line(n+' 代理上游占用',own.map(x=>[x.ts*1000,x.estimated_upstream_inflight]),color),yAxisIndex:1,lineStyle:{width:1,type:'dashed',color}});series.push({...line(n+' P95延迟',own.map(x=>[x.ts*1000,x.latency_coverage>0?x.p95_latency_ms:null]),color),yAxisIndex:2,lineStyle:{width:1,type:'dotted',color}});series.push({...line(n+' P99延迟',own.map(x=>[x.ts*1000,x.latency_coverage>0?x.p99_latency_ms:null]),color),yAxisIndex:2,lineStyle:{width:1.5,type:'dashed',color}})}const c=chart('capIngressChart');if(!rows.length){c.clear();c.setOption({title:{text:'入口事实未启用或暂无数据',left:'center',top:'middle',textStyle:{color:'#64748b',fontSize:12}}});return}c.setOption({...noAnim,grid:{...noAnim.grid,right:110},legend:{...noAnim.legend,type:'scroll',data:series.map(x=>x.name)},yAxis:[{...noAnim.yAxis,name:'RPM'},{...noAnim.yAxis,name:'估算在途请求'},{...noAnim.yAxis,name:'延迟 ms',position:'right',offset:52}],series},true)}
-const infraMetricUnits={cpu:'CPU %',connections:'连接数',disk_queue:'磁盘队列',resp_ms:'响应耗时 ms'};
-function infraSeries(rows,currentNames,selection,metric){
-  const current=new Set(currentNames),selected=rows.filter(x=>x.metric===metric&&(selection==='@history'||(selection==='@current'?current.has(x.resource):x.resource===selection)));
-  const names=[...new Set(selected.map(x=>x.resource))].sort();
-  return names.map((name,i)=>line(name,selected.filter(x=>x.resource===name).map(x=>[x.ts*1000,x.value]),['#34d399','#60a5fa','#f59e0b','#fb7185','#a78bfa','#22d3ee'][i%6]));
-}
-function renderInfra(rows){
-  const resource=$('capInfraResource'),metric=$('capInfraMetric').value,currentNames=(state.report?.components||[]).map(x=>x.name);
-  const previous=resource.value||'@current',allNames=[...new Set([...currentNames,...rows.map(x=>x.resource)])].sort();
-  resource.innerHTML='<option value="@current">全部当前资源</option><option value="@history">全部区间资源（含历史）</option>'+allNames.map(name=>`<option value="${esc(name)}">${esc(name)}${currentNames.includes(name)?'':'（历史）'}</option>`).join('');
-  resource.value=previous==='@history'||allNames.includes(previous)?previous:'@current';
-  const series=infraSeries(rows,currentNames,resource.value,metric),c=chart('capInfraChart');
-  if(!series.length){c.clear();c.setOption({title:{text:'所选资源暂无该指标，缺失不代表零',left:'center',top:'middle',textStyle:{color:'#64748b',fontSize:12}}});return}
-  c.setOption({...noAnim,yAxis:{...noAnim.yAxis,name:infraMetricUnits[metric]},legend:{...noAnim.legend,type:'scroll',data:series.map(x=>x.name)},series},true);
-}
 function renderRanking(){const rows=state.report?.breakdowns?.[$('capRankType')?.value||'users']||[];if(!rows.length){$('capRanking').innerHTML='<div class="capacity-empty">当前筛选范围暂无负载事实</div>';return}$('capRanking').innerHTML='<table class="capacity-table"><thead><tr><th>名称</th><th>业务请求</th><th>平均 RPM</th><th>平均 TPM</th><th>平台日志稳定率</th></tr></thead><tbody>'+rows.map(x=>`<tr><td><span class="capacity-rank-name" title="${esc(x.label)}">${esc(x.label)}</span></td><td>${compact(x.requests)}</td><td>${compact(x.average_rpm)}</td><td>${compact(x.average_tpm)}</td><td title="已进入服务链路的日志口径">${pct(x.stability_pct)} · 仅日志</td></tr>`).join('')+'</tbody></table>'}
-function renderComponents(rows){if(!rows.length){$('capComponents').innerHTML='<div class="capacity-empty">暂无服务资源证据，不做扩容判断。</div>';return}$('capComponents').innerHTML='<table class="capacity-table"><thead><tr><th>服务/资源</th><th>类型</th><th>状态</th><th>CPU</th><th>容量建议</th><th>数据年龄</th></tr></thead><tbody>'+rows.map(x=>{const advice=x.status==='bad'?'优先排查，评估扩容':x.status==='warn'?'持续观察趋势':x.status==='ok'?'暂无扩容证据':'证据不足';return`<tr><td><span class="capacity-rank-name">${esc(x.name)}</span></td><td>${esc(x.type)}</td><td><span class="capacity-status ${esc(x.status)}">${x.status==='ok'?'正常':x.status==='warn'?'需关注':x.status==='bad'?'异常':'证据不足'}</span></td><td>${x.metrics?.cpu==null?'—':(+x.metrics.cpu).toFixed(1)+'%'}</td><td>${advice}</td><td>${age(x.age_sec)}</td></tr>`}).join('')+'</tbody></table>'}
 })();

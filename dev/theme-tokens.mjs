@@ -30,7 +30,7 @@ export const HTML_FILES = ['page.html', 'login.html', 'alert.html'];
 // JS files that build markup with inline style="..." attributes.
 export const JS_FILES = ['usage_logs.js', 'alerts.js', 'capacity.js', 'channel_data_status.js', 'channel_management.js',
   'channel_pricing_observations.js', 'customer_health.js', 'ecs_log_sources.js', 'finance.js', 'group_governance.js',
-  'incident.js', 'infra_assets.js', 'logchain.js', 'model_frt.js', 'model_report_dates.js', 'model_statistics.js',
+  'incident.js', 'logchain.js', 'model_frt.js', 'model_report_dates.js', 'model_statistics.js',
   'quantile_display.js', 'range_picker.js', 'stability.js', 'token_anomaly.js', 'view_refresh.js'];
 export const TOKENS_FILE = 'theme_tokens.css';
 

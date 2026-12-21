@@ -46,12 +46,7 @@ services:
       MONITOR_SESSION_SECRET: ${MONITOR_SESSION_SECRET:-local-acceptance-session-only}
       # 聚合结果只保存在有界本机内存；旧 Redis 环境变量即使残留也不会建立连接。
       # 本地验收硬性安全开关：不发邮件、不回填、不做 AWS/域名探测、不打外部心跳。
-      # 服务端监控页仅读已同步到本机 SQLite 的快照，页面可验收，不会触发探测。
       MONITOR_ALERTS_DISABLED: "true"
-      MONITOR_INFRA_ENABLED: "false"
-      MONITOR_INFRA_SNAPSHOT_READ_ONLY: "true"
-      # 可通过启动命令传入已下线资源名，验证历史采样会被隐藏。
-      MONITOR_INFRA_EXCLUDE_RESOURCES: ${MONITOR_INFRA_EXCLUDE_RESOURCES:-}
       MONITOR_HEARTBEAT_URL: ""
       # 本地验收重建后必须立即具备模型监控数据：启动时只补最近 1 小时，
       # 之后每 5 分钟采一个小重叠窗口。相比每小时一次的大窗口，单次只读

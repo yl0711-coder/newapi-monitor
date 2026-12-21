@@ -125,12 +125,12 @@ function dashboard(fetchImpl = () => {throw Error('network forbidden in renderer
   const page = source('page.html');
   vm.runInContext(page.match(/^function problemBuckets\(.*$/m)[0], context);
   vm.runInContext(source('stability.js').match(/^function comparisonPendingText\([^]*?^}/m)[0], context);
-  for (const name of ['syncTime', 'renderLocks', 'renderInfraOverview', 'problemSpan', 'problemDetail', 'renderBanner', 'renderSummary', 'dimensionLimitNotice', 'clearModelResult']) {
+  for (const name of ['syncTime', 'problemSpan', 'problemDetail', 'renderBanner', 'renderSummary', 'dimensionLimitNotice', 'clearModelResult']) {
     const declaration = page.match(new RegExp(`^function ${name}\\([^]*?^}`, 'm'));
     assert.ok(declaration, `production function ${name} must exist`);
     vm.runInContext(declaration[0], context);
   }
-  for (const name of ['esc', 'fmtAge', 'infraBadge', 'infraDot', 'countItem', 'fmtNum', 'fmtRate', 'fmtUSD', 'fmtTtft', 'fmtTok', 'fmtLat', 'frtClass', 'frtColor', 'frtField', 'infraCoverageNote', 'clock']) {
+  for (const name of ['esc', 'fmtAge', 'fmtNum', 'fmtRate', 'fmtUSD', 'fmtTtft', 'fmtTok', 'fmtLat', 'frtClass', 'frtColor', 'frtField', 'clock']) {
     const declaration = page.match(new RegExp(`^const ${name}=.*$`, 'm'));
     assert.ok(declaration, `production formatter ${name} must exist`);
     vm.runInContext(declaration[0], context);
@@ -139,22 +139,11 @@ function dashboard(fetchImpl = () => {throw Error('network forbidden in renderer
   const capacity = source('capacity.js');
   const capacityEnd = capacity.lastIndexOf('})();');
   assert.ok(capacityEnd > 0);
-  vm.runInContext(capacity.slice(0, capacityEnd) + '\nglobalThis.capacityTest={renderSources,renderKPIs,renderTraffic,infraSeries,age,load,state};\n' + capacity.slice(capacityEnd), context);
+  vm.runInContext(capacity.slice(0, capacityEnd) + '\nglobalThis.capacityTest={renderSources,renderKPIs,renderTraffic,age,load,state};\n' + capacity.slice(capacityEnd), context);
   const governance=source('group_governance.js'),governanceEnd=governance.lastIndexOf('})();');
   vm.runInContext(governance.slice(0,governanceEnd)+'\nglobalThis.governanceTest={renderHeader,state};\n'+governance.slice(governanceEnd),context);
   return {context, chartOptions, element: id => document.getElementById(id), html: id => document.getElementById(id).innerHTML};
 }
-
-test('ECS incomplete discovery is visible and does not change legacy coverage notes',()=>{
-  const {context}=dashboard();
-  const render=value=>{context.coverageResource=value;return vm.runInContext('infraCoverageNote(coverageResource)',context)};
-  assert.match(render({type:'ecs_service',metrics:{task_discovery_ok:0}}),/任务发现异常/);
-  assert.equal(render({type:'ecs_service',metrics:{task_discovery_ok:1}}),'');
-  assert.equal(render({type:'instance',metrics:{task_discovery_ok:0}}),'');
-  assert.equal(render({type:'ecs_service'}),'');
-  const text=render({type:'ecs_service',metrics:{task_discovery_ok:0},missing_metrics:['<img src=x>']});
-  assert.match(text,/采集不完整/);assert.match(text,/任务发现异常/);assert.doesNotMatch(text,/<img/);
-});
 
 test('RPM, TPM and stability have independent axes and preserve null gaps',()=>{
   const {context,chartOptions}=dashboard();
@@ -488,7 +477,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 const capacityReport = requests => ({meta: {sources: {}, from_ts: 100, to_ts: 200, bucket_seconds: 60},
-  summary: {current_business_rpm: requests}, options: {}, series: [], ingress: [], infra: [], components: []});
+  summary: {current_business_rpm: requests}, options: {}, series: [], ingress: []});
 const response = report => ({ok: true, status: 200, json: async () => report});
 
 test('capacity clears old results immediately and does not revive them after a failed query', async () => {
@@ -497,15 +486,15 @@ test('capacity clears old results immediately and does not revive them after a f
   const c = context.capacityTest;
   c.state.report = capacityReport(999);c.state.loaded = true;
   const options = {users: [{key: 'u', label: 'test user'}]};c.state.options = options;
-  for (const id of ['capKpis', 'capRanking', 'capComponents']) element(id).innerHTML = 'OLD';
+  for (const id of ['capKpis', 'capRanking']) element(id).innerHTML = 'OLD';
   element('capRangeMeta').textContent = 'OLD';
   element('capEconomics').querySelector('span').textContent = 'OLD';
   let cleared = 0;
-  for (const id of ['capTrafficChart', 'capIngressChart', 'capInfraChart']) c.state.charts[id] = {clear() {cleared++;}};
+  for (const id of ['capTrafficChart', 'capIngressChart']) c.state.charts[id] = {clear() {cleared++;}};
   const loading = c.load();
-  assert.equal(c.state.report, null);assert.equal(c.state.loaded, false);assert.equal(cleared, 3);
+  assert.equal(c.state.report, null);assert.equal(c.state.loaded, false);assert.equal(cleared, 2);
   assert.equal(c.state.options, options, 'filter options must survive while result values are cleared');
-  for (const id of ['capKpis', 'capRanking', 'capComponents']) assert.doesNotMatch(html(id), /OLD/);
+  for (const id of ['capKpis', 'capRanking']) assert.doesNotMatch(html(id), /OLD/);
   assert.match(element('capRangeMeta').textContent, /正在加载/);
   assert.doesNotMatch(element('capEconomics').querySelector('span').textContent, /OLD/);
   pending.reject(Error('query failed'));
@@ -583,21 +572,6 @@ test('capacity unknown ages never become negative or non-finite durations', () =
   assert.equal(context.capacityTest.age(120), '2分钟');
 });
 
-test('resource chart keeps all current resources without mixing metric units', () => {
-  const {context} = dashboard();
-  const current = Array.from({length: 12}, (_, i) => 'ecs/worker-' + i);
-  const rows = [...current, 'old-lightsail'].flatMap(resource => [
-    {resource, metric: 'cpu', ts: 1800000000, value: 20},
-    {resource, metric: 'resp_ms', ts: 1800000000, value: 999},
-  ]);
-  const currentCPU = context.capacityTest.infraSeries(rows, current, '@current', 'cpu');
-  assert.equal(currentCPU.length, 12);
-  assert.ok(currentCPU.every(s => s.data[0][1] === 20 && s.name !== 'old-lightsail'));
-  assert.equal(context.capacityTest.infraSeries(rows, current, '@history', 'cpu').length, 13);
-  const historical = context.capacityTest.infraSeries(rows, current, 'old-lightsail', 'resp_ms');
-  assert.equal(historical.length, 1);
-  assert.equal(historical[0].data[0][1], 999);
-});
 
 test('natural-day mismatch is explained on sync page, not in business amount slots', () => {
   const {context} = dashboard();
@@ -929,21 +903,6 @@ test('amount warnings do not hide a failed sync or quarantined evidence', () => 
   assert.match(html('cmUpstreamFunds'), /已暂停，待检测 · 金额待核验/);
   assert.match(html('cmUpstreamFunds'), /已隔离（不计入汇总）/);
   assert.doesNotMatch(html('cmUpstreamFunds'), /\$999/);
-});
-
-test('lock rows and overview distinguish missing evidence from an unexpected response', () => {
-  const {context, html} = dashboard();
-  context.renderLocks({locks: [{target: 'retired', status: 'nosample', locked: false, http_code: 0, age_sec: -1}]});
-  assert.match(html('tbLock'), /未判定/);
-  assert.doesNotMatch(html('tbLock'), /可绕过|锁失效/);
-  context.renderInfraOverview({overview: {status: 'nosample', locks_total: 2, locks_ok: 0, locks_bad: 0, locks_unknown: 2}, data_age_sec: -1});
-  assert.match(html('infraCounts'), /2 个未判定/);
-  assert.doesNotMatch(html('infraCounts'), /失效|响应异常/);
-  context.renderLocks({locks: [{target: 'origin', status: 'bad', locked: false, http_code: 500, age_sec: 1}]});
-  assert.match(html('tbLock'), /拦截响应异常（需核验）/);
-  assert.doesNotMatch(html('tbLock'), /可绕过/);
-  context.renderLocks({locks: [{target: 'origin', status: 'ok', locked: true, http_code: 403, age_sec: 1}]});
-  assert.match(html('tbLock'), /锁生效/);
 });
 
 test('paused scheduling sentinels never render Invalid Date', () => {

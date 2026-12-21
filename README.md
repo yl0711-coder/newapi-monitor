@@ -4,6 +4,8 @@
 
 > **new-api 上游监控** —— 零侵入、只读采样的旁路稳定性监控与邮件报警。
 
+主机健康、内存/磁盘、站点可用性和证书告警由 Lightsail / CloudWatch 承接。Monitor 不再轮询基础设施、接收旧主机上报或发布 hostagent 镜像。旧表保留，不清理历史数据。ECS 动态日志详情移至「同步状态」，业务容量、CloudWatch Logs 排障、内部运行保障告警和拒绝请求采集继续保留。详见 [迁移说明](docs/aws-managed-infra.md)。
+
 [![CI](https://github.com/yl0711-coder/newapi-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/yl0711-coder/newapi-monitor/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yl0711-coder/newapi-monitor)](https://goreportcard.com/report/github.com/yl0711-coder/newapi-monitor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -100,7 +102,7 @@ docker run -d --name newapi-monitor \
 | `MONITOR_RETENTION_DAYS` | 分钟级本地留存天数 | `7` |
 | `MONITOR_HOUR_RETENTION_DAYS` | 小时级汇总留存天数(长期趋势 + 同比环比) | `90` |
 | `MONITOR_BACKFILL_HOURS` | 来源 epoch 启动缺口配置；自动路径按持久水位且硬限 1 小时 | `1` |
-| `MONITOR_STABILITY_ENABLED` | 历史稳定性报表与原始问题采集开关；关闭不影响原模型/用量/服务端监控 | `true` |
+| `MONITOR_STABILITY_ENABLED` | 历史稳定性报表与原始问题采集开关；关闭不影响原模型/用量 | `true` |
 | `MONITOR_STABILITY_QUERY_MAX_DAYS` | 稳定性报表页面单次最大查询范围 | `90` |
 | `MONITOR_STABILITY_RETENTION_DAYS` | 稳定性本地数据留存；运行时至少取 `2×QUERY_MAX+1`，保证上一周期对比完整 | `181` |
 | `MONITOR_STABILITY_PROBLEM_SAMPLE_SECONDS` | 原始错误签名后台采样间隔；高峰时自动按本地游标续采 | `300` |

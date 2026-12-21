@@ -2,7 +2,6 @@ package monitor
 
 import (
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -55,35 +54,6 @@ func TestLegacyCollectorHealthDefaultsOnAndAllowsExplicitDisable(t *testing.T) {
 	t.Setenv(key, "false")
 	if LoadSettings().StabilityLegacyCollectorHealthEnabled {
 		t.Fatal("explicit false must exclude migrated legacy collectors from stability health")
-	}
-}
-
-func TestOriginLockTargetsAllowExplicitDisable(t *testing.T) {
-	const key = "MONITOR_ORIGIN_LOCK_TARGETS"
-	t.Setenv(key, "")
-	if got := LoadSettings().OriginLockTargets; got != "" {
-		t.Fatalf("explicit empty targets must disable probes, got %q", got)
-	}
-	t.Setenv(key, "current-origin.example:80")
-	if got := LoadSettings().OriginLockTargets; got != "current-origin.example:80" {
-		t.Fatalf("configured target was replaced: %q", got)
-	}
-	if err := os.Unsetenv(key); err != nil {
-		t.Fatal(err)
-	}
-	if got := LoadSettings().OriginLockTargets; got != "" {
-		t.Fatalf("unset targets must not probe retired infrastructure: %q", got)
-	}
-}
-
-func TestLoadSettingsProbeDomainsExcludeRetiredRoutepath(t *testing.T) {
-	t.Setenv("MONITOR_PROBE_DOMAINS", "")
-	domains := LoadSettings().ProbeDomains
-	if strings.Contains(domains, "routepath.link") {
-		t.Fatalf("retired routepath.link must not be present in default probes: %q", domains)
-	}
-	if domains != "nexusapi.link,pathgo.link,us.nexusapi.link" {
-		t.Fatalf("unexpected default probe domains: %q", domains)
 	}
 }
 
@@ -184,7 +154,6 @@ func TestLocalAuthBypassIsExplicitAndFailsClosed(t *testing.T) {
 		{LocalAuthBypass: true, LocalSnapshotOnly: true, UpstreamFundsSyncEnabled: true, AlertsDisabled: true},
 		{LocalAuthBypass: true, LocalSnapshotOnly: true, ChannelCostClosureEnabled: true, AlertsDisabled: true},
 		{LocalAuthBypass: true, LocalSnapshotOnly: true, NginxEnabled: true, AlertsDisabled: true},
-		{LocalAuthBypass: true, LocalSnapshotOnly: true, InfraEnabled: true, AlertsDisabled: true},
 		{LocalAuthBypass: true, LocalSnapshotOnly: true, HeartbeatURL: "https://example.com"},
 		{LocalAuthBypass: true, LocalSnapshotOnly: true},
 	}
@@ -319,31 +288,6 @@ func TestValidateUpstreamPricingLedgerSettings(t *testing.T) {
 		if err := validateUpstreamPricingLedgerSettings(cfg); err == nil {
 			t.Fatalf("invalid pricing ledger settings[%d] accepted", i)
 		}
-	}
-}
-
-func TestLoadSettingsInfraSnapshotReadOnly(t *testing.T) {
-	t.Setenv("MONITOR_INFRA_ENABLED", "false")
-	t.Setenv("MONITOR_INFRA_SNAPSHOT_READ_ONLY", "true")
-	s := LoadSettings()
-	if s.InfraEnabled {
-		t.Fatal("snapshot-only mode must not enable active infra probes")
-	}
-	if !s.InfraSnapshotReadOnly {
-		t.Fatal("snapshot-only mode must be loaded explicitly")
-	}
-	m := &Monitor{cfg: s}
-	if !m.InfraEnabled() {
-		t.Fatal("stored infra snapshots must remain readable in local acceptance")
-	}
-}
-
-func TestInfraSnapshotReadOnlyIsOffByDefault(t *testing.T) {
-	t.Setenv("MONITOR_INFRA_ENABLED", "false")
-	t.Setenv("MONITOR_INFRA_SNAPSHOT_READ_ONLY", "false")
-	s := LoadSettings()
-	if (&Monitor{cfg: s}).InfraEnabled() {
-		t.Fatal("infra page must remain disabled when neither active nor snapshot mode is enabled")
 	}
 }
 

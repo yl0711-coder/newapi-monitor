@@ -109,14 +109,6 @@ type capacityIngressPoint struct {
 	EstimatedUpstreamInflight float64 `json:"estimated_upstream_inflight"`
 }
 
-type capacityInfraPoint struct {
-	Ts       int64   `json:"ts"`
-	Resource string  `json:"resource"`
-	RType    string  `json:"rtype"`
-	Metric   string  `json:"metric"`
-	Value    float64 `json:"value"`
-}
-
 type capacityEconomics struct {
 	Available bool   `json:"available"`
 	Note      string `json:"note"`
@@ -130,8 +122,6 @@ type capacityReport struct {
 	Breakdowns map[string][]capacityBreakdown `json:"breakdowns"`
 	Options    map[string][]capacityOption    `json:"options"`
 	Ingress    []capacityIngressPoint         `json:"ingress"`
-	Infra      []capacityInfraPoint           `json:"infra"`
-	Components []InfraResource                `json:"components"`
 	Economics  capacityEconomics              `json:"economics"`
 }
 
@@ -198,14 +188,6 @@ type capacityIngressRow struct {
 	Latency15To30s    int64 `gorm:"column:latency15_to30s"`
 	Latency30To60s    int64 `gorm:"column:latency30_to60s"`
 	LatencyOver60s    int64 `gorm:"column:latency_over60s"`
-}
-
-type capacityInfraRow struct {
-	Ts       int64   `gorm:"column:ts"`
-	Resource string  `gorm:"column:resource"`
-	RType    string  `gorm:"column:rtype"`
-	Metric   string  `gorm:"column:metric"`
-	Value    float64 `gorm:"column:value"`
 }
 
 func capacityBucketSeconds(hours int) int64 {
@@ -464,31 +446,6 @@ func (m *Monitor) buildCapacityReportFiltered(ctx context.Context, from, to, buc
 	report.Ingress = ingress
 	report.Meta.Sources["nginx_ingress"] = ingressSource
 
-	infra, infraSource := m.readCapacityInfra(ctx, from, to, bucket, now)
-	report.Infra = infra
-	report.Meta.Sources["infrastructure"] = infraSource
-	if m.InfraEnabled() {
-		snap, err := m.computeInfraSnapshotContext(ctx, now)
-		if err != nil {
-			// Infrastructure is optional context, not the RPM/TPM source.
-			// Keep business facts, but never present failed components as healthy.
-			infraSource.Available = false
-			infraSource.Note = "基础设施当前快照暂不可用；业务 RPM/TPM 仍按已采集事实展示。"
-			report.Meta.Sources["infrastructure"] = infraSource
-			return report, nil
-		}
-		report.Components = append(report.Components, snap.Instances...)
-		if len(snap.Databases) > 0 {
-			report.Components = append(report.Components, snap.Databases...)
-		} else if snap.Database != nil {
-			report.Components = append(report.Components, *snap.Database)
-		}
-		if len(snap.LoadBalancers) > 0 {
-			report.Components = append(report.Components, snap.LoadBalancers...)
-		} else if snap.LB != nil {
-			report.Components = append(report.Components, *snap.LB)
-		}
-	}
 	return report, nil
 }
 
@@ -1007,55 +964,4 @@ func (m *Monitor) readCapacityIngress(ctx context.Context, from, to, bucket, now
 		note = "Nginx 本地事实不可用；业务 RPM/TPM 仍可用。"
 	}
 	return out, capacitySource{Available: err == nil && watermark > 0, Configured: configured, Watermark: watermark, AgeSec: capacityAge(now, watermark), Rows: total, Note: note}
-}
-
-func (m *Monitor) readCapacityInfra(ctx context.Context, from, to, bucket, now int64) ([]capacityInfraPoint, capacitySource) {
-	ctx, cancel := context.WithTimeout(ctx, infraReadTimeout)
-	defer cancel()
-	if err := m.lockInfraAggregate(ctx); err != nil {
-		return nil, capacitySource{Configured: m.InfraEnabled(), Note: "基础设施读取等待超时或已取消；不影响业务 RPM/TPM。"}
-	}
-	defer m.infraAggregateMu.Unlock()
-
-	// 页面首版只返回用于判断容量瓶颈的四条时序；内存/存储/容器等
-	// 当前值由 components 快照提供。这个白名单把 7 天响应体限制在可预期范围。
-	allowed := []string{"cpu", "connections", "disk_queue", "resp_ms"}
-	marks := strings.TrimRight(strings.Repeat("?,", len(allowed)), ",")
-	managedFilter := ""
-	if m.cfg.InfraManagedAWSDisabled {
-		managedFilter = ` AND rtype <> 'ecs_service'
-			AND resource NOT LIKE 'ecs/%'
-			AND resource NOT LIKE 'rds/%'
-			AND resource NOT LIKE 'alb/%'`
-	}
-	args := []any{bucket, bucket, from, to}
-	for _, v := range allowed {
-		args = append(args, v)
-	}
-	var rows []capacityInfraRow
-	err := m.storeDB.WithContext(ctx).Raw(`SELECT (bucket_ts / ?) * ? ts, resource, rtype, metric, AVG(value) value
-		FROM infra_samples WHERE bucket_ts >= ? AND bucket_ts < ? AND metric IN (`+marks+`)`+managedFilter+`
-		GROUP BY ts,resource,rtype,metric ORDER BY ts,resource,metric`, args...).Scan(&rows).Error
-	var watermark int64
-	out := make([]capacityInfraPoint, 0, len(rows))
-	if err == nil {
-		for _, row := range rows {
-			out = append(out, capacityInfraPoint(row))
-		}
-		watermarkArgs := []any{from, to}
-		for _, v := range allowed {
-			watermarkArgs = append(watermarkArgs, v)
-		}
-		err = m.storeDB.WithContext(ctx).Raw(`SELECT COALESCE(MAX(bucket_ts),0) FROM infra_samples
-			WHERE bucket_ts >= ? AND bucket_ts < ? AND metric IN (`+marks+`)`+managedFilter, watermarkArgs...).Scan(&watermark).Error
-	}
-	note := "资源曲线与流量同轴用于相关性观察，不声称因果；日志事实暂无服务节点维度。"
-	if m.cfg.InfraManagedAWSDisabled {
-		note = "仅展示 Monitor 负责的 Lightsail 资源曲线；AWS 托管资源由 CloudWatch 统一监控。"
-	}
-	if err != nil {
-		out, rows, watermark = nil, nil, 0
-		note = "基础设施本地事实不可用；不影响业务 RPM/TPM。"
-	}
-	return out, capacitySource{Available: err == nil && watermark > 0, Configured: m.InfraEnabled(), Watermark: watermark, AgeSec: capacityAge(now, watermark), Rows: int64(len(rows)), Note: note}
 }

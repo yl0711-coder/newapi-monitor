@@ -34,22 +34,7 @@ func cleanupLocalTestStore(t *testing.T, m *Monitor) {
 
 func newTestMonitor(t *testing.T) *Monitor {
 	t.Helper()
-	// 用与 LoadSettings 一致的 infra 默认阈值,使百分比判级逻辑在测试中按默认值生效。
-	cfg := Settings{
-		InfraMemAvailWarnPct:     25,
-		InfraMemAvailBadPct:      15,
-		InfraStorageAvailWarnPct: 25,
-		InfraStorageAvailBadPct:  15,
-		InfraCPUWarnPct:          70,
-		InfraCPUBadPct:           85,
-		InfraBurstWarnPct:        20,
-		InfraDBFreeMemWarnMB:     512,
-		InfraDBFreeMemBadMB:      256,
-		ProbeLatencyWarnMs:       500,
-		ProbeLatencyBadMs:        1500,
-		ProbeCertWarnDays:        30,
-		ProbeCertBadDays:         7,
-	}
+	cfg := Settings{}
 	m := &Monitor{
 		cfg:     cfg,
 		chNames: map[string]string{},

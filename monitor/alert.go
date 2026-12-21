@@ -20,7 +20,7 @@ type AlertConfig struct {
 	Enabled  bool   `json:"enabled"`
 	SiteName string `json:"site_name"` // 站点显示名(默认取 new-api system_name,超管可改)
 
-	// 分类邮件开关:模型监控 / 服务端监控 两栏目各自独立(用户用量无邮件报警,不设开关)。
+	// 运行保障告警沿用原 server_alerts_enabled 设置，保留已有的通知选择。
 	// 关=该栏目命中规则时【不发邮件】,页面「最近告警」仍记录。
 	// ⚠️ 不能加 gorm:"default:true":布尔零值(false)会被 gorm 当"未设置"而不写列,被库默认 true 顶回——
 	// 曾导致"勾掉保存又自动勾上"的 bug。老库升级的默认开由 loadAlertConfig 的 migrated 判断兜底。
@@ -354,7 +354,7 @@ func anomalyRuleFor(c AlertConfig, r Row) string {
 	return ""
 }
 
-// alertCategory 按 kind 归四栏目:infra_*=服务端、anomaly_*=交付异常、
+// alertCategory 按 kind 归四栏目:infra_*=运行保障、anomaly_*=交付异常、
 // upstream_balance*=渠道余额，其余=模型(错误/采样器/燃烧)。
 // 交付异常单列一栏是刻意的:它必须能和错误告警分开开关、分开冷却。
 // 若并回 "model",就会被 ModelAlertsEnabled 一起管——那正是改造前的问题。

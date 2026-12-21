@@ -247,7 +247,6 @@ jobs:
             test -e /context/go.mod &&
             test -e /context/main.go &&
             test -e /context/monitor/page.html &&
-            test -e /context/cmd/hostagent/main.go &&
             test -e /context/cmd/nginxcollector/main.go &&
             test -e /context/internal/metering/field.go &&
             test -e /context/internal/localresource/errors.go &&
@@ -446,8 +445,6 @@ jobs:
         include:
           - image: newapi-monitor
             dockerfile: Dockerfile
-          - image: newapi-monitor-hostagent
-            dockerfile: cmd/hostagent/Dockerfile
           - image: newapi-monitor-nginxcollector
             dockerfile: cmd/nginxcollector/Dockerfile
           - image: newapi-monitor-ecslogagent
@@ -544,7 +541,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [newapi-monitor, newapi-monitor-hostagent, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
+        image: [newapi-monitor, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
     steps:
       - uses: actions/download-artifact@v4
         with:

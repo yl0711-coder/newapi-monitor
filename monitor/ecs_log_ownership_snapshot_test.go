@@ -79,7 +79,6 @@ func TestECSOwnershipOfflineSnapshotRejectsActiveConfiguration(t *testing.T) {
 		"lease":      func(s *Settings) { s.SourceLeaseRequired = true },
 		"upstream":   func(s *Settings) { s.UpstreamSyncEnabled = true },
 		"nginx":      func(s *Settings) { s.NginxEnabled = true },
-		"infra":      func(s *Settings) { s.InfraEnabled = true },
 		"cloudwatch": func(s *Settings) { s.CloudWatchLogsEnabled = true },
 		"alerts":     func(s *Settings) { s.AlertsDisabled = false },
 	} {

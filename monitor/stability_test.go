@@ -1562,12 +1562,12 @@ func TestStabilityDimensionGuardFailsClosedInsteadOfReturningPartialTotals(t *te
 }
 
 func TestStabilityPageIntegrationKeepsExistingMonitorAndPortalBoundaries(t *testing.T) {
-	for _, id := range []string{`id="tab-usage"`, `id="tab-model"`, `id="tab-server"`, `id="tab-stability"`, `id="tab-channels"`} {
+	for _, id := range []string{`id="tab-usage"`, `id="tab-model"`, `id="tab-stability"`, `id="tab-channels"`} {
 		if !strings.Contains(pageHTML, id) {
 			t.Fatalf("Monitor page missing %s", id)
 		}
 	}
-	order := []string{`data-tab="usage"`, `data-tab="channels"`, `data-tab="stability"`, `data-tab="model"`, `data-tab="server"`}
+	order := []string{`data-tab="usage"`, `data-tab="channels"`, `data-tab="stability"`, `data-tab="model"`}
 	last := -1
 	for _, marker := range order {
 		at := strings.Index(pageHTML, marker)
@@ -1576,8 +1576,8 @@ func TestStabilityPageIntegrationKeepsExistingMonitorAndPortalBoundaries(t *test
 		}
 		last = at
 	}
-	if !strings.Contains(pageHTML, "usageRefresh(true)") || !strings.Contains(pageHTML, "resizeModelCharts") || !strings.Contains(pageHTML, "loadInfra") {
-		t.Fatal("新页面接入时不应移除原有三页的关键交互")
+	if !strings.Contains(pageHTML, "usageRefresh(true)") || !strings.Contains(pageHTML, "resizeModelCharts") || strings.Contains(pageHTML, "loadInfra") {
+		t.Fatal("应保留用量与模型交互并移除旧服务端轮询")
 	}
 	if strings.Contains(portalHTML, "stability/report") || strings.Contains(portalHTML, "tab-stability") || strings.Contains(portalHTML, "channels/report") || strings.Contains(portalHTML, "tab-channels") {
 		t.Fatal("Usage Portal 不应接入 Monitor 稳定性报表或渠道管理")
@@ -1739,7 +1739,6 @@ func TestMonitorResponsiveShellAndWideTablesStayAdminOnly(t *testing.T) {
 		`monitor-table-scroll monitor-table-model"><table><thead id="thGroup"`,
 		`monitor-table-scroll monitor-table-model"><table><thead id="thChannel"`,
 		`monitor-table-scroll monitor-table-model"><table><thead id="thModel"`,
-		`monitor-table-scroll monitor-table-server"><table><thead id="thInst"`,
 		`monitor-table-scroll monitor-table-admin"><table><thead id="thGrp"`,
 		`monitor-table-scroll monitor-table-admin"><table><thead id="thUsr"`,
 		`function sizeUsageMatrix(table,dayCount,users)`,
@@ -1758,7 +1757,6 @@ func TestMonitorResponsiveShellAndWideTablesStayAdminOnly(t *testing.T) {
 		`.monitor-sidebar-toggle{display:flex;align-items:center;justify-content:center;gap:8px;flex:none`,
 		`.monitor-table-scroll{width:100%;max-width:100%;overflow-x:auto`,
 		`.monitor-table-model>table{min-width:1120px}`,
-		`.monitor-table-server>table{min-width:1180px}`,
 		`.monitor-table-admin>table{min-width:980px}`,
 	} {
 		if !strings.Contains(css, marker) {
