@@ -566,15 +566,6 @@ func env(k, def string) string {
 	return def
 }
 
-// envAllowEmpty is only for options where an explicit empty value disables
-// the feature. Other settings retain their existing empty-as-default policy.
-func envAllowEmpty(k, def string) string {
-	if v, present := os.LookupEnv(k); present {
-		return v
-	}
-	return def
-}
-
 func envCSV(k string) []string {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
