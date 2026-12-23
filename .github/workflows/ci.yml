@@ -1,17 +1,8 @@
-name: CI
+name: Runner v2 Monitor verify only
 
 on:
   push:
-    branches: [main, dev]
-    tags: ['v*']
-  pull_request:
-    branches: [main, dev]
-  workflow_dispatch:
-    inputs:
-      verify_only:
-        description: '仅验证：勾选后不发布；不勾选会按原流程推送 GHCR 镜像及生成运维工具包'
-        type: boolean
-        default: false
+    branches: ['fix/runner-v2-verify-20261223']
 
 permissions:
   contents: read
@@ -24,7 +15,7 @@ concurrency:
 
 jobs:
   secrets:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -34,11 +25,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.12'
+          cache: false
       # CLI is pinned and isolated from application dependencies. No action licence
       # or production credentials required; never upload reports containing secrets.
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: ''
       - name: Install pinned secret scanner outside the application module
         run: GOBIN="$RUNNER_TEMP/security-tools" go install github.com/zricethezav/gitleaks/v8@v8.30.0
       - name: Verify secret policy positive and negative controls
@@ -49,7 +42,7 @@ jobs:
   # 只在发布标签时复用同仓、同 main 基线、同一提交的成功 PR；证据不足仍做全量验证。
   # 规则见 docs/CI-规范.md 第 2 节。
   reuse:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -58,7 +51,7 @@ jobs:
       tested: ${{ steps.check.outputs.tested }}
     steps:
       - uses: actions/checkout@v4
-        if: github.ref_type == 'tag' && !inputs.verify_only
+        if: github.ref_type == 'tag'
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -67,7 +60,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFY_ONLY: ${{ inputs.verify_only }}
+          VERIFY_ONLY: 'true'
         run: |
           # 每个分支都写明原因；任何一项无法证明时 tested=false，完整测试。
           tested=false
@@ -110,7 +103,7 @@ jobs:
   test:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -122,6 +115,7 @@ jobs:
           # 与候选镜像构建链对齐到已修补的 Go 版本。不使用模糊的
           # 1.25，否则 runner 可能解析到存在可达标准库漏洞的 1.25.12。
           go-version: '1.26.12'
+          cache: false
       # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
       # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
       - name: Restore race build cache
@@ -158,6 +152,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: ''
       - name: Test dashboard rendering states without network
         run: node --test dev/tests/*.test.mjs
       - name: Reject unmaintained OpenPGP dependencies
@@ -180,19 +175,6 @@ jobs:
           test -n "$native_pattern"
           go test -count=1 -json -timeout 3m -run "$native_pattern" ./internal/monthlydraft | tee "$RUNNER_TEMP/monthly-native-scale.jsonl"
           node dev/check-monthly-test-coverage.mjs --results "$RUNNER_TEMP/monthly-native-scale.jsonl"
-      - name: Preserve monthly native scale evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: monthly-native-scale
-          path: |
-            ${{ runner.temp }}/monthly-native-inventory.txt
-            ${{ runner.temp }}/monthly-race-inventory.txt
-            ${{ runner.temp }}/monthly-native-scale.jsonl
-          if-no-files-found: ignore
-          retention-days: 7
-      # 两个大型测试包分别由 race-monitor / race-monthly 完整分片覆盖。
-      # 这里继续覆盖其余全部包，避免新增包静默逃离竞态检测。
       - name: Test non-monitor packages with race detector
         run: |
           mapfile -t packages < <(go list ./... | grep -Ev '/(monitor$|internal/monthlydraft$)')
@@ -304,7 +286,7 @@ jobs:
   race-monitor:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -320,9 +302,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.12'
+          cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: ''
       # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
       # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
       - name: Restore race build cache
@@ -341,12 +325,6 @@ jobs:
           go test -c -o "$RUNNER_TEMP/warm-monitor.test" ./monitor
           go test -race -c -o "$RUNNER_TEMP/warm-monthly-race.test" ./internal/monthlydraft
           go build -o "$RUNNER_TEMP/warm-nginxcollector" ./cmd/nginxcollector
-      - name: Save race build cache
-        if: matrix.job == 0 && steps.race-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/go-build
-          key: ${{ steps.race-cache.outputs.cache-primary-key }}
       - name: Test planned monitor race processes in parallel
         run: |
           echo "runner vCPU: $(nproc)"
@@ -361,25 +339,13 @@ jobs:
           for note in "$RUNNER_TEMP"/race/monitor-*-flaky.md "$RUNNER_TEMP"/race/monitor-*-race-advisory.md; do
             if test -s "$note"; then cat "$note" >> "$GITHUB_STEP_SUMMARY"; fi
           done
-      - name: Preserve timing evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: monitor-race-${{ matrix.job }}
-          path: |
-            ${{ runner.temp }}/race/monitor-*.jsonl
-            ${{ runner.temp }}/race/monitor-*-flaky.md
-            ${{ runner.temp }}/race/monitor-*-race-advisory.md
-          if-no-files-found: ignore
-          retention-days: 7
-
   # PRs are scanned too. No registry write credentials in the build/scan job.
   # All three images must pass before ANY image is published. Transfer the exact
   # scanned image, not a rebuild with potentially different base packages.
   race-monthly:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -395,9 +361,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.12'
+          cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: ''
       # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
       # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
       - name: Restore race build cache
@@ -422,22 +390,10 @@ jobs:
           for note in "$RUNNER_TEMP"/race/monthly-*-flaky.md "$RUNNER_TEMP"/race/monthly-*-race-advisory.md; do
             if test -s "$note"; then cat "$note" >> "$GITHUB_STEP_SUMMARY"; fi
           done
-      - name: Preserve timing evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: monthly-race-${{ matrix.job }}
-          path: |
-            ${{ runner.temp }}/race/monthly-*.jsonl
-            ${{ runner.temp }}/race/monthly-*-flaky.md
-            ${{ runner.temp }}/race/monthly-*-race-advisory.md
-          if-no-files-found: ignore
-          retention-days: 7
-
   # 扫描只读源码构建镜像，与测试同时开始；发布仍要求测试和扫描全部通过。
   image-security:
     needs: [secrets]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -467,6 +423,7 @@ jobs:
         if: matrix.image == 'newapi-monitor'
         with:
           go-version: '1.26.12'
+          cache: false
       - name: Fingerprint actual Monitor build inputs
         if: matrix.image == 'newapi-monitor'
         id: source
@@ -512,108 +469,3 @@ jobs:
           ignore-unfixed: false
           exit-code: '0'
           timeout: 10m
-      - name: Save scanned artifact
-        if: github.event_name != 'pull_request' && !inputs.verify_only
-        env:
-          IMAGE_NAME: ${{ matrix.image }}
-        run: docker save "monitor-security:$IMAGE_NAME" -o "$RUNNER_TEMP/scanned-image.tar"
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && !inputs.verify_only
-        with:
-          name: scanned-${{ matrix.image }}
-          path: ${{ runner.temp }}/scanned-image.tar
-          if-no-files-found: error
-          retention-days: 1
-
-  build-push:
-    needs: [reuse, test, race-monitor, race-monthly, secrets, image-security]
-    # 测试任务被跳过只在 reuse 证明同一提交已在 PR 上完整通过时允许；其他情况
-    # 三组测试都必须成功。密钥扫描和镜像漏洞扫描每次都必须成功。
-    if: >-
-      github.event_name != 'pull_request' && !inputs.verify_only && !cancelled() &&
-      needs.reuse.result == 'success' && needs.secrets.result == 'success' &&
-      needs.image-security.result == 'success' &&
-      (needs.reuse.outputs.tested == 'true' ||
-       (needs.test.result == 'success' && needs.race-monitor.result == 'success' && needs.race-monthly.result == 'success'))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      matrix:
-        image: [newapi-monitor, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: scanned-${{ matrix.image }}
-          path: ${{ runner.temp }}/scanned
-      - name: Load exact scanned image
-        run: docker load -i "$RUNNER_TEMP/scanned/scanned-image.tar"
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Publish exact scanned image without rebuilding
-        env:
-          IMAGE_NAME: ${{ matrix.image }}
-          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          test -n "$IMAGE_TAGS"
-          while IFS= read -r tag; do
-            test -n "$tag"
-            docker tag "monitor-security:$IMAGE_NAME" "$tag"
-            docker push "$tag"
-          done <<< "$IMAGE_TAGS"
-
-  # Host-side safety tools are not container images. Build them on the same
-  # tested Linux revision and publish checksums so production never receives
-  # an untraceable binary built by hand on an operator laptop.
-  build-nginx-ops-tools:
-    needs: [reuse, test, race-monitor, race-monthly, secrets, image-security]
-    # 测试任务被跳过只在 reuse 证明同一提交已在 PR 上完整通过时允许；其他情况
-    # 三组测试都必须成功。密钥扫描和镜像漏洞扫描每次都必须成功。
-    if: >-
-      github.event_name != 'pull_request' && !inputs.verify_only && !cancelled() &&
-      needs.reuse.result == 'success' && needs.secrets.result == 'success' &&
-      needs.image-security.result == 'success' &&
-      (needs.reuse.outputs.tested == 'true' ||
-       (needs.test.result == 'success' && needs.race-monitor.result == 'success' && needs.race-monthly.result == 'success'))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.12'
-      - name: Build static Linux amd64 tools
-        env:
-          CGO_ENABLED: '0'
-          GOOS: linux
-          GOARCH: amd64
-        run: |
-          mkdir -p dist
-          go build -trimpath -ldflags='-s -w' -o dist/nexusapi-nginxreopen ./cmd/nginxreopen
-          go build -trimpath -ldflags='-s -w' -o dist/nexusapi-nginxcursoraudit ./cmd/nginxcursoraudit
-          sha256sum dist/nexusapi-nginxreopen dist/nexusapi-nginxcursoraudit > dist/SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: nginx-ops-tools-linux-amd64
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
