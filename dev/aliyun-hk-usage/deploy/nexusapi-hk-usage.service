@@ -1,0 +1,26 @@
+[Unit]
+Description=Collect Hong Kong site usage into SLS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=nexusapi-hk-usage
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/nexusapi-hk-usage
+Environment=PYTHONPATH=/opt/nexusapi-hk-usage/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Mandatory references only; never put literal passwords or access keys here.
+EnvironmentFile=/etc/nexusapi-hk-usage/collector.conf
+ExecStart=/usr/bin/python3.11 -B /opt/nexusapi-hk-usage/collect.py sync
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=192M
+CPUQuota=25%
+TimeoutStartSec=60
+TimeoutStopSec=5
+KillMode=control-group

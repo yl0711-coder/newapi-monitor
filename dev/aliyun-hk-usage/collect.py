@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Independent HK usage collector. Import is offline; CLI actions are explicit."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import ssl
+import subprocess
+import time
+import urllib.request
+
+from resume import Files, RunDeadline, RUN_SECONDS, StateError, sync
+
+SITE = "aliyun-hk"
+LOGSTORE = "hk-usage"
+REGION = "cn-hongkong"
+GROUP_BYTES = 128 * 1024
+RECORD_BYTES = 16 * 1024
+
+USAGE_SQL = """
+SELECT /*+ MAX_EXECUTION_TIME(3000) */ l.id,l.created_at,l.type,l.user_id,
+       l.token_id,l.channel_id,l.`group`,l.model_name,l.request_id,
+       l.quota,l.prompt_tokens,l.completion_tokens,c.name AS channel_name,
+       JSON_EXTRACT(IF(JSON_VALID(l.other),l.other,'{}'),'$.cache_tokens') AS cache_read,
+       JSON_EXTRACT(IF(JSON_VALID(l.other),l.other,'{}'),'$.cache_write_tokens') AS cache_write,
+       JSON_EXTRACT(IF(JSON_VALID(l.other),l.other,'{}'),'$.cache_creation_tokens') AS cache_creation
+FROM newapi.logs AS l LEFT JOIN newapi.channels AS c ON c.id=l.channel_id
+WHERE l.created_at >= %s AND l.created_at < %s AND l.type IN (2,6)
+  AND (l.created_at > %s OR (l.created_at = %s AND l.id > %s))
+ORDER BY l.created_at,l.id LIMIT %s
+"""
+
+
+def required(name):
+    value = os.environ.get(name, "")
+    if not value or value != value.strip() or len(value) > 256:
+        raise StateError("required configuration is absent or invalid")
+    return value
+
+
+def role_credentials(cfg):
+    metadata = "http://100.100.100.200/latest"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(metadata + "/api/token", method="PUT",
+                                    headers={"X-aliyun-ecs-metadata-token-ttl-seconds": "120"})
+    with opener.open(request, timeout=3) as response:
+        token = response.read(4096).decode()
+    request = urllib.request.Request(metadata + "/meta-data/ram/security-credentials/" + cfg["role"],
+                                    headers={"X-aliyun-ecs-metadata-token": token})
+    with opener.open(request, timeout=3) as response:
+        credentials = json.load(response)
+    if credentials.get("Code") != "Success":
+        raise StateError("ECS role credentials unavailable")
+    return credentials
+
+
+class Adapters:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.db = None
+        self.client = None
+
+    def connection(self):
+        if self.db is None:
+            import pymysql  # Installed separately on the collecting host, not by this program.
+            tls = ssl.create_default_context(cafile=os.environ.get("HK_USAGE_DB_CA", "/etc/nexusapi-hk-usage/ca.pem"))
+            self.db = pymysql.connect(
+                host=self.cfg["host"], port=self.cfg["port"], user="hk_usage_ro",
+                password=reader_password(self.cfg), database="newapi", charset="utf8mb4",
+                autocommit=True, ssl=tls, connect_timeout=5, read_timeout=6, write_timeout=6,
+                cursorclass=pymysql.cursors.DictCursor,
+            )
+            with self.db.cursor() as cursor:
+                cursor.execute("SET SESSION TRANSACTION READ ONLY")
+        return self.db
+
+    def read_page(self, start, end, at, log_id, size):
+        with self.connection().cursor() as cursor:
+            cursor.execute(USAGE_SQL, (start, end, at, at, log_id, size))
+            return cursor.fetchall()
+
+    def post_group(self, bodies):
+        from aliyun.log import LogClient, LogItem, PutLogsRequest
+        if self.client is None:
+            credentials = role_credentials(self.cfg)
+            self.client = LogClient(
+                "https://cn-hongkong-intranet.log.aliyuncs.com",
+                credentials["AccessKeyId"], credentials["AccessKeySecret"],
+                securityToken=credentials["SecurityToken"], source=SITE,
+            )
+            self.client.timeout = 5
+        items = []
+        arrived = int(time.time())
+        for body in bodies:
+            item = LogItem()
+            item.set_time(arrived)
+            item.set_contents([("record_kind", "usage"), ("usage_json", body)])
+            items.append(item)
+        request = PutLogsRequest(self.cfg["project"], LOGSTORE, "hk-usage", SITE, items)
+        return self.client.put_logs(request).get_request_id()
+
+    def send_page(self, rows):
+        # Validate the entire SQL page before any partial group can leave.
+        bodies = [encoded_event(row) for row in rows]
+        group, size = [], 0
+        for body in bodies:
+            length = len(body.encode("utf-8"))
+            if group and size + length > GROUP_BYTES:
+                self.post_group(group)
+                group, size = [], 0
+            group.append(body)
+            size += length
+        if group:
+            self.post_group(group)
+
+    def partition(self, rows):
+        # Finish validation before returning any group to the checkpoint loop.
+        bodies = [encoded_event(row) for row in rows]
+        groups, group, size = [], [], 0
+        for row, body in zip(rows, bodies):
+            length = len(body.encode("utf-8"))
+            if group and size + length > GROUP_BYTES:
+                groups.append(group)
+                group, size = [], 0
+            group.append(row)
+            size += length
+        if group:
+            groups.append(group)
+        return groups
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+
+
+@contextmanager
+def hard_budget(seconds=RUN_SECONDS):
+    if not 0 < seconds <= RUN_SECONDS:
+        raise StateError("invalid collector time budget")
+    def expired(_signum, _frame):
+        raise RunDeadline()
+    previous = signal.getsignal(signal.SIGALRM)
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise StateError("collector requires its own timer")
+    signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("initialize", "adopt", "sync"))
+    parser.add_argument("--from-time", type=int)
+    args = parser.parse_args()
+    if args.from_time is not None and args.mode != "initialize":
+        parser.error("--from-time is only valid for initialize, not backfill")
+    adapter = None
+    try:
+        deadline = time.monotonic() + RUN_SECONDS
+        with hard_budget():
+            cfg = configuration()
+            state = Files(os.environ.get("HK_USAGE_STATE_DIR", "/var/lib/nexusapi-hk-usage"), cfg["binding"])
+            if args.mode == "initialize":
+                state.initialize(args.from_time, int(time.time()))
+                report = {"initialized": True}
+            elif args.mode == "adopt":
+                report = {"adopted": state.adopt_legacy()}
+            else:
+                adapter = Adapters(cfg)
+                report = sync(state, adapter.read_page, adapter.send_page, deadline=deadline,
+                              partition=adapter.partition)
+        print(json.dumps({"mode": args.mode, **report}))
+        return 0
+    except RunDeadline:
+        print(json.dumps({"mode": args.mode, "pending": True, "reason": "run_budget_exhausted"}))
+        return 0
+    except Exception as error:
+        out = {"mode": args.mode, "error_type": type(error).__name__}
+        if isinstance(error, StateError):
+            out["reason"] = str(error)
+        print(json.dumps(out))
+        return 1
+    finally:
+        if adapter is not None:
+            try:
+                adapter.close()
+            except Exception as error:
+                # Driver error strings may contain connection details.
+                print(json.dumps({"mode": args.mode, "phase": "close", "error_type": type(error).__name__}))
+                return 1
+
+
+def configuration():
+    cfg = json.loads(Path(os.environ.get("HK_USAGE_DB_CONFIG", "/etc/nexusapi-hk-usage/db.json")).read_text())
+    if (not re.fullmatch(r"[a-z0-9-]+\.mysql\.cnhk\.rds\.aliyuncs\.com", cfg["host"])
+            or type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535):
+        raise StateError("unexpected Hong Kong source endpoint")
+    cfg.update(project=required("HK_USAGE_SLS_PROJECT"), role=required("HK_USAGE_RAM_ROLE"),
+               secret=required("HK_USAGE_DB_SECRET_NAME"))
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", cfg["project"]):
+        raise StateError("unexpected SLS project")
+    identity = {key: cfg[key] for key in ("host", "port", "project")}
+    identity.update(site=SITE, logstore=LOGSTORE, database="newapi", user="hk_usage_ro")
+    cfg["binding"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return cfg
+
+
+def number(value):
+    if value is None or not re.fullmatch(r"[0-9]{1,16}", str(value)):
+        return None
+    return int(value)
+
+
+def event(row):
+    write = number(row["cache_write"])
+    if write is None:
+        write = number(row["cache_creation"])
+    return {"schema_version": 1, "record_kind": "usage", "site_id": SITE,
+            "source_log_id": row["id"], "created_at": row["created_at"],
+            "event_type": {2: "consume", 6: "refund"}[row["type"]],
+            "user_id": row["user_id"], "token_id": row["token_id"],
+            "channel_id": row["channel_id"], "channel_name": row["channel_name"],
+            "group": row["group"], "model": row["model_name"], "request_id": row["request_id"],
+            "quota": row["quota"], "prompt_tokens": row["prompt_tokens"],
+            "completion_tokens": row["completion_tokens"],
+            "cache_read_tokens": number(row["cache_read"]), "cache_write_tokens": write}
+
+
+def encoded_event(row):
+    data = event(row)
+    integer_keys = ("source_log_id", "created_at", "user_id", "token_id", "channel_id",
+                    "quota", "prompt_tokens", "completion_tokens")
+    for key in integer_keys:
+        value = data[key]
+        lower = -(2**63) if key == "quota" else (1 if key in ("source_log_id", "created_at") else 0)
+        if type(value) is not int or not lower <= value <= 2**63 - 1:
+            raise StateError("invalid source integer")
+    for key, limit in (("group", 256), ("model", 256), ("request_id", 256), ("channel_name", 2048)):
+        value = data[key]
+        if key == "channel_name" and value is None:
+            continue
+        if not isinstance(value, str) or len(value.encode("utf-8")) > limit or (key == "model" and not value):
+            raise StateError("invalid source text")
+    body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    # The receiver's Go encoder escapes HTML and U+2028/2029 when archiving.
+    # Check its encoded length too, or a source-valid record could poison a batch.
+    archived = body
+    for literal, escaped in (("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e"),
+                             ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
+        archived = archived.replace(literal, escaped)
+    if max(len(body.encode("utf-8")), len(archived.encode("utf-8"))) > RECORD_BYTES:
+        raise StateError("record exceeds receiver contract")
+    return body
+
+
+def reader_password(cfg):
+    result = subprocess.run(
+        [os.environ.get("HK_USAGE_ALIYUN_CLI", "/usr/local/bin/aliyun"), "oos", "GetSecretParameter",
+         "--mode", "EcsRamRole", "--ram-role-name", cfg["role"], "--region", REGION,
+         "--RegionId", REGION, "--Name", cfg["secret"], "--WithDecryption", "true",
+         "--read-timeout", "8", "--connect-timeout", "5"],
+        capture_output=True, timeout=18, check=False,
+    )
+    if result.returncode:
+        raise StateError("reader authentication failed")
+    value = json.loads(result.stdout)["Parameter"]["Value"]
+    if not re.fullmatch(r"[A-Za-z0-9_!$%()+\-=]{24,64}", value):
+        raise StateError("unexpected reader secret format")
+    return value
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

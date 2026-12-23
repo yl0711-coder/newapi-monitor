@@ -138,6 +138,8 @@ jobs:
         run: go run ./dev/funcsize
       - name: Test isolated AWS IAM registration bridge without credentials
         run: python3 -m unittest discover -s deploy/ecs-log-bridge -v
+      - name: Test bounded site usage collector with synthetic data and no credentials
+        run: python3 -B -m unittest discover -s dev/aliyun-hk-usage/tests -v
       - name: Test release backup retention and deployment guard with synthetic data only
         run: |
           python3 -B -m unittest discover -s deploy -p 'test_release_backup_retention.py' -v
@@ -260,6 +262,7 @@ jobs:
             test ! -e /context/.local-data &&
             test ! -e /context/tools &&
             test ! -e /context/dev/ecs_acceptance_run.py &&
+            test ! -e /context/dev/aliyun-hk-usage &&
             test ! -e /context/data &&
             test ! -e /context/secrets &&
             test ! -e /context/.env &&
