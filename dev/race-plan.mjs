@@ -145,6 +145,24 @@ export function racePlanForJob(name, listing, job, timings = loadRaceTimings(nam
     jobSeconds: plan.estimatedSeconds.slice(from, from + config.processes)};
 }
 
+// An opt-in layout for the exclusive v2 verification branch. Keep the measured
+// partitions and serial cases, and change only how many partitions share a job.
+export function racePlanForCapacityJob(name, listing, job, timings = loadRaceTimings(name), serial = loadRaceSerial(name)) {
+  const width = 2;
+  const plan = racePlan(listing, timings, racePackages[name], serial);
+  const parallelJobs = Math.ceil(plan.patterns.length / width);
+  const total = parallelJobs + plan.serialPatterns.length;
+  assert.ok(Number.isInteger(job) && job >= 0 && job < total, `invalid capacity job ${job}`);
+  if (job >= parallelJobs) {
+    const index = job - parallelJobs;
+    return {...plan, serialJob: true, mode: serial.mode ?? 'race',
+      jobPatterns: [plan.serialPatterns[index]], jobSeconds: [plan.serialSeconds[index]]};
+  }
+  const start = job * width;
+  return {...plan, serialJob: false, mode: 'race',
+    jobPatterns: plan.patterns.slice(start, start + width), jobSeconds: plan.estimatedSeconds.slice(start, start + width)};
+}
+
 // CLI: `node dev/race-plan.mjs <monitor|monthly> <job>` prints that job's
 // process patterns, one per line; `<job> --mode` prints how the job runs them;
 // `--verify` instead only checks coverage.
@@ -162,7 +180,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } else {
       const job = Number(raw);
       assert.ok(raw !== undefined && String(job) === raw, 'race job index required');
-      const plan = racePlanForJob(name, listing, job);
+      const planner = process.env.MONITOR_TRIAL_TWO_PROCESSES === '1'
+        ? racePlanForCapacityJob : racePlanForJob;
+      const plan = planner(name, listing, job);
       if (process.argv[4] === '--mode') {
         process.stdout.write(plan.mode + '\n');
         process.exit(0);
