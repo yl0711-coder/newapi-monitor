@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   secrets:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +49,7 @@ jobs:
   # 只在发布标签时复用同仓、同 main 基线、同一提交的成功 PR；证据不足仍做全量验证。
   # 规则见 docs/CI-规范.md 第 2 节。
   reuse:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -110,7 +110,7 @@ jobs:
   test:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -304,7 +304,7 @@ jobs:
   race-monitor:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -379,7 +379,7 @@ jobs:
   race-monthly:
     needs: [reuse]
     if: needs.reuse.outputs.tested != 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
     # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
     env:
@@ -437,7 +437,7 @@ jobs:
   # 扫描只读源码构建镜像，与测试同时开始；发布仍要求测试和扫描全部通过。
   image-security:
     needs: [secrets]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -535,7 +535,7 @@ jobs:
       needs.image-security.result == 'success' &&
       (needs.reuse.outputs.tested == 'true' ||
        (needs.test.result == 'success' && needs.race-monitor.result == 'success' && needs.race-monthly.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     permissions:
       contents: read
       packages: write
@@ -593,7 +593,7 @@ jobs:
       needs.image-security.result == 'success' &&
       (needs.reuse.outputs.tested == 'true' ||
        (needs.test.result == 'success' && needs.race-monitor.result == 'success' && needs.race-monthly.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
     permissions:
       contents: read
     steps:
