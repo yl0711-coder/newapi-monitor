@@ -1,0 +1,57 @@
+name: Runner v2 Monitor isolated monthly shard
+
+on:
+  push:
+    branches: ['fix/runner-v2-monitor-capacity-20261223']
+
+permissions:
+  contents: read
+
+jobs:
+  race-monthly:
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
+    # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
+    env:
+      GOFLAGS: -gcflags=modernc.org/...=-d=checkptr=0 -gcflags=github.com/glebarez/...=-d=checkptr=0
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # 0–3: three parallel processes each; 4: serial performance tests, one process.
+        job: [2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ''
+      # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
+      # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
+      - name: Restore race build cache
+        id: race-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - name: Test planned monthly statement race processes in parallel
+        run: |
+          echo "runner vCPU: $(nproc)"
+          dev/run-race-job.sh monthly "${{ matrix.job }}" "$RUNNER_TEMP/race"
+      - name: Summarize slow tests even on failure
+        if: always()
+        run: |
+          for report in "$RUNNER_TEMP"/race/monthly-*.jsonl; do
+            test -s "$report" || continue
+            node dev/summarize-race-tests.mjs "$report" "$(basename "$report" .jsonl)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          for note in "$RUNNER_TEMP"/race/monthly-*-flaky.md "$RUNNER_TEMP"/race/monthly-*-race-advisory.md; do
+            if test -s "$note"; then cat "$note" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+  # 扫描只读源码构建镜像，与测试同时开始；发布仍要求测试和扫描全部通过。
