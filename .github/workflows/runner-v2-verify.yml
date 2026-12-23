@@ -1,0 +1,471 @@
+name: Runner v2 Monitor verify only
+
+on:
+  push:
+    branches: ['fix/runner-v2-monitor-verify-20261223']
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request supersedes its unfinished run. Pushes
+# to main/dev and tags always finish (they publish images).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+jobs:
+  secrets:
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      # CLI is pinned and isolated from application dependencies. No action licence
+      # or production credentials required; never upload reports containing secrets.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ''
+      - name: Install pinned secret scanner outside the application module
+        run: GOBIN="$RUNNER_TEMP/security-tools" go install github.com/zricethezav/gitleaks/v8@v8.30.0
+      - name: Verify secret policy positive and negative controls
+        run: node dev/check-secret-policy.mjs "$RUNNER_TEMP/security-tools/gitleaks"
+      - name: Scan repository history for secrets (redacted)
+        run: '"$RUNNER_TEMP/security-tools/gitleaks" git --config .gitleaks.toml --redact=100 --no-banner --ignore-gitleaks-allow --log-opts="--all" .'
+
+  # 只在发布标签时复用同仓、同 main 基线、同一提交的成功 PR；证据不足仍做全量验证。
+  # 规则见 docs/CI-规范.md 第 2 节。
+  reuse:
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.ref_type == 'tag'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reuse a successful pull-request run of this exact commit
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_ONLY: 'true'
+        run: |
+          # 每个分支都写明原因；任何一项无法证明时 tested=false，完整测试。
+          tested=false
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            reason="不是标签运行，完整测试"
+          elif [ "$VERIFY_ONLY" = true ]; then
+            reason="仅验证模式，完整测试"
+          elif ! git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+            reason="当前 main 不是该提交的祖先（PR 测的合并结果不是该提交本身），完整测试"
+          elif ! git diff --quiet origin/main "$GITHUB_SHA" -- .github/workflows/ci.yml; then
+            reason="该提交的 ci.yml 与 main 不同，完整测试"
+          elif ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=pull_request&status=success&per_page=20"); then
+            reason="查询 PR 运行记录失败，完整测试"
+          else
+            base=$(git rev-parse origin/main)
+            # GitHub 只在 PR 仍打开时填 pull_requests；先合并再打标签会查不到，按完整测试处理。
+            run=$(jq -r --arg sha "$GITHUB_SHA" --arg base "$base" --arg repo "$GITHUB_REPOSITORY_ID" '
+              first(.workflow_runs[] |
+                select(.event == "pull_request" and .conclusion == "success" and .head_sha == $sha
+                  and (.head_repository.id | tostring) == $repo and (.pull_requests | length) == 1) |
+                select(.pull_requests[0] |
+                  .base.ref == "main" and .base.sha == $base and .head.sha == $sha
+                  and (.base.repo.id | tostring) == $repo and (.head.repo.id | tostring) == $repo) |
+                .id) // empty' <<<"$runs") || run=
+            if [[ "$run" =~ ^[0-9]+$ ]]; then
+              tested=true
+              reason="复用 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            else
+              reason="没有同仓、目标为当前 main、仍打开的唯一 PR 的成功运行，完整测试"
+            fi
+          fi
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+          {
+            echo "reuse pull-request CI result: $tested"
+            echo ""
+            echo "$reason"
+            if [ "$VERIFY_ONLY" = true ]; then echo ""; echo "仅验证：本次不导出镜像、不推送 GHCR、不生成运维工具包。"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: [reuse]
+    if: needs.reuse.outputs.tested != 'true'
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
+    # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
+    env:
+      GOFLAGS: -gcflags=modernc.org/...=-d=checkptr=0 -gcflags=github.com/glebarez/...=-d=checkptr=0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # 与候选镜像构建链对齐到已修补的 Go 版本。不使用模糊的
+          # 1.25，否则 runner 可能解析到存在可达标准库漏洞的 1.25.12。
+          go-version: '1.26.12'
+          cache: false
+      # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
+      # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
+      - name: Restore race build cache
+        id: race-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - run: go vet ./...
+      # 函数长度只许变好:新函数不得超过 120 行/40 个分支;基线里的旧长函数不得继续变长。
+      - name: Function size ratchet
+        run: go run ./dev/funcsize
+      - name: Test isolated AWS IAM registration bridge without credentials
+        run: python3 -m unittest discover -s deploy/ecs-log-bridge -v
+      - name: Test release backup retention and deployment guard with synthetic data only
+        run: |
+          python3 -B -m unittest discover -s deploy -p 'test_release_backup_retention.py' -v
+          python3 -B -m unittest discover -s deploy -p 'test_monitor_release*.py' -v
+      - name: Test offsite backup and restore with synthetic data only
+        run: |
+          command -v zstd
+          python3 -B -m unittest discover -s deploy -p 'test_monitor_offsite*.py' -v
+      - name: Test offline ECS cutover and rollback guard without credentials
+        run: python3 -m unittest discover -s dev -p 'test_ecs_cutover_preflight.py' -v
+      - name: Test local image runner safety without Docker or credentials
+        run: python3 -m unittest discover -s dev -p 'test_ecs_image_acceptance.py' -v
+      - name: Test offline ECS task contract and isolated IAM template
+        run: |
+          python3 -m unittest discover -s dev -p 'test_ecs_task*.py' -v
+          python3 -m unittest discover -s dev -p 'test_ecs_acceptance*.py' -v
+          python3 -m unittest discover -s dev -p 'test_ecs_split*.py' -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ''
+      - name: Test dashboard rendering states without network
+        run: node --test dev/tests/*.test.mjs
+      - name: Reject unmaintained OpenPGP dependencies
+        run: node dev/check-dependency-policy.mjs
+      - name: Test monthly statement preparation CLI with synthetic files
+        run: |
+          set -euo pipefail
+          go build -trimpath -o "$RUNNER_TEMP/monthlybillstage" ./cmd/monthlybillstage
+          MONTHLY_STAGE_TEST_BINARY="$RUNNER_TEMP/monthlybillstage" \
+            go test -race -count=1 -timeout 3m \
+              -run '^Test(PreparationCLI|AutomaticPreparationFilesCLIRoundTrip)$' ./internal/monthlydraft
+      # 最大规模仍用真实业务时限；race 在共享端到端逻辑和大规模原件审计中覆盖。
+      # 两套清单必须严格闭环，native 最大规模必须实际通过，不能靠跳过变绿。
+      - name: Verify complete monthly coverage and real-deadline maximum scale
+        run: |
+          set -euo pipefail
+          go test -list . ./internal/monthlydraft > "$RUNNER_TEMP/monthly-native-inventory.txt"
+          go test -race -list . ./internal/monthlydraft > "$RUNNER_TEMP/monthly-race-inventory.txt"
+          native_pattern="$(node dev/check-monthly-test-coverage.mjs "$RUNNER_TEMP/monthly-native-inventory.txt" "$RUNNER_TEMP/monthly-race-inventory.txt")"
+          test -n "$native_pattern"
+          go test -count=1 -json -timeout 3m -run "$native_pattern" ./internal/monthlydraft | tee "$RUNNER_TEMP/monthly-native-scale.jsonl"
+          node dev/check-monthly-test-coverage.mjs --results "$RUNNER_TEMP/monthly-native-scale.jsonl"
+      - name: Test non-monitor packages with race detector
+        run: |
+          mapfile -t packages < <(go list ./... | grep -Ev '/(monitor$|internal/monthlydraft$)')
+          test "${#packages[@]}" -gt 0
+          go test -race -timeout 20m "${packages[@]}"
+      - name: Check reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+          install-mode: goinstall # 用 runner 的 Go 现编译,避免预编译版 Go 低于 go.mod 目标版本
+      # 放在代码测试之后：探针会在工作树创建假数据，不能让它影响 Go 测试环境。
+      - name: Verify Docker build context isolation
+        run: |
+          mkdir -p .local-data tools data secrets .context-probe/nested
+          touch .local-data/ci-sensitive.db
+          touch tools/ci-local-tool.txt
+          touch data/ci-runtime.db
+          touch secrets/ci-secret.env
+          touch .env .env.local ci-sensitive.db ci-secret.env
+          touch .context-probe/nested/ci-sensitive.db
+          touch .context-probe/nested/ci-secret.env
+          touch .context-probe/nested/.env.production
+          touch .context-probe/nested/ci-sensitive.db-journal
+          touch .context-probe/nested/ci-sensitive.db-wal
+          touch .context-probe/nested/ci-sensitive.db-shm
+          touch .context-probe/nested/ci-sensitive.db.backup
+          touch .context-probe/nested/ci-sensitive.sqlite
+          touch .context-probe/nested/ci-sensitive.sqlite3
+          touch .context-probe/nested/ci-sensitive.sqlite-wal
+          touch .context-probe/nested/ci-private.pem
+          touch .context-probe/nested/ci-private.key
+          touch .context-probe/nested/ci-client.p12
+          touch .context-probe/nested/ci-client.pfx
+          touch local-untracked.txt
+          touch .context-probe/nested/customer-export.csv
+          touch monitor/ci-local-config.json
+          touch internal/metering/ci-probe_test.go
+          touch internal/metering/ci-local-config.json
+          touch internal/localresource/ci-probe_test.go
+          touch internal/localresource/ci-local-config.json
+          touch internal/observability/ci-probe_test.go
+          touch internal/observability/ci-local-config.json
+          touch internal/observability/schema/ci-local-config.json
+          touch internal/usagebill/ci-probe_test.go
+          touch internal/usagebill/ci-local-config.json
+          touch internal/usagebill/exportjobs/ci-probe_test.go
+          touch internal/usagebill/exportjobs/ci-local-config.json
+          docker build -f .github/Dockerfile.context-check -t newapi-monitor-context-audit:${{ github.run_id }} .
+          docker run --rm --entrypoint sh newapi-monitor-context-audit:${{ github.run_id }} -ec '
+            test -e /context/go.mod &&
+            test -e /context/main.go &&
+            test -e /context/monitor/page.html &&
+            test -e /context/cmd/nginxcollector/main.go &&
+            test -e /context/internal/metering/field.go &&
+            test -e /context/internal/localresource/errors.go &&
+            test -e /context/internal/observability/contract.go &&
+            test -e /context/internal/observability/identifiers.go &&
+            test -e /context/internal/observability/metrics.go &&
+            test -e /context/internal/observability/schema.go &&
+            test -e /context/internal/observability/schema/observability.v1.schema.json &&
+            test -e /context/internal/usagebill/exportjobs/jobs.go &&
+            test -e /context/internal/usagebill/exportjobs/recovery.go &&
+            test ! -e /context/.local-data &&
+            test ! -e /context/tools &&
+            test ! -e /context/dev/ecs_acceptance_run.py &&
+            test ! -e /context/data &&
+            test ! -e /context/secrets &&
+            test ! -e /context/.env &&
+            test ! -e /context/.env.local &&
+            test ! -e /context/ci-sensitive.db &&
+            test ! -e /context/ci-secret.env &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.db &&
+            test ! -e /context/.context-probe/nested/ci-secret.env &&
+            test ! -e /context/.context-probe/nested/.env.production &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.db-journal &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.db-wal &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.db-shm &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.db.backup &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.sqlite &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.sqlite3 &&
+            test ! -e /context/.context-probe/nested/ci-sensitive.sqlite-wal &&
+            test ! -e /context/.context-probe/nested/ci-private.pem &&
+            test ! -e /context/.context-probe/nested/ci-private.key &&
+            test ! -e /context/.context-probe/nested/ci-client.p12 &&
+            test ! -e /context/.context-probe/nested/ci-client.pfx &&
+            test ! -e /context/local-untracked.txt &&
+            test ! -e /context/.context-probe/nested/customer-export.csv &&
+            test ! -e /context/monitor/ci-local-config.json &&
+            test ! -e /context/internal/metering/ci-probe_test.go &&
+            test ! -e /context/internal/metering/ci-local-config.json &&
+            test ! -e /context/internal/localresource/ci-probe_test.go &&
+            test ! -e /context/internal/localresource/ci-local-config.json &&
+            test ! -e /context/internal/observability/ci-probe_test.go &&
+            test ! -e /context/internal/observability/ci-local-config.json &&
+            test ! -e /context/internal/observability/schema/ci-local-config.json &&
+            test ! -e /context/internal/usagebill/ci-probe_test.go &&
+            test ! -e /context/internal/usagebill/ci-local-config.json &&
+            test ! -e /context/internal/usagebill/exportjobs/ci-probe_test.go &&
+            test ! -e /context/internal/usagebill/exportjobs/ci-local-config.json
+          '
+
+  # 保留全部竞态检测，标准见 docs/CI-规范.md。每个包按实测耗时
+  # （dev/*-race-timings.json）把测试分给 jobs × processes 个进程；每台 runner
+  # 只编译一次 race 测试程序，再同时跑本任务的 3 个进程（测试本身串行，单进程
+  # 只用得上 4 核里的 1 核）。dev/race-plan.mjs 用 race 编译出的实际清单分配，
+  # 并证明每项测试恰好属于一个进程；任务数与 dev/race-plan.mjs 的配置一致。
+  race-monitor:
+    needs: [reuse]
+    if: needs.reuse.outputs.tested != 'true'
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
+    # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
+    env:
+      GOFLAGS: -gcflags=modernc.org/...=-d=checkptr=0 -gcflags=github.com/glebarez/...=-d=checkptr=0
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # 0–8: three parallel processes each; 9–13: serial (wall-clock budget) tests, one process each.
+        job: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ''
+      # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
+      # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
+      - name: Restore race build cache
+        id: race-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      # 只由第 0 个任务编译并保存一次，其他任务直接复用，避免 18 个任务重复上传。
+      - name: Warm race build cache
+        if: matrix.job == 0 && steps.race-cache.outputs.cache-hit != 'true'
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/warm-monitor-race.test" ./monitor
+          go test -c -o "$RUNNER_TEMP/warm-monitor.test" ./monitor
+          go test -race -c -o "$RUNNER_TEMP/warm-monthly-race.test" ./internal/monthlydraft
+          go build -o "$RUNNER_TEMP/warm-nginxcollector" ./cmd/nginxcollector
+      - name: Test planned monitor race processes in parallel
+        run: |
+          echo "runner vCPU: $(nproc)"
+          dev/run-race-job.sh monitor "${{ matrix.job }}" "$RUNNER_TEMP/race"
+      - name: Summarize slow tests even on failure
+        if: always()
+        run: |
+          for report in "$RUNNER_TEMP"/race/monitor-*.jsonl; do
+            test -s "$report" || continue
+            node dev/summarize-race-tests.mjs "$report" "$(basename "$report" .jsonl)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          for note in "$RUNNER_TEMP"/race/monitor-*-flaky.md "$RUNNER_TEMP"/race/monitor-*-race-advisory.md; do
+            if test -s "$note"; then cat "$note" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+  # PRs are scanned too. No registry write credentials in the build/scan job.
+  # All three images must pass before ANY image is published. Transfer the exact
+  # scanned image, not a rebuild with potentially different base packages.
+  race-monthly:
+    needs: [reuse]
+    if: needs.reuse.outputs.tested != 'true'
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    # race 检测完全照旧；只对纯 Go SQLite 第三方库（modernc.org、glebarez）关闭 race 附带的
+    # unsafe 指针检查（checkptr），本仓代码照常检查。不能用 -race=false（会产生误报）。见 docs/CI-规范.md。
+    env:
+      GOFLAGS: -gcflags=modernc.org/...=-d=checkptr=0 -gcflags=github.com/glebarez/...=-d=checkptr=0
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # 0–3: three parallel processes each; 4: serial performance tests, one process.
+        job: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ''
+      # setup-go 的缓存按 go.sum 只保存一次，不含 race 编译产物，所以每个任务原来都要
+      # 从头编译约 2 分 20 秒。race 编译缓存单独按提交保存，从最近一次恢复。
+      - name: Restore race build cache
+        id: race-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - name: Test planned monthly statement race processes in parallel
+        run: |
+          echo "runner vCPU: $(nproc)"
+          dev/run-race-job.sh monthly "${{ matrix.job }}" "$RUNNER_TEMP/race"
+      - name: Summarize slow tests even on failure
+        if: always()
+        run: |
+          for report in "$RUNNER_TEMP"/race/monthly-*.jsonl; do
+            test -s "$report" || continue
+            node dev/summarize-race-tests.mjs "$report" "$(basename "$report" .jsonl)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          for note in "$RUNNER_TEMP"/race/monthly-*-flaky.md "$RUNNER_TEMP"/race/monthly-*-race-advisory.md; do
+            if test -s "$note"; then cat "$note" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+  # 扫描只读源码构建镜像，与测试同时开始；发布仍要求测试和扫描全部通过。
+  image-security:
+    needs: [secrets]
+    runs-on: [self-hosted, linux, x64, nexus-monitor-build]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: newapi-monitor
+            dockerfile: Dockerfile
+          - image: newapi-monitor-nginxcollector
+            dockerfile: cmd/nginxcollector/Dockerfile
+          - image: newapi-monitor-ecslogagent
+            dockerfile: cmd/ecslogagent/Dockerfile
+          - image: newapi-monitor-nginxcollector-ecs
+            dockerfile: cmd/nginxcollector/Dockerfile.ecs-isolated
+    steps:
+      - uses: actions/checkout@v4
+      - name: Candidate image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: actions/setup-go@v5
+        if: matrix.image == 'newapi-monitor'
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Fingerprint actual Monitor build inputs
+        if: matrix.image == 'newapi-monitor'
+        id: source
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+        run: echo "sha256=$(go run ./cmd/buildmanifest)" >> "$GITHUB_OUTPUT"
+      - name: Build local candidate only
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          # Reuse Go build cache, never yesterday's apk security-upgrade layer.
+          pull: true
+          no-cache-filters: runtime
+          load: true
+          push: false
+          tags: monitor-security:${{ matrix.image }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+            SOURCE_MANIFEST_SHA256=${{ steps.source.outputs.sha256 }}
+      - name: Block high and critical runtime OS vulnerabilities (including unfixed)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          version: v0.74.0
+          image-ref: monitor-security:${{ matrix.image }}
+          scanners: vuln
+          vuln-type: os
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '1'
+          timeout: 10m
+      - name: Report remaining runtime OS advisories
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          version: v0.74.0
+          image-ref: monitor-security:${{ matrix.image }}
+          scanners: vuln
+          vuln-type: os
+          severity: UNKNOWN,LOW,MEDIUM
+          ignore-unfixed: false
+          exit-code: '0'
+          timeout: 10m
