@@ -1,0 +1,151 @@
+'use strict';
+(() => {
+ const el=id=>document.getElementById(id),state=el('state');
+ const earningsOnly=document.body?.dataset?.earningsOnly==='true';
+ const messages={AUTH_REQUIRED:'请登录',DENIED:'授权已变化，请重新登录',NOT_FOUND:'当前版本已失效或不可访问，请重新选择月份',INVALID:'请检查输入',RETRY_LATER:'尝试过于频繁，请稍后重试',OUTCOME_UNKNOWN:'操作结果待确认，请勿重复提交；请联系管理员核查',UNAVAILABLE:'服务暂不可用，请稍后重试'};
+ let active=true,busy=false,generation=0,page=null,purpose='';
+ const purposes=earningsOnly?['earnings']:['roster','usage','earnings','daily'];
+ function wipe(){page=null;el('customers').replaceChildren();el('coverage').textContent='';el('more').hidden=true;if(earningsOnly){el('earnings-summary').hidden=true;el('earnings-total').textContent='—';el('earnings-total-note').textContent='';el('earnings-customer-count').textContent='';}}
+ function earningsSummary(items){
+  if(!earningsOnly)return;
+  let total=0n,pending=0;for(const item of items){if(item.estimate_fen===undefined)pending++;else total+=BigInt(item.estimate_fen);}
+  const abs=total<0n?-total:total;
+  el('earnings-total').textContent=!items.length?'—':pending===items.length?'待确认':(total<0n?'-¥':'¥')+(abs/100n).toLocaleString('en-US')+'.'+String(abs%100n).padStart(2,'0');
+  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无收益数据':'');
+  el('earnings-customer-count').textContent=items.length+' 家客户';el('earnings-summary').hidden=false;
+ }
+ function controls(){
+  for(const id of ['month','more','logout'])el(id).disabled=busy||!active;
+  for(const kind of purposes){const button=el('show-'+kind);button.disabled=busy||!active||!el('month').value;button.setAttribute('aria-pressed',String(purpose===kind));}
+  for(const name of ['login','activate','password'])el(name).querySelector('button').disabled=busy||!active;
+ }
+ async function send(path,data){
+  const csrf=document.cookie.split('; ').find(x=>x.startsWith('__Host-finance-csrf='))?.split('=')[1]||'';
+  const response=await fetch('/api/partner/v1'+path,{method:data?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{},body:data?JSON.stringify(data):undefined});
+  const value=await response.json();if(!response.ok)throw Object.assign(Error(messages[value.code]||'服务暂不可用'),{status:response.status});return value;
+ }
+ function fail(e){wipe();purpose='';state.textContent=e.message;if(e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;el('month').replaceChildren();}}
+ function money(value,scale=1000000n){
+  if(typeof value!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(value)||value==='-0')throw Error('金额待核对');
+  const n=BigInt(value);if(n<-9223372036854775808n||n>9223372036854775807n)throw Error('金额待核对');
+  const abs=n<0n?-n:n,cents=(abs*100n+scale/2n)/scale;
+  return (n<0n&&cents!==0n?'-¥':'¥')+(cents/100n)+'.'+(cents%100n).toString().padStart(2,'0');
+ }
+ // The summary states amounts only. A null cost means "not confirmed yet".
+ function monthly(item,card){
+  const m=item.monthly,integer=v=>{if(typeof v!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(v)||v==='-0'||BigInt(v)<-9223372036854775808n||BigInt(v)>9223372036854775807n)throw Error('月度金额待核对');return BigInt(v);};
+  if(!m||typeof m!=='object'||Array.isArray(m)||Object.keys(m).some(k=>!['revenue_micro','cost_micro','profit_micro'].includes(k)))throw Error('月度汇总待核对');
+  const revenue=integer(m.revenue_micro);
+  if(m.cost_micro===null||m.profit_micro===null){if(m.cost_micro!==null||m.profit_micro!==null)throw Error('月度汇总待核对');}
+  else if(revenue-integer(m.cost_micro)!==integer(m.profit_micro))throw Error('月度毛利不平');
+  if(item.estimate_fen!==undefined&&integer(item.estimate_fen)<0n)throw Error('预计收益待核对');
+  const grid=document.createElement('div');grid.className='monthly-grid';
+  for(const[label,key]of [['客户消费收入','revenue_micro'],['成本','cost_micro'],['毛利','profit_micro']]){const cell=document.createElement('div'),name=document.createElement('span'),value=document.createElement('strong');name.textContent=label;value.textContent=m[key]===null?'待确认':money(m[key]);cell.append(name);cell.append(value);grid.append(cell);}
+  card.append(grid);
+ }
+ function render(items,kind){
+  for(const item of items){
+   const card=document.createElement('details');card.className='customer';
+   const hasMonthly=item.monthly!==undefined;
+   if(hasMonthly&&kind!=='earnings')throw Error('月度字段未获准');
+   if(kind==='roster'&&(item.usage_micro!==undefined||item.estimate_fen!==undefined)||kind==='usage'&&(item.usage_micro===undefined||item.estimate_fen!==undefined)||kind==='earnings'&&(item.estimate_fen===undefined&&!hasMonthly||item.usage_micro!==undefined))throw Error('获准字段待核对');
+   if(kind==='daily'&&(item.usage_micro!==undefined||item.estimate_fen!==undefined||item.estimate_status!==undefined)||kind!=='daily'&&(item.days!==undefined||item.daily_cost_basis!==undefined))throw Error('获准字段待核对');
+   const title=document.createElement('summary'),name=document.createElement('span');name.className='customer-name';name.textContent=item.alias;title.append(name);card.append(title);
+   if(item.usage_micro!==undefined){const amount=document.createElement('span');amount.className='amount';amount.textContent=money(item.usage_micro)+' 人民币';title.append(amount);}
+   if(item.estimate_fen!==undefined){if(item.estimate_status!=='estimate_not_payable')throw Error('预计状态待核对');const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='预计收益 '+money(item.estimate_fen,100n)+' 人民币';title.append(amount);}
+   if(hasMonthly){if(item.estimate_status!=='estimate_not_payable')throw Error('月度状态待核对');if(item.estimate_fen===undefined){const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='预计收益 待确认';title.append(amount);}monthly(item,card);card.open=true;}
+   const status=document.createElement('span');status.className='customer-status';status.textContent=item.month+' · '+({roster:'客户信息',usage:'客户消费',earnings:'预计收益',daily:'消费明细'}[kind]);title.append(status);
+   if(kind==='earnings'){const help=document.createElement('p');help.className='review-help';help.textContent='如有账务疑问，请联系您的合作对接人。';card.append(help);}
+   if(item.basis==='current-calculation'){
+    const from=Date.parse(item.month+'-01T00:00:00+08:00')/1000;
+    if(typeof item.as_of!=='string'||!/^[1-9][0-9]*$/.test(item.as_of)||BigInt(item.as_of)>253402300799n||!Number.isFinite(from)||BigInt(item.as_of)<BigInt(from))throw Error('计算时间待核对');
+    const stamp=document.createElement('p');stamp.className='as-of';stamp.textContent='更新于 '+new Date(Number(item.as_of)*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})+'（北京时间）';card.append(stamp);
+   }else if(item.basis!=='fixed-close'||item.as_of)throw Error('来源版本待核对');
+   if(kind==='daily'){
+    card.open=true;
+    if(item.basis!=='current-calculation'||!['before_company_adjustments','after_company_adjustments'].includes(item.daily_cost_basis)||!Array.isArray(item.days)||!item.days.length||item.days.length>31)throw Error('日报口径待核对');
+    const count=document.createElement('span');count.className='daily-count';count.textContent=item.days.length+' 天组织日报 · 人民币';title.append(count);
+    const labels={known:'',provisional:'待确认',partial:'待确认',unavailable:'暂无数据',allocated:'',estimated:'预计',pending:'待确认',not_applicable:'不适用'};
+    const wrap=document.createElement('div');wrap.className='daily-scroll';const table=document.createElement('table');table.className='daily-table';
+    const head=document.createElement('tr');for(const text of ['北京时间','消费收入','成本']){const th=document.createElement('th');th.textContent=text;head.append(th);}table.append(head);
+    let previous='';
+    for(const day of item.days){
+     const stamp=Date.parse(day.day+'T00:00:00+08:00');
+     if(typeof day.day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day.day)||!Number.isFinite(stamp)||new Date(stamp+8*3600000).toISOString().slice(0,10)!==day.day||day.day.slice(0,7)!==item.month||day.day<=previous||day.day<item.from||day.day>=item.until)throw Error('日报日期待核对');previous=day.day;
+     const row=document.createElement('tr'),date=document.createElement('td');date.textContent=day.day;row.append(date);
+     for(const [field,status,known,missing]of [['revenue_micro','revenue_status',['known','provisional'],['partial','unavailable']],['cost_micro','cost_status',['allocated','estimated','provisional'],['pending','not_applicable']]]){
+      const td=document.createElement('td'),quality=day[status],value=day[field];
+      if(known.includes(quality)){if(typeof value!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(value)||value==='-0'||BigInt(value)<-9223372036854775808n||BigInt(value)>9223372036854775807n)throw Error('日报金额待核对');td.textContent=money(value)+(labels[quality]?' · '+labels[quality]:'');}
+      else if(missing.includes(quality)&&value===null)td.textContent=labels[quality];else throw Error('日报状态待核对');
+      row.append(td);
+     }
+     table.append(row);
+    }
+    wrap.append(table);card.insertBefore(wrap,card.children[1]);
+   }
+   el('customers').append(card);
+  }
+ }
+ async function load(append=false,kind=purpose){
+  if(busy||!active||!el('month').value||!purposes.includes(kind))return;
+  const current=++generation;purpose=kind;busy=true;if(!append)wipe();controls();
+  try{
+   const q=new URLSearchParams({month:el('month').value,limit:kind==='daily'?'5':earningsOnly?'100':'25'});
+   if(append){if(!page)return;q.set('view',page.view);q.set('cursor',page.next_cursor);}
+   let data=await send('/me/'+kind+'?'+q.toString());
+   if(!active||current!==generation)return;
+   if(data.month!==el('month').value||!Array.isArray(data.items))throw Error('返回版本待核对');
+   if(earningsOnly){
+    // Sum every authorized page of one pinned view, never just the first page
+    // or a different purpose. A failed/mixed/oversized view shows no total.
+    const selected=el('month').value,view=data.view,items=[],refs=new Set(),cursors=new Set();
+    if(typeof view!=='string'||! /^[a-f0-9]{64}$/.test(view))throw Error('收益版本待核对');
+    for(let count=0;;count++){
+     if(count>=50||data.view!==view||data.month!==selected||!Array.isArray(data.items)||data.items.length>100||typeof data.next_cursor!=='string'||data.next_cursor!==''&&! /^[a-f0-9]{64}$/.test(data.next_cursor))throw Error('收益汇总暂不可用，请稍后重试');
+     for(const item of data.items){if(typeof item.ref!=='string'||! /^[a-f0-9]{32}$/.test(item.ref)||refs.has(item.ref)||item.month!==selected)throw Error('客户收益版本待核对');refs.add(item.ref);items.push(item);}
+     if(!data.next_cursor)break;
+     if(cursors.has(data.next_cursor))throw Error('收益分页待核对');cursors.add(data.next_cursor);
+     data=await send('/me/earnings?'+new URLSearchParams({month:selected,limit:'100',view,cursor:data.next_cursor}));
+     if(!active||current!==generation)return;
+    }
+    page=data;render(items,'earnings');earningsSummary(items);el('more').hidden=true;state.textContent=items.length?'收益已更新。':'暂无可查看的收益。';return;
+   }
+   page=data;render(data.items,kind);el('more').hidden=!data.next_cursor;
+   state.textContent=data.items.length?'客户信息已加载。':'暂无可查看的数据。';
+  }catch(e){if(active&&current===generation)fail(e);}finally{if(current===generation){busy=false;controls();}}
+ }
+ async function refresh(){
+  const current=++generation;let authenticated=false;purpose='';wipe();
+  try{
+   await send('/me');if(!active||current!==generation)return;authenticated=true;
+   el('signed-in').hidden=false;el('signed-out').hidden=true;state.textContent='已登录';el('month').replaceChildren();
+   let result;try{result=await send('/me/months');}catch(e){if(e.status===404){el('unavailable').hidden=false;el('business').hidden=true;return;}throw e;}
+   if(!active||current!==generation)return;
+   for(const month of [...result.months].sort().reverse()){const option=document.createElement('option');option.value=month;option.textContent=month;el('month').append(option);}
+   el('business').hidden=!result.months.length;el('unavailable').hidden=result.months.length>0;
+   if(!result.months.length)el('unavailable').textContent='暂无可查看的账务数据。';
+   else if(earningsOnly){busy=false;await load(false,'earnings');}
+   else state.textContent='选择月份，查看客户与收益。';
+  }catch(e){if(active&&current===generation){fail(e);if(!authenticated||e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;}else{el('business').hidden=true;el('unavailable').hidden=false;el('unavailable').textContent='数据服务暂不可用，请稍后重试。';}}}
+ }
+ for(const name of ['login','activate','password']){
+  const form=el(name);
+  form.addEventListener('submit',async event=>{
+   event.preventDefault();if(busy||!active)return;
+   busy=true;generation++;wipe();controls();
+   const data=Object.fromEntries(new FormData(form));form.reset();
+   try{await send('/auth/'+name,data);if(!active)return;if(name==='login'){await refresh();}else if(name==='activate'){state.textContent='激活完成，请登录';}else{location.replace('/');}}
+   catch(e){if(active)fail(e);}finally{busy=false;controls();}
+  });
+ }
+ el('logout').addEventListener('click',async()=>{
+  if(busy||!active)return;busy=true;generation++;wipe();controls();
+  try{await send('/auth/logout',{});if(active)location.replace('/');}catch(e){if(active)fail(e);}finally{busy=false;controls();}
+ });
+ el('month').addEventListener('change',()=>{generation++;busy=false;purpose='';wipe();if(earningsOnly){void load(false,'earnings');}else{controls();state.textContent='月份已变化，请选择要查询的内容。';}});
+ for(const kind of purposes)el('show-'+kind).addEventListener('click',()=>load(false,kind));
+ el('more').addEventListener('click',()=>load(true));
+ window.addEventListener('pagehide',()=>{active=false;generation++;wipe();el('month').replaceChildren();el('signed-in').hidden=true;for(const name of ['login','activate','password'])el(name).reset();controls();});
+ window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
+ busy=true;controls();refresh().finally(()=>{busy=false;controls();});
+})();

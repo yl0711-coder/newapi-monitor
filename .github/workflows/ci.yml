@@ -160,6 +160,8 @@ jobs:
           node-version: '22'
       - name: Test dashboard rendering states without network
         run: node --test dev/tests/*.test.mjs
+      - name: Test agency management and Finance pages without network
+        run: node --test dev/referral-*-ui.test.cjs
       - name: Reject unmaintained OpenPGP dependencies
         run: node dev/check-dependency-policy.mjs
       - name: Test monthly statement preparation CLI with synthetic files
@@ -256,6 +258,10 @@ jobs:
             test -e /context/internal/observability/schema.go &&
             test -e /context/internal/observability/schema/observability.v1.schema.json &&
             test -e /context/internal/usagebill/exportjobs/jobs.go &&
+            test -e /context/cmd/financeportal/main.go &&
+            test -e /context/cmd/referralstore/main.go &&
+            test -e /context/internal/finance/referral/store/schema/019_automatic_earnings.sql &&
+            test -e /context/internal/finance/referral/portal/web.go &&
             test -e /context/internal/usagebill/exportjobs/recovery.go &&
             test ! -e /context/.local-data &&
             test ! -e /context/tools &&
@@ -451,6 +457,10 @@ jobs:
             dockerfile: cmd/ecslogagent/Dockerfile
           - image: newapi-monitor-nginxcollector-ecs
             dockerfile: cmd/nginxcollector/Dockerfile.ecs-isolated
+          # 代理商 Finance 门户：同一 Dockerfile 的独立目标，不含 Monitor 程序。
+          - image: newapi-monitor-financeportal
+            dockerfile: Dockerfile
+            target: financeportal
     steps:
       - uses: actions/checkout@v4
       - name: Candidate image metadata
@@ -464,11 +474,11 @@ jobs:
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: actions/setup-go@v5
-        if: matrix.image == 'newapi-monitor'
+        if: matrix.dockerfile == 'Dockerfile'
         with:
           go-version: '1.26.12'
       - name: Fingerprint actual Monitor build inputs
-        if: matrix.image == 'newapi-monitor'
+        if: matrix.dockerfile == 'Dockerfile'
         id: source
         env:
           CGO_ENABLED: '0'
@@ -479,9 +489,10 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           # Reuse Go build cache, never yesterday's apk security-upgrade layer.
           pull: true
-          no-cache-filters: runtime
+          no-cache-filters: runtime,financeportal
           load: true
           push: false
           tags: monitor-security:${{ matrix.image }}
@@ -541,7 +552,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [newapi-monitor, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs]
+        image: [newapi-monitor, newapi-monitor-nginxcollector, newapi-monitor-ecslogagent, newapi-monitor-nginxcollector-ecs, newapi-monitor-financeportal]
     steps:
       - uses: actions/download-artifact@v4
         with:

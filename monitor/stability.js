@@ -4,6 +4,7 @@
 const ST_HEADERS={
   sync:{title:'数据同步状态',subtitle:'全历史、实时 Tail、渠道、稳定性、备份与本地存储的统一健康视图',icon:'sync'},
   usage:{title:'用户用量',subtitle:'客户余额、每日消费、成员矩阵与用量明细',icon:'users'},
+  referral:{title:'代理商管理',subtitle:'推广伙伴、客户关联、分账配置与收入明细',icon:'finance'},
   'group-governance':{title:'分组治理',subtitle:'倍率 · 渠道 · 用户 · 令牌 · 订阅引用的只读审计',icon:'groups'},
   stability:{title:'稳定性报表',subtitle:'历史日志推断 · 问题样本 · 入口旁路观察',icon:'shield'},
   channels:{title:'渠道管理',subtitle:'主域名归并 · 厂商 / 实际渠道 / 服务分组 · 使用排行',icon:'globe'},

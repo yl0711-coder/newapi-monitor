@@ -64,9 +64,12 @@ test('image scanner blocks unfixed high/critical findings before artifact upload
   assert.doesNotMatch(scan, /packages: write|continue-on-error|docker push/);
   assert.equal((scan.match(/uses: aquasecurity\/trivy-action@[a-f0-9]{40}/g) ?? []).length, 2);
   for (const image of ['newapi-monitor', 'newapi-monitor-nginxcollector',
-    'newapi-monitor-ecslogagent', 'newapi-monitor-nginxcollector-ecs']) {
+    'newapi-monitor-ecslogagent', 'newapi-monitor-nginxcollector-ecs', 'newapi-monitor-financeportal']) {
     assert.ok(scan.includes(`image: ${image}\n`));
+    assert.match(job('build-push'), new RegExp(`image: \\[.*\\b${image}[,\\]]`));
   }
+  assert.match(scan, /image: newapi-monitor-financeportal\s+dockerfile: Dockerfile\s+target: financeportal\n/);
+  assert.match(scan, /target: \$\{\{ matrix\.target \}\}/);
 });
 
 test('publisher loads the scanned artifact and cannot rebuild or push unrelated tags', () => {
@@ -97,7 +100,7 @@ test('all production images use the same patched Go build version as CI', () => 
     if (file !== 'cmd/ecssynthetic/Dockerfile') assert.match(dockerfile, /FROM .* AS runtime/);
   }
   assert.match(job('image-security'), /labels: \$\{\{ steps.meta.outputs.labels \}\}/);
-  assert.match(job('image-security'), /pull: true\s+no-cache-filters: runtime/);
+  assert.match(job('image-security'), /pull: true\s+no-cache-filters: runtime,financeportal\n/);
 });
 
 test('Docker context allowlist includes observability sources and the embedded schema', () => {

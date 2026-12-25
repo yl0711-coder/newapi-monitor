@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/yl0711-coder/newapi-monitor/internal/finance/referral/store"
 )
 
 // auth.go:登录鉴权与角色分权。复用 new-api 用户身份——账密提交给 new-api 验证,
@@ -48,17 +50,21 @@ type newAPILoginResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
 	Data    struct {
-		Username    string `json:"username"`
-		DisplayName string `json:"display_name"`
-		Role        int    `json:"role"`
-		AccessToken string `json:"access_token"`
+		ID          json.RawMessage `json:"id"`
+		AuthVersion json.RawMessage `json:"auth_version"`
+		Username    string          `json:"username"`
+		DisplayName string          `json:"display_name"`
+		Role        int             `json:"role"`
+		AccessToken string          `json:"access_token"`
 		Session     struct {
 			SID string `json:"sid"`
 		} `json:"session"`
 		User struct {
-			Username    string `json:"username"`
-			DisplayName string `json:"display_name"`
-			Role        int    `json:"role"`
+			ID          json.RawMessage `json:"id"`
+			AuthVersion json.RawMessage `json:"auth_version"`
+			Username    string          `json:"username"`
+			DisplayName string          `json:"display_name"`
+			Role        int             `json:"role"`
 		} `json:"user"`
 	} `json:"data"`
 }
@@ -118,16 +124,80 @@ func revokeTemporaryNewAPISession(cl *http.Client, base, accessToken, sid string
 // newapiAuth 用 new-api 账号密码验证身份,返回角色与显示名。
 // ⚠️ 红线:账密只在内网转发给 new-api,绝不记录/打印。
 func (m *Monitor) newapiAuth(username, password string) (role int, name string, err error) {
+	return m.newapiAuthObserved(context.Background(), username, password, nil)
+}
+
+type trustedLoginIdentity struct{ ID, Version int64 }
+
+// Optional Finance metadata must never change the legacy role/name decoder.
+// Finance accepts only exact positive int64 values, as JSON integers or strings.
+func credentialInteger(raw json.RawMessage) int64 {
+	v := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(v, "\"") {
+		if e := json.Unmarshal(raw, &v); e != nil {
+			return 0
+		}
+	}
+	n, e := strconv.ParseInt(v, 10, 64)
+	if e != nil || n < 1 || strconv.FormatInt(n, 10) != v {
+		return 0
+	}
+	return n
+}
+
+// accessTokenAuthVersion reads the user authentication version ("uv") from the
+// dashboard token New API returned directly to this server. The signature key
+// belongs to New API, so this is not a general token check: the value is only
+// compared later with the authority database, and all identity claims must
+// match the same login response.
+func accessTokenAuthVersion(raw, sid string, id int64) int64 {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 || len(raw) > 8192 || sid == "" || id < 1 {
+		return 0
+	}
+	b, e := base64.RawURLEncoding.DecodeString(parts[1])
+	if e != nil {
+		return 0
+	}
+	var c struct {
+		Use      string          `json:"token_use"`
+		SID      string          `json:"sid"`
+		Version  json.RawMessage `json:"uv"`
+		Issuer   string          `json:"iss"`
+		Subject  string          `json:"sub"`
+		Audience json.RawMessage `json:"aud"`
+	}
+	if json.Unmarshal(b, &c) != nil || c.Use != "access" || c.SID != sid || c.Issuer != "new-api" || c.Subject != strconv.FormatInt(id, 10) {
+		return 0
+	}
+	var audience []string
+	if json.Unmarshal(c.Audience, &audience) != nil {
+		audience = make([]string, 1)
+		if json.Unmarshal(c.Audience, &audience[0]) != nil {
+			return 0
+		}
+	}
+	if !slices.Contains(audience, "new-api-dashboard") {
+		return 0
+	}
+	return credentialInteger(c.Version)
+}
+
+func (m *Monitor) newapiAuthObserved(ctx context.Context, username, password string, observed *trustedLoginIdentity) (role int, name string, err error) {
 	base := strings.TrimRight(m.cfg.NewAPIBaseURL, "/")
 	if base == "" {
 		return 0, "", fmt.Errorf("未配置主站地址(MONITOR_NEWAPI_BASE_URL)")
 	}
 	jar, _ := cookiejar.New(nil)
 	cl := &http.Client{Timeout: newAPIAuthRequestTimeout, Jar: jar}
+	if observed != nil {
+		*observed = trustedLoginIdentity{}
+		cl.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 
 	// 1) 登录(new-api 校验账密并下发会话 cookie)
 	payload, _ := json.Marshal(map[string]string{"username": username, "password": password})
-	req, err := newAPIAuthRequest(context.Background(), http.MethodPost, base+"/api/user/login", bytes.NewReader(payload))
+	req, err := newAPIAuthRequest(ctx, http.MethodPost, base+"/api/user/login", bytes.NewReader(payload))
 	if err != nil {
 		return 0, "", fmt.Errorf("构造主站登录请求失败: %w", err)
 	}
@@ -166,12 +236,25 @@ func (m *Monitor) newapiAuth(username, password string) (role int, name string, 
 	loginRole := lr.Data.Role
 	loginUsername := lr.Data.Username
 	loginDisplayName := lr.Data.DisplayName
+	loginID, loginVersion := lr.Data.ID, lr.Data.AuthVersion
 	if lr.Data.User.Role > 0 {
 		loginRole = lr.Data.User.Role
 		loginUsername = lr.Data.User.Username
 		loginDisplayName = lr.Data.User.DisplayName
+		loginID, loginVersion = lr.Data.User.ID, lr.Data.User.AuthVersion
 	}
 	if loginRole > 0 {
+		if observed != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			id, version := credentialInteger(loginID), credentialInteger(loginVersion)
+			// Current New API releases do not return auth_version in the login
+			// body; the access token issued by this same response carries it.
+			if version == 0 {
+				version = accessTokenAuthVersion(lr.Data.AccessToken, lr.Data.Session.SID, id)
+			}
+			if id > 0 && version > 0 {
+				*observed = trustedLoginIdentity{id, version}
+			}
+		}
 		n := loginDisplayName
 		if n == "" {
 			n = loginUsername
@@ -183,7 +266,7 @@ func (m *Monitor) newapiAuth(username, password string) (role int, name string, 
 	}
 
 	// 2) 兜底:登录响应未带角色时,再用会话取自身信息(含 role)
-	req, err = newAPIAuthRequest(context.Background(), http.MethodGet, base+"/api/user/self", nil)
+	req, err = newAPIAuthRequest(ctx, http.MethodGet, base+"/api/user/self", nil)
 	if err != nil {
 		return 0, "", fmt.Errorf("构造用户信息请求失败: %w", err)
 	}
@@ -244,11 +327,14 @@ func (m *Monitor) verifySession(token string, nowUnix int64) (name string, role 
 		return "", 0, false
 	}
 	f := strings.Split(string(raw), "|")
-	if len(f) != 3 {
+	if len(f) != 3 && len(f) != 4 {
 		return "", 0, false
 	}
 	role, _ = strconv.Atoi(f[1])
 	issued, _ := strconv.ParseInt(f[2], 10, 64)
+	if len(f) == 4 && (len(f[3]) != 64 || issued > nowUnix) {
+		return "", 0, false
+	}
 	if nowUnix-issued > int64(sessionTTL.Seconds()) {
 		return "", 0, false // 过期
 	}
@@ -326,6 +412,13 @@ func (m *Monitor) loginPage(c *gin.Context) {
 }
 
 func (m *Monitor) loginSubmit(c *gin.Context) {
+	// The agency module may only add its own session on its configured HTTPS
+	// address. Other addresses keep the ordinary Monitor login, without it.
+	bindReferral := m.referralAuth != nil && m.referralAuth.sameOrigin(c)
+	if m.referralAuth != nil && !bindReferral && foreignOrigin(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "登录来源不被允许"})
+		return
+	}
 	if !limitBodyForLogin(c) {
 		return
 	}
@@ -348,7 +441,15 @@ func (m *Monitor) loginSubmit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入用户名和密码"})
 		return
 	}
-	role, name, err := m.newapiAuth(in.Username, in.Password)
+	var observed trustedLoginIdentity
+	var role int
+	var name string
+	var err error
+	if !bindReferral {
+		role, name, err = m.newapiAuth(in.Username, in.Password)
+	} else {
+		role, name, err = m.newapiAuthObserved(c.Request.Context(), in.Username, in.Password, &observed)
+	}
 	if err != nil {
 		if m.adminLim != nil {
 			m.adminLim.fail(limKey, now)
@@ -364,10 +465,25 @@ func (m *Monitor) loginSubmit(c *gin.Context) {
 		return
 	}
 	tok := m.signSession(name, role, now)
+	financeAvailable := false
+	if m.referralAuth != nil && !bindReferral {
+		setReferralCookies(c, store.SessionDelivery{})
+	}
+	if bindReferral {
+		var ok bool
+		tok, financeAvailable, ok = m.referralAuth.bindLogin(c, m, name, role, now, observed)
+		if !ok {
+			return
+		}
+	}
 	secure := c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
 	c.SetSameSite(http.SameSiteLaxMode) // 会话 cookie 不随跨站请求发送:掐掉表单型 CSRF(监控只有站内导航,Lax 无副作用)
 	c.SetCookie(sessionCookie, tok, int(sessionTTL.Seconds()), "/", "", secure, true)
-	c.JSON(http.StatusOK, gin.H{"ok": true, "name": name, "role": role})
+	result := gin.H{"ok": true, "name": name, "role": role}
+	if m.referralAuth != nil {
+		result["referral_available"] = financeAvailable
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func logout(c *gin.Context) {

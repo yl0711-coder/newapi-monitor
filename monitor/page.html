@@ -696,6 +696,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     </div>
     <nav class="tabs monitor-nav">
       <div class="tab active" data-tab="usage" title="用户用量"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span><span class="monitor-nav-label">用户用量</span></div>
+      <!-- referral-desktop-navigation -->
       <div class="tab" data-tab="channels" title="渠道管理"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span><span class="monitor-nav-label">渠道管理</span></div>
       <div class="tab" data-tab="usage-logs" title="使用日志"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg></span><span class="monitor-nav-label">使用日志</span></div>
       <div class="tab" data-tab="stability" title="稳定性报表"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span><span class="monitor-nav-label">稳定性报表</span></div>
@@ -732,6 +733,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <nav class="tabs monitor-mobile-tabs" aria-label="Monitor 导航">
       <div class="tab" data-tab="sync">同步状态</div>
       <div class="tab active" data-tab="usage">用户用量</div>
+      <!-- referral-mobile-navigation -->
       <div class="tab" data-tab="channels">渠道管理</div>
       <div class="tab" data-tab="usage-logs">使用日志</div>
       <div class="tab" data-tab="stability">稳定性报表</div>
@@ -1609,6 +1611,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   </div>
 </div>
 
+<!-- referral-management-pane -->
+
 <!-- ═══════════ Tab 3:用户用量(盯指定用户,按需查生产库 logs 聚合) ═══════════ -->
 <div class="tabpane" id="tab-usage">
   <div id="usageErr"></div>
@@ -2306,6 +2310,7 @@ function switchTab(name,preserveHash){
   document.getElementById('tab-model-statistics').hidden=(name!=='model-statistics');
   document.getElementById('tab-anomalies').hidden=(name!=='anomalies');
   document.getElementById('tab-usage').hidden=(name!=='usage');
+  if(document.getElementById('tab-referral'))document.getElementById('tab-referral').hidden=(name!=='referral');
   document.getElementById('tab-group-governance').hidden=(name!=='group-governance');
   document.getElementById('tab-finance').hidden=(name!=='finance');
   document.getElementById('tab-logchain').hidden=(name!=='logchain');
@@ -2315,6 +2320,8 @@ document.getElementById('tab-alerts').hidden=(name!=='alerts');
   if(window.monitorShellSetTab)window.monitorShellSetTab(name);
   if(name==='sync')syncActivate();else syncDeactivate();
   if(name==='usage')usageInit();
+  if(name==='referral'&&window.MonitorAgency)window.MonitorAgency.activate();
+  else if(window.MonitorAgency)window.MonitorAgency.deactivate();
   if(name==='usage-logs'&&window.usageLogsActivate)window.usageLogsActivate();
   else if(window.usageLogsDeactivate)window.usageLogsDeactivate();
   if(name==='group-governance'&&window.groupGovernanceActivate)window.groupGovernanceActivate();
@@ -2901,24 +2908,27 @@ function renderGroupsManage(){
   const spend=groupSpendMap();
   const usedMap=groupUsedMap();
   const balances=groupBalanceMap();
-  document.getElementById('thGrp').innerHTML='<tr><th>分组名(公司)</th><th>客户账号</th><th>备注</th><th class="right">人数</th><th class="right">余额</th><th class="right">累计总消耗</th><th class="right">范围消耗</th><th class="right" style="width:120px"></th></tr>';
+  const agencyColumn=IS_ROOT&&document.documentElement.dataset.referralEnabled==='true'&&window.MonitorAgency;
+  document.getElementById('thGrp').innerHTML='<tr><th>分组名(公司)</th><th>客户账号</th><th>备注</th>'+(agencyColumn?'<th>代理商</th>':'')+'<th class="right">人数</th><th class="right">余额</th><th class="right">累计总消耗</th><th class="right">范围消耗</th><th class="right" style="width:120px"></th></tr>';
   const e=document.getElementById('tbGrp');
   // 搜索(分组名)+ 分页(每页20)
   const rows=(grpMgmtQuery?usageGroups.filter(g=>(g.name||'').toLowerCase().includes(grpMgmtQuery)):usageGroups.slice())
     .sort((a,b)=>(+(usedMap&&usedMap[b.id])||0)-(+((usedMap&&usedMap[a.id])||0))||String(a.name||'').localeCompare(String(b.name||''),'zh-CN'));
   const gp=paginate('grpPager',rows,grpMgmtPage,p=>{grpMgmtPage=p;renderGroupsManage()});
   grpMgmtPage=gp.page; const pageRows=gp.rows;
-  if(!rows.length){e.innerHTML=`<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">${grpMgmtQuery?'没有匹配的分组':'还没有分组——把同一家公司的用户归到一组,方便看整组消耗和跟进'}</td></tr>`;return}
+  if(!rows.length){e.innerHTML=`<tr><td colspan="${agencyColumn?9:8}" class="muted" style="text-align:center;padding:18px">${grpMgmtQuery?'没有匹配的分组':'还没有分组——把同一家公司的用户归到一组,方便看整组消耗和跟进'}</td></tr>`;return}
   e.innerHTML=pageRows.map(g=>`<tr id="grpRow${g.id}">
     <td><b>${esc(g.name)}</b></td>
     <td>${g.portal_set?`<span style="font-size:11px;color:rgb(var(--cr-0f1117));background:rgb(var(--crg-34d399));border-radius:5px;padding:2px 8px;font-weight:700" title="登录账号:${esc(g.portal_email)}">已开通</span>`:'<span class="muted" style="font-size:12px">未开通</span>'}</td>
     <td class="muted">${esc(g.note||'—')}</td>
+    ${agencyColumn?'<td>'+window.MonitorAgency.groupCell(g.id)+'</td>':''}
     <td class="right num">${fmtNum(g.members)}</td>
     <td class="right num">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${spend?fmtCost(spend[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right" style="white-space:nowrap">${IS_ROOT?`<a href="javascript:void 0" style="color:var(--accent);margin-right:12px" onclick="grpPortalEdit(${g.id})">客户账号</a><a href="javascript:void 0" style="color:var(--accent);margin-right:12px" onclick="usageGrpEdit(${g.id})">编辑</a><a href="javascript:void 0" class="danger-link" onclick="usageGrpDissolve(${g.id})">删除</a>`:''}</td>
   </tr>`).join('');
+  if(agencyColumn)window.MonitorAgency.mount();
 }
 // ---- 分组客户账号(客户端登录):行下内联编辑器 ----
 function grpPortalEdit(id){
@@ -2928,7 +2938,7 @@ function grpPortalEdit(id){
   const row=document.getElementById('grpRow'+id); if(!row)return;
   const tr=document.createElement('tr');
   tr.id='grpPortalRow'+id;
-  tr.innerHTML=`<td colspan="8" style="background:rgb(var(--cra-6366f1) / calc(.05 * var(--cr-af)));padding:12px 16px">
+  tr.innerHTML=`<td colspan="${document.documentElement.dataset.referralEnabled==='true'&&IS_ROOT?9:8}" style="background:rgb(var(--cra-6366f1) / calc(.05 * var(--cr-af)));padding:12px 16px">
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px">
       <b>客户账号</b><span class="muted">· 客户用它登录独立报表页,只能看本组数据;双密码并存(我方配置的始终有效,客户可自改)</span>
     </div>
@@ -2989,16 +2999,19 @@ function usageGrpEdit(id){ // 行内编辑:只改名称/备注，与表头 8 列
   const spend=groupSpendMap();
   const usedMap=groupUsedMap();
   const balances=groupBalanceMap();
+  const agencyColumn=IS_ROOT&&document.documentElement.dataset.referralEnabled==='true'&&window.MonitorAgency;
   row.innerHTML=`
     <td><input class="uinput" id="ge-name-${id}" value="${esc(g.name)}" style="width:150px;padding:5px 10px;font-size:13px"></td>
     <td>${g.portal_set?`<span style="font-size:11px;color:rgb(var(--cr-0f1117));background:rgb(var(--crg-34d399));border-radius:5px;padding:2px 8px;font-weight:700">已开通</span>`:'<span class="muted" style="font-size:12px">未开通</span>'}</td>
     <td><input class="uinput" id="ge-note-${id}" value="${esc(g.note||'')}" placeholder="备注(选填)" style="width:100%;max-width:260px;padding:5px 10px;font-size:13px"></td>
+    ${agencyColumn?'<td>'+window.MonitorAgency.groupCell(g.id)+'</td>':''}
     <td class="right num">${fmtNum(g.members)}</td>
     <td class="right num">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${spend?fmtCost(spend[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right"><a href="javascript:void 0" style="color:rgb(var(--cr-10b981));margin-right:12px" onclick="usageGrpSave(${id})">保存</a><a href="javascript:void 0" class="muted" onclick="renderGroupsManage()">取消</a></td>`;
   const nm=document.getElementById('ge-name-'+id); nm.focus(); nm.select();
+  if(agencyColumn)window.MonitorAgency.mount();
 }
 async function usageGrpSave(id){
   const name=document.getElementById('ge-name-'+id).value,note=document.getElementById('ge-note-'+id).value,msg=document.getElementById('grpMsg');
@@ -3954,14 +3967,14 @@ function renderUsage(st,balanceUSD,members,totalUsedUSD,byToken,tokenMeta,tokenD
   }
   renderUsageTokens(byToken,tokenDataAvailable===false||!statsAvailable,tokenDataMessage||statsMessage,rangePartial);
 }
-document.querySelectorAll('.tabs .tab').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab,false)));
+document.querySelectorAll('.tabs .tab[data-tab]').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab,false)));
 document.getElementById('syncRefresh').addEventListener('click',()=>syncLoadStatus(true));
 
 setSeg();const _mePromise=loadMe();load();schedule();
 document.querySelectorAll('#longSeg a').forEach(a=>{a.href='javascript:void 0';a.classList.toggle('active',+a.dataset.d===longDays);a.addEventListener('click',e=>{e.preventDefault();longDays=+a.dataset.d;document.querySelectorAll('#longSeg a').forEach(x=>x.classList.toggle('active',x===a));loadLongTrend();});});
 loadLongTrend();
 // 默认落在「用户用量」;URL hash 带 tab(从报警设置返回/手动刷新)则恢复到该 tab。等 IS_ROOT 就位再渲染,模型/服务端数据后台预载
-_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED);const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});
+_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|capacity|model-statistics|anomalies|usage|referral|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED)&&!(tab==='referral'&&document.documentElement.dataset.referralEnabled!=='true');const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});
 </script>
 </body>
 </html>

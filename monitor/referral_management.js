@@ -1,0 +1,195 @@
+'use strict';
+(() => {
+  const el=id=>document.getElementById(id), node=(tag,text='')=>{const n=document.createElement(tag);n.textContent=text;return n;};
+  if(!el('tab-referral'))return;
+  let cache=null, loading=null, sequence=0, editor=null, detail=null, detailEarnings=null, saving=false, uncertain=false, popup=null, returnFocus=null, active=true;
+  const lockedGroups=new Set();
+  const groupDrafts=new Map();
+  const enabled=()=>document.documentElement.dataset.referralEnabled==='true' && typeof IS_ROOT!=='undefined' && IS_ROOT;
+  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).formatToParts(new Date());
+  el('partner-month').value=today.find(v=>v.type==='year').value+'-'+today.find(v=>v.type==='month').value;
+  const month=()=>el('partner-month').value;
+  const form=el('partner-form');
+  const message=(text='')=>{el('partner-message').textContent=text;el('partner-message').hidden=!text;};
+  const money=value=>{
+    if(typeof value!=='string'||! /^-?(?:0|[1-9]\d*)$/.test(value))return '待更新';
+    const n=BigInt(value),abs=n<0n?-n:n,cents=(abs+5000n)/10000n;
+    return (n<0n&&cents?'-¥':'¥')+(cents/100n).toLocaleString('en-US')+'.'+String(cents%100n).padStart(2,'0');
+  };
+  const fen=value=>typeof value==='string'?money(value+'0000'):'待确认';
+  const automaticText={RECON_UNAVAILABLE:'暂时连不上对账程序',RECON_INVALID:'对账返回的定稿未通过核对',SOURCE_NOT_REGISTERED:'对账来源还没有登记',DIRECTORY_UNAVAILABLE:'客户资料暂时读不到',NOT_READY:'本月还没有可用的分账设置',OVERLAP:'有客户本月已计入另一个代理商，请先在原代理商里重新计算本月',RETRYING:'本次更新未完成，会自动重试'};
+  const stateText={not_closed:'对账未定稿',not_generated:'未生成',paused:'已暂停显示'};
+  const earningsText=v=>!v?'—':v.state!=='shown'?stateText[v.state]||'待核对':!v.customers?'无客户':v.pending===v.customers?'待确认':fen(v.estimate_fen)+(v.pending?'（另 '+v.pending+' 家待确认）':'');
+  const stamp=v=>new Date(Number(v)*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+  const rate=v=>v==null?'待配置':String(BigInt(v)/100n)+'.'+String(BigInt(v)%100n).padStart(2,'0')+'%';
+  const method=v=>v==='profit'?'毛利分账':v==='revenue'?'收入分账':v==='paid'?'历史实付口径':'待配置';
+  const customers=id=>cache?.customers.filter(c=>c.agency_id===id)||[];
+  const sum=rows=>{let n=0n;for(const r of rows){if(r.revenue_micro==null)return null;n+=BigInt(r.revenue_micro);}return String(n);};
+  const actionButton=(label,fn)=>{const b=node('button',label);b.type='button';b.className='partner-text-button';b.addEventListener('click',fn);return b;};
+  const request=async(path,body,key,base='/api/referral/v1/management')=>{
+    let response,value;
+    const csrf=document.cookie.split('; ').find(v=>v.startsWith('__Host-monitor_referral_csrf='))?.split('=')[1]||'';
+    try{response=await fetch(base+path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Referral-CSRF':csrf,'Idempotency-Key':key}:{},body:body?JSON.stringify(body):undefined});value=await response.json();}
+    catch{if(body)uncertain=true;throw Error(body?'保存结果暂无法确认，请勿重复提交。操作号：'+key:'读取失败，请稍后刷新');}
+    if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;throw error;}return value;
+  };
+  function draw(){
+    if(!active||!cache)return;
+    const q=el('partner-search').value.trim().toLocaleLowerCase(),items=cache.agencies.filter(a=>(a.name+' '+a.newapi_account).toLocaleLowerCase().includes(q));
+    el('partner-total').textContent=String(cache.agencies.length);
+    el('partner-customers').textContent=String(cache.customers.length);
+    el('partner-income').textContent=money(sum(cache.customers));
+    el('partner-income-period').textContent=cache.month+' · 人民币';
+    const auto=cache.automatic;el('partner-automatic').textContent=!auto?'':!auto.enabled?'自动收益未启动：请检查代理商模块的对账和客户目录配置':auto.checked_at==='0'?'自动收益：等待首次检查对账定稿':'自动收益：上次检查 '+stamp(auto.checked_at)+(auto.problem?' · '+(automaticText[auto.problem]||automaticText.RETRYING):' · 正常');
+    el('partner-list-count').textContent=' · '+items.length+' 位';
+    const tbody=el('partner-rows');tbody.replaceChildren();
+    for(const a of items){const tr=node('tr'),name=node('td'),identity=node('div'),avatar=node('span',[...a.name][0]||'代');identity.className='partner-name-cell';avatar.className='partner-avatar';identity.append(avatar,node('b',a.name));name.append(identity);tr.append(name,node('td',a.newapi_account||'—'));
+      const m=node('td'),tag=node('span',method(a.method));tag.className='partner-method-tag';m.append(tag);tr.append(m);
+      const rows=customers(a.id);
+      for(const text of [rate(a.rate_bps),String(rows.length)+' 家',money(sum(rows)),earningsText(a.earnings)]){const td=node('td',text);td.className='right num';tr.append(td);}
+      const ops=node('td'),box=node('div');box.className='partner-row-actions';box.append(actionButton('详情',()=>showDetail(a)));if(cache.can_manage)box.append(actionButton('编辑',()=>showEditor(a)));ops.append(box);tr.append(ops);tbody.append(tr);
+    }
+    if(!items.length){const tr=node('tr'),td=node('td',q?'没有匹配的代理商':'还没有代理商，点击右上方“添加代理商”开始');td.colSpan=8;td.className='partner-empty';tr.append(td);tbody.append(tr);}
+    el('partner-add').disabled=saving||uncertain||!enabled()||!cache.can_manage;
+    el('partner-add').hidden=!cache.can_manage;
+  }
+  async function load(force=false){
+    if(!active)return null;
+    if(!enabled()){message('当前账号没有代理商管理权限');return null;}
+    const selected=month();if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(selected)){message('请选择有效月份');return null;}
+    if(!force&&cache?.month===selected)return cache;
+    if(!force&&loading?.month===selected)return loading.promise;
+    const n=++sequence;
+    const promise=(async()=>{try{
+      const value=await request('/agencies?month='+selected);
+      if(!active||n!==sequence||selected!==month())return null;
+      if(value.month!==selected||value.currency!=='CNY'||!Array.isArray(value.agencies)||!Array.isArray(value.customers)||!Array.isArray(value.groups))throw Error('代理商数据格式异常，请刷新');
+      cache=value;message();draw();mountPickers();
+      if(detail){const current=value.agencies.find(a=>a.id===detail.id);if(current)showDetail(current);else closeDetail();}
+      return value;
+    }catch(e){if(active&&n===sequence){cache=null;el('partner-total').textContent='—';el('partner-customers').textContent='—';el('partner-income').textContent='—';el('partner-rows').replaceChildren();message(e.message);closeDetail();closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){if([401,403,404].includes(e.status)){host.replaceChildren(node('span','请重新核验权限'));}else{for(const input of host.querySelectorAll('input,button'))input.disabled=true;const note=host.querySelector('.partner-picker-status');if(note)note.textContent='本次读取失败，已显示的关联未被清空；暂不允许保存';}}}return null;}
+    finally{if(loading?.generation===n)loading=null;}})();
+    loading={month:selected,promise,generation:n};return promise;
+  }
+  const closePopup=()=>{if(popup){popup.input.setAttribute('aria-expanded','false');popup.input.removeAttribute('aria-activedescendant');popup.menu.remove();popup=null;}};
+  const positionPopup=()=>{if(!popup)return;const {input,menu,height}=popup;if(!input.isConnected){closePopup();return;}const rect=input.getBoundingClientRect();if(rect.bottom<0||rect.top>window.innerHeight){closePopup();return;}const width=Math.min(Math.max(rect.width,240),window.innerWidth-24);menu.style.width=width+'px';menu.style.left=Math.max(12,Math.min(rect.left,window.innerWidth-width-12))+'px';menu.style.top=(rect.bottom+height+6>window.innerHeight?Math.max(12,rect.top-height-6):rect.bottom+6)+'px';};
+  const binding=gid=>cache?.groups.find(g=>g.group_id===String(gid)&&g.directory_epoch===cache.directory_epoch)||{agency_id:'',revision:'0'};
+  function mountPicker(host){
+    const gid=host.dataset.partnerGroup;if(!/^[1-9]\d*$/.test(gid)||!cache)return;
+    host.replaceChildren();const old=binding(gid),box=node('div'),wrap=node('div'),input=node('input'),chevron=node('span','⌄'),save=node('button','保存'),notice=node('div');
+    box.className='partner-picker';wrap.className='partner-picker-input';input.className='uinput';input.placeholder='搜索并选择代理商';input.autocomplete='off';input.setAttribute('role','combobox');input.setAttribute('aria-label','选择代理商');input.setAttribute('aria-expanded','false');input.setAttribute('aria-autocomplete','list');
+    const draft=groupDrafts.get(gid);
+    if(draft&&draft.revision!==old.revision)groupDrafts.delete(gid);
+    let selected=draft&&draft.revision===old.revision?draft.selected:old.agency_id;
+    const display=id=>cache.agencies.find(a=>a.id===id)?.name||(id?'关联代理当前不可用':'未关联代理商');
+    input.value=draft&&draft.revision===old.revision?draft.text:display(selected);save.type='button';save.className='partner-picker-save';notice.className='partner-picker-status';notice.setAttribute('role','status');save.disabled=true;if(!cache.can_manage){host.append(node('span',input.value));return;}
+    const update=()=>{save.disabled=selected===undefined||selected===old.agency_id||lockedGroups.has(gid)||uncertain;input.disabled=lockedGroups.has(gid)||uncertain;};
+    const choose=id=>{selected=id;input.value=display(id);groupDrafts.set(gid,{selected,text:input.value,revision:old.revision});closePopup();update();};
+    const open=()=>{
+      closePopup();const menu=node('div');menu.className='partner-picker-menu';menu.setAttribute('role','listbox');menu.id='partner-listbox-'+gid;
+      const q=input.value===display(old.agency_id)?'':input.value.trim().toLocaleLowerCase();
+      const options=[{id:'',name:'未关联代理商',newapi_account:''},...cache.agencies].filter(a=>(a.name+' '+a.newapi_account).toLocaleLowerCase().includes(q)).slice(0,50);
+      let index=0;const buttons=[];
+      // Scroll only the popup, not its table/page ancestors. scrollIntoView()
+      // can scroll the document and immediately trigger the outside-scroll
+      // handler, closing a perfectly valid search result.
+      const highlight=()=>buttons.forEach((b,i)=>{b.setAttribute('aria-selected',String(i===index));if(i===index){input.setAttribute('aria-activedescendant',b.id);const top=b.offsetTop,bottom=top+b.offsetHeight;if(top<menu.scrollTop)menu.scrollTop=top;else if(bottom>menu.scrollTop+menu.clientHeight)menu.scrollTop=bottom-menu.clientHeight;}});
+      for(const [i,a]of options.entries()){const b=node('button',a.name);b.type='button';b.className='partner-picker-option';b.id='partner-option-'+gid+'-'+i;b.setAttribute('role','option');if(a.newapi_account)b.append(node('small',a.newapi_account));b.addEventListener('mousedown',e=>e.preventDefault());b.addEventListener('click',()=>choose(a.id));buttons.push(b);menu.append(b);}
+      if(!options.length){const text=node('p','没有匹配的代理商');text.className='partner-picker-none';menu.append(text);}
+      document.body.append(menu);const height=Math.min(260,Math.max(options.length,1)*48+10);menu.style.maxHeight=height+'px';
+      input.setAttribute('aria-expanded','true');input.setAttribute('aria-controls',menu.id);popup={gid,menu,input,height,buttons,choose,move:step=>{if(buttons.length){index=(index+step+buttons.length)%buttons.length;highlight();}},accept:()=>{if(options[index])choose(options[index].id);}};positionPopup();highlight();
+    };
+    input.addEventListener('focus',()=>{if(!input.disabled)open();});
+    input.addEventListener('input',()=>{selected=undefined;groupDrafts.set(gid,{selected,text:input.value,revision:old.revision});open();update();});
+    input.addEventListener('blur',()=>{setTimeout(()=>{if(popup?.input===input)closePopup();},140);});
+    input.addEventListener('keydown',e=>{if(['ArrowDown','ArrowUp','Enter','Escape'].includes(e.key)){e.preventDefault();if(e.key==='Escape'){closePopup();return;}if(!popup||popup.input!==input)open();if(e.key==='Enter')popup?.accept();else popup?.move(e.key==='ArrowDown'?1:-1);}else if(e.key==='Tab')closePopup();});
+    save.addEventListener('click',async()=>{
+      if(!active||save.disabled||selected===undefined||lockedGroups.has(gid)||uncertain)return;
+      const target=selected,key=crypto.randomUUID();let refreshed=false;lockedGroups.add(gid);closePopup();update();notice.textContent='正在保存…';
+      try{await request('/associations',{group_id:gid,agency_id:target,expected_revision:old.revision},key);if(!active)return;groupDrafts.delete(gid);notice.textContent='已保存';refreshed=!!await load(true);}
+      catch(e){if(active){notice.textContent=e.message;if(uncertain)message(e.message);}}
+      finally{lockedGroups.delete(gid);if(active){update();if(refreshed)mountPickers();}}
+    });
+    wrap.append(input,chevron);box.append(wrap,save);host.append(box,notice);update();return input;
+  }
+  function mountPickers(){const restore=popup?.gid;closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){const input=mountPicker(host);if(restore===host.dataset.partnerGroup&&input&&!input.disabled)input.focus({preventScroll:true});}}
+  const ruleHint=()=>{const v=form.elements.method.value;el('partner-rule-hint').textContent=(v==='profit'?'按客户毛利与设定比例计算分账。':v==='revenue'?'按客户消费收入与设定比例计算分账。':'原来的历史口径不能自动计算，请选择新的分账方式。')+'修改只影响还没生成收益的月份。';};
+  function showEditor(a=null){
+    if(!active||saving||uncertain||!enabled()||!cache?.can_manage)return;returnFocus=document.activeElement;editor=a;form.reset();el('partner-form-error').hidden=true;el('partner-editor-title').textContent=a?'编辑代理商':'添加代理商';el('partner-save').textContent=a?'保存修改':'保存代理商';
+    form.elements.name.value=a?.name||'';form.elements.account.value=a?.newapi_account||'';form.elements.method.value=['profit','revenue'].includes(a?.method)?a.method:a?'':'profit';form.elements.percent.value=a?.rate_bps!=null?String(BigInt(a.rate_bps)/100n)+(BigInt(a.rate_bps)%100n?'.'+String(BigInt(a.rate_bps)%100n).padStart(2,'0'):''):'';
+    ruleHint();el('partner-editor').hidden=false;setTimeout(()=>form.elements.name.focus(),0);
+  }
+  function closeEditor(){if(saving)return;el('partner-editor').hidden=true;form.reset();editor=null;returnFocus?.focus();}
+  function showDetail(a){
+    const reopened=el('partner-detail').hidden||detail?.id!==a.id;detail=a;if(reopened){returnFocus=document.activeElement;clearSecret();el('partner-account-note').textContent='';el('partner-account-login').value='';el('partner-account-recipient').value='';}const rows=customers(a.id);el('partner-detail-title').textContent=a.name;el('partner-detail-subtitle').textContent=(a.newapi_account||'未填写 New API 账号')+' · '+method(a.method)+' '+rate(a.rate_bps);
+    const summary=el('partner-detail-summary');summary.replaceChildren();for(const[label,text]of [['关联客户',rows.length+' 家'],['客户收入',money(sum(rows))],['预计收益',earningsText(a.earnings)],['统计月份',cache.month]]){const v=node('div'),cut=text.indexOf('（');v.append(node('span',label),node('strong',cut<0?text:text.slice(0,cut)));if(cut>=0)v.append(node('small',text.slice(cut+1,-1)));summary.append(v);}
+    drawEarnings(rows,null);el('partner-detail').hidden=false;if(reopened)el('partner-detail-close').focus();void loadDetail(a);
+  }
+  const clearSecret=()=>{el('partner-activation').hidden=true;el('partner-activation-code').textContent='';};
+  function drawEarnings(rows,v){
+    const body=el('partner-detail-rows');body.replaceChildren();const items=v&&Number(v.version)>0?v.items:rows;
+    for(const row of items){const tr=node('tr');tr.append(node('td',row.name));const shown=!!v&&Number(v.version)>0;for(const [label,text]of [['收入',money(row.revenue_micro)],['成本',row.cost_micro==null?(shown?'待确认':'—'):money(row.cost_micro)],['毛利',row.profit_micro==null?(shown?'待确认':'—'):money(row.profit_micro)],['预计收益',row.estimate_fen==null?(shown?'待确认':'—'):fen(row.estimate_fen)]]){const td=node('td',text);td.className='right num';td.dataset.label=label;tr.append(td);}body.append(tr);}
+    if(!items.length){const tr=node('tr'),td=node('td','暂未关联客户，请在用户用量的分组管理中选择此代理商');td.colSpan=5;td.className='partner-empty';tr.append(td);body.append(tr);}
+    const generated=!!v&&Number(v.version)>0,redo=el('partner-recalculate'),pause=el('partner-pause');
+    redo.hidden=!v||!cache.can_manage||v.latest_sequence==='0';redo.textContent=generated?'重新计算本月':'生成本月收益';redo.disabled=pause.disabled=saving||uncertain;
+    pause.hidden=!generated||!cache.can_manage;pause.textContent=v?.state==='paused'?'恢复显示':'暂停显示';
+    el('partner-events').hidden=!v?.events?.length;const list=el('partner-event-rows');list.replaceChildren();for(const e of v?.events||[])list.append(node('li',stamp(e.at)+' · '+e.reason));
+    el('partner-earnings-note').textContent=!v?'正在读取本月收益…':!generated?(v.latest_sequence==='0'?'对账还没定稿，定稿后会自动生成。下面是当前关联客户的收入。':'对账已定稿，但本月还没有给这位代理商生成收益。'+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'后来才关联的旧月份不会自动生成，需要时点“生成本月收益”。')):(v.state==='paused'?'Finance 已暂停显示本月。':'Finance 正在显示本月。')+'按 '+method(v.method)+' '+rate(v.rate_bps)+' 计算，第 '+v.version+' 版，对账定稿第 '+v.close_sequence+' 版。'+(v.pending?'有 '+v.pending+' 家待确认，未计入合计（成本还没确认，或客户有订阅收入）。':'')+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'');
+  }
+  async function loadDetail(a){
+    const selected=cache.month,current=()=>active&&detail===a&&cache?.month===selected;detailEarnings=null;
+    try{const v=await request('/agencies/'+a.id+'/earnings?month='+selected);if(!current())return;if(v.month!==selected||!Array.isArray(v.items)||!Array.isArray(v.events))throw Error('收益数据格式异常，请刷新');detailEarnings=v;drawEarnings(customers(a.id),v);}catch(e){if(current())el('partner-earnings-note').textContent=e.message;}
+    el('partner-accounts').hidden=!cache?.can_grant;if(!current()||!cache.can_grant)return;
+    try{const v=await request('/agencies/'+a.id+'/accounts?limit=100',undefined,undefined,'/api/referral/v1');if(!current())return;const box=el('partner-account-rows');box.replaceChildren();
+      for(const account of v.items){const row=node('div'),ops=node('div');row.className='partner-account';ops.className='partner-row-actions';row.append(node('span',account.login+' · '+(!account.enabled?'已停用':account.activated?'正常':'待激活')));
+        if(account.enabled)ops.append(actionButton('重置密码',()=>accountAction('/accounts/'+account.id+'/reset',{recipient_proof:recipient(),reason:'重置 Finance 密码',expected_agency_revision:a.agency_revision,expected_credential_revision:account.credential_revision},true)));
+        ops.append(actionButton(account.enabled?'停用':'启用',()=>accountAction('/accounts/'+account.id+'/'+(account.enabled?'disable':'enable'),{reason:account.enabled?'停用 Finance 账号':'启用 Finance 账号',expected_credential_revision:account.credential_revision})));row.append(ops);box.append(row);}
+      if(!v.items.length)box.append(node('p','还没有账号'));
+    }catch(e){if(current())el('partner-account-note').textContent=e.message;}
+  }
+  const recipient=()=>el('partner-account-recipient').value.trim();
+  const lockDetail=v=>{saving=v;for(const b of el('partner-detail').querySelectorAll('button'))if(!['partner-detail-close','partner-detail-done'].includes(b.id))b.disabled=v||uncertain;};
+  async function accountAction(path,body,delivers=false){
+    const own=detail,note=el('partner-account-note');if(!own||saving||uncertain)return;clearSecret();
+    if(delivers&&!body.recipient_proof){note.textContent='请先填写“激活码交给谁”';el('partner-account-recipient').focus();return;}
+    lockDetail(true);note.textContent='正在处理…';
+    try{const v=await request(path,body,crypto.randomUUID(),'/api/referral/v1');if(!active||detail!==own)return;note.textContent=delivers?'激活码已生成':'已保存';el('partner-account-login').value='';if(delivers&&typeof v.activation_token==='string'){el('partner-activation-code').textContent=v.activation_token;el('partner-activation').hidden=false;}}
+    catch(e){if(active&&detail===own)note.textContent=e.message;}
+    finally{lockDetail(false);if(active&&detail===own)await loadDetail(own);}
+  }
+  async function earningsAction(action){
+    const own=detail,v=detailEarnings;if(!own||!v||saving||uncertain)return;
+    if(action==='recalculate'&&Number(v.version)>0&&!window.confirm('用当前的比例、客户关联和客户名重新计算 '+v.month+'？Finance 会直接显示新结果，旧版本保留。'))return;
+    lockDetail(true);el('partner-earnings-note').textContent='正在处理…';
+    try{await request('/agencies/'+own.id+'/earnings/'+action,action==='recalculate'?{month:v.month,expected_version:v.version}:{month:v.month},crypto.randomUUID());lockDetail(false);if(active)await load(true);}
+    catch(e){lockDetail(false);if(active&&detail===own){drawEarnings(customers(own.id),v);el('partner-earnings-note').textContent=e.message;}}
+  }
+  function closeDetail(){el('partner-detail').hidden=true;detail=null;detailEarnings=null;clearSecret();}
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();if(!active||saving||uncertain||el('partner-editor').hidden||!enabled())return;
+    const f=form.elements,name=f.name.value.trim(),account=f.account.value.trim(),percent=f.percent.value.trim();
+    const error=el('partner-form-error');error.hidden=true;
+    if(!['profit','revenue'].includes(f.method.value)){error.textContent='请选择分账方式';error.hidden=false;return;}
+    if(!name||! /^(?:0|[1-9]\d?|100)(?:\.\d{1,2})?$/.test(percent)){error.textContent='请填写代理商名字，分账比例为 0–100%，最多两位小数';error.hidden=false;return;}
+    const [whole,fraction='']=percent.split('.'),bps=BigInt(whole)*100n+BigInt((fraction+'00').slice(0,2));if(bps>10000n){error.textContent='分账比例不能超过 100%';error.hidden=false;return;}
+    const own=editor,key=crypto.randomUUID();saving=true;for(const input of form.querySelectorAll('input,select,button'))input.disabled=true;el('partner-editor-close').disabled=true;el('partner-editor-cancel').disabled=true;
+    try{await request('/agencies',{id:own?.id||'',name,newapi_account:account,method:f.method.value,rate_bps:String(bps),expected_revision:own?.revision||'0'},key);if(!active)return;saving=false;closeEditor();await load(true);}
+    catch(e){if(active){error.textContent=e.message;error.hidden=false;}}
+    finally{saving=false;if(active){for(const input of form.querySelectorAll('input,select,button'))input.disabled=uncertain;el('partner-editor-close').disabled=false;el('partner-editor-cancel').disabled=false;draw();}}
+  });
+  form.elements.method.addEventListener('change',ruleHint);
+  el('partner-add').addEventListener('click',()=>showEditor());el('partner-editor-close').addEventListener('click',closeEditor);el('partner-editor-cancel').addEventListener('click',closeEditor);
+  el('partner-recalculate').addEventListener('click',()=>earningsAction('recalculate'));el('partner-pause').addEventListener('click',()=>earningsAction(detailEarnings?.state==='paused'?'resume':'pause'));
+  el('partner-account-create').addEventListener('click',()=>{if(detail)void accountAction('/agencies/'+detail.id+'/accounts',{login:el('partner-account-login').value.trim(),recipient_proof:recipient(),reason:'开通 Finance 账号',expected_agency_revision:detail.agency_revision},true);});
+  el('partner-detail-close').addEventListener('click',closeDetail);el('partner-detail-done').addEventListener('click',closeDetail);el('partner-detail-groups').addEventListener('click',()=>{closeDetail();window.monitorNavigate('usage');setTimeout(()=>{el('grpMgmtBody').style.display='block';el('grpMgmtChevron').textContent='▼';el('grpMgmtHead').scrollIntoView({block:'start',behavior:'smooth'});},50);});
+  el('partner-search').addEventListener('input',draw);el('partner-refresh').addEventListener('click',()=>load(true));el('partner-month').addEventListener('change',()=>{sequence++;cache=null;closeDetail();load(true);});
+  document.addEventListener('keydown',e=>{
+    const modal=!el('partner-editor').hidden?el('partner-editor'):!el('partner-detail').hidden?el('partner-detail'):null;if(!modal)return;
+    if(e.key==='Escape'){e.preventDefault();if(modal===el('partner-editor'))closeEditor();else closeDetail();}
+    if(e.key==='Tab'){const list=[...modal.querySelectorAll('button,input,select')].filter(n=>!n.disabled&&!n.hidden);if(!list.length)return;const first=list[0],last=list[list.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
+  });
+  window.addEventListener('resize',positionPopup);window.addEventListener('scroll',e=>{if(popup&&!popup.menu.contains(e.target))positionPopup();},true);
+  window.MonitorAgency={activate:()=>load(),deactivate:()=>{closePopup();closeDetail();if(!saving)closeEditor();},groupCell:id=>'<div data-partner-group="'+String(id)+'"></div>',mount:()=>{if(!enabled())return;if(cache)mountPickers();else void load();},refresh:()=>load(true)};
+  window.addEventListener('pagehide',()=>{active=false;sequence++;cache=null;groupDrafts.clear();closePopup();el('partner-rows').replaceChildren();el('partner-detail-rows').replaceChildren();form.reset();el('partner-editor').hidden=true;el('partner-detail').hidden=true;clearSecret();});
+  window.addEventListener('pageshow',e=>{if(e.persisted)window.location.reload();});
+})();

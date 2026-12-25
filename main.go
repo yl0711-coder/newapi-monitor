@@ -61,6 +61,23 @@ func main() {
 	}
 }
 
+// startReferral opens the agency module when configured. The returned function
+// releases it and is always safe to call.
+func startReferral(ctx context.Context, m *monitor.Monitor) func() {
+	referrals, err := openReferralRuntime(ctx, os.Getenv)
+	if err != nil {
+		slog.Error("代理财务模块未启用，原 Monitor/Usage 继续运行", "err", err)
+		return func() {}
+	}
+	if referrals == nil {
+		return func() {}
+	}
+	if err := m.ConfigureReferralAuth(referrals, os.Getenv("MONITOR_REFERRAL_ADMIN_ORIGIN")); err != nil {
+		slog.Error("代理财务登录接线不可用，原 Monitor/Usage 继续运行", "err", err)
+	}
+	return func() { _ = referrals.Close() }
+}
+
 // run 把所有需要优雅释放的资源放在同一调用栈中；main 仅在 run 返回后才
 // os.Exit，确保监听失败、配置失败都不会跳过 stop/Shutdown 等 defer。
 func run() error {
@@ -101,6 +118,10 @@ func run() error {
 		}
 		defer closeMonthlyGeneration(generation) // before m.Close; no shared handle ownership
 	}
+
+	// Independent referral resources: default off, no automatic migration or
+	// fallback to the Monitor store. Failure disables only this module.
+	defer startReferral(ctx, m)()
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()

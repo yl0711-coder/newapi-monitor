@@ -1,0 +1,112 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+class Node{
+ constructor(){this.value='';this.hidden=true;this.disabled=false;this.textContent='';this.children=[];this.events={};this.button=null;this.attributes={};}
+ append(n){this.children.push(n);if(!this.value)this.value=n.value||'';}
+ insertBefore(n,reference){const old=this.children.indexOf(n);if(old>=0)this.children.splice(old,1);const at=this.children.indexOf(reference);this.children.splice(at<0?this.children.length:at,0,n);}
+ replaceChildren(){this.children=[];this.value='';}
+ addEventListener(k,f){this.events[k]=f;}
+ setAttribute(k,v){this.attributes[k]=v;}
+ querySelector(){return this.button||=(new Node());}
+ reset(){this.value='';}
+ emit(k){this.events[k]?.({preventDefault(){}});}
+}
+const code=fs.readFileSync(path.join(__dirname,'../internal/finance/referral/portal/portal.js'),'utf8');
+const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();},ok=data=>({ok:true,json:async()=>data});
+async function fixture(handler,months=['2026-11'],earningsOnly=false){
+ const nodes=new Map(),events={},calls=[];
+ const el=id=>{if(!nodes.has(id))nodes.set(id,new Node());return nodes.get(id);};
+ const fetch=async(url,opt)=>{calls.push({url,opt});if(url.endsWith('/me'))return ok({authenticated:true});if(url.endsWith('/me/months'))return ok({months});return handler(url,opt);};
+ vm.runInNewContext(code,{document:{body:{dataset:{earningsOnly:String(earningsOnly)}},cookie:'__Host-finance-csrf=csrf',getElementById:el,createElement:()=>new Node()},window:{addEventListener:(k,f)=>events[k]=f},location:{replace(){},reload(){}},URLSearchParams,FormData:class{[Symbol.iterator](){return[][Symbol.iterator]();}},fetch});
+ await flush();return{el,events,calls};
+}
+const find=(n,c)=>n.className===c?n:n.children.map(x=>find(x,c)).find(Boolean);
+const card=(f,i=0)=>f.el('customers').children[i];
+const amount=(f,c='amount',i=0)=>find(card(f,i),c)?.textContent;
+const visibleText=n=>[n.textContent,...n.children.map(visibleText)].join(' ');
+const click=(f,p='usage')=>f.el('show-'+p).emit('click');
+const businessCalls=f=>f.calls.filter(c=>/\/me\/(usage|earnings|roster|daily)\?/.test(c.url));
+const item={ref:'a'.repeat(32),alias:'获准 <客户>',month:'2026-11',basis:'fixed-close',coverage:'月合计',from:'2026-11-01',until:'2026-12-01',usage_micro:'480000000'};
+const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],coverage:'仅授权部分'};
+(async()=>{
+ let response={...base,next_cursor:'c'.repeat(64)};
+ const f=await fixture(()=>ok(response));assert.equal(f.el('business').hidden,false);assert.equal(f.el('customers').children.length,0);assert.equal(businessCalls(f).length,0);
+ click(f);click(f);await flush();
+ assert.equal(businessCalls(f).length,1);assert.equal(find(card(f),'customer-name').textContent,item.alias);assert.equal(amount(f),'¥480.00 人民币');
+ assert.equal(card(f).children[0].children.includes(find(card(f),'amount')),true,'amount must be in always-visible summary');
+ assert.equal(card(f).open,undefined,'test did not expand the card');assert.match(find(card(f),'customer-status').textContent,/客户消费/);
+ assert.equal(f.el('show-usage').attributes['aria-pressed'],'true');
+ response={...base,items:[{...item,alias:'第二页'}]};f.el('more').emit('click');await flush();assert.equal(f.el('customers').children.length,2);
+ assert.match(f.calls.at(-1).url,/view=/);assert.match(f.calls.at(-1).url,/cursor=/);assert.equal(f.calls.at(-1).opt.method,'GET');
+ const months=await fixture(url=>{const m=new URLSearchParams(url.split('?')[1]).get('month');return ok({...base,month:m,items:[m==='2026-12'?december:item]});},['2026-11','2026-12']);
+ assert.equal(months.el('month').value,'2026-12');assert.equal(businessCalls(months).length,0);
+ click(months);await flush();assert.equal(amount(months),'¥650.00 人民币');
+ assert.match(find(card(months),'customer-status').textContent,/客户消费/);assert.match(find(card(months),'as-of').textContent,/更新于.*北京时间/);
+ months.el('month').value='2026-11';months.el('month').emit('change');assert.equal(months.el('customers').children.length,0);assert.equal(months.el('more').hidden,true);
+ assert.equal(months.el('show-usage').attributes['aria-pressed'],'false');assert.equal(businessCalls(months).length,1,'month change must not query');
+ click(months);await flush();assert.equal(amount(months),'¥480.00 人民币');assert(!find(card(months),'as-of'));
+
+ let finish;const late=await fixture(()=>new Promise(resolve=>finish=resolve));click(late);await flush();late.el('month').value='2026-12';late.el('month').emit('change');finish(ok(base));await flush();assert.equal(late.el('customers').children.length,0);
+ let denied=false;const revoked=await fixture(()=>denied?{ok:false,status:404,json:async()=>({code:'NOT_FOUND'})}:ok(base));click(revoked);await flush();denied=true;click(revoked);await flush();assert.equal(revoked.el('customers').children.length,0);
+ const precise=await fixture(()=>ok({...base,items:[{...item,usage_micro:'9223372036854775807'}]}));click(precise);await flush();assert.equal(amount(precise),'¥9223372036854.78 人民币');
+ for(const [micro,shown]of [['0','¥0.00'],['1','¥0.00'],['4999','¥0.00'],['5000','¥0.01'],['14999','¥0.01'],['15000','¥0.02'],['999999','¥1.00'],['1999999','¥2.00'],['-4999','¥0.00'],['-5000','-¥0.01'],['-15000','-¥0.02'],['-999999','-¥1.00'],['-9223372036854775808','-¥9223372036854.78']]){
+  const source={...item,usage_micro:micro},before=JSON.stringify(source),rounded=await fixture(()=>ok({...base,items:[source]}));click(rounded);await flush();assert.equal(amount(rounded),shown+' 人民币');assert.equal(JSON.stringify(source),before,'display rounding must not mutate source amount');
+ }
+ for(const micro of ['-0','1e6','01','9223372036854775808']){const bad=await fixture(()=>ok({...base,items:[{...item,usage_micro:micro}]}));click(bad);await flush();assert.equal(bad.el('customers').children.length,0,'invalid amount must not be normalized into a display value');}
+ let leaveFinish;const leave=await fixture(()=>new Promise(resolve=>leaveFinish=resolve));click(leave);await flush();leave.events.pagehide();leaveFinish(ok(base));await flush();assert.equal(leave.el('customers').children.length,0);assert.equal(leave.el('signed-in').hidden,true);
+ const roster=await fixture(()=>ok({...base,items:[{...item,usage_micro:undefined}]}));click(roster,'roster');await flush();
+ assert(!find(card(roster),'amount'));assert(!find(card(roster),'estimate-amount'));assert.equal(businessCalls(roster).length,1);assert.match(businessCalls(roster)[0].url,/\/me\/roster\?/);
+ const earnings=await fixture(url=>ok({...base,items:[url.includes('/earnings?')?{...item,usage_micro:undefined,estimate_fen:'8000',estimate_status:'estimate_not_payable'}:item]}));
+ click(earnings,'earnings');await flush();assert.equal(amount(earnings,'estimate-amount'),'预计收益 ¥80.00 人民币');
+ assert.equal(card(earnings).children[0].children.includes(find(card(earnings),'estimate-amount')),true);assert.match(find(card(earnings),'review-help').textContent,/账务疑问.*合作对接人/);
+ const monthlyItem={...item,usage_micro:undefined,estimate_fen:'8000',estimate_status:'estimate_not_payable',monthly:{revenue_micro:'480000000',cost_micro:'160000000',profit_micro:'320000000'}};
+ const monthly=await fixture(()=>ok({...base,items:[monthlyItem]}));click(monthly,'earnings');await flush();assert.equal(amount(monthly,'estimate-amount'),'预计收益 ¥80.00 人民币');assert.equal(find(card(monthly),'monthly-grid').children[1].children[1].textContent,'¥160.00');assert(!find(card(monthly),'monthly-rule'));assert.doesNotMatch(visibleText(card(monthly)),/%|比例|分摊|预计成本|公司/,'how an amount was calculated must not be shown');
+ assert.doesNotMatch(visibleText(card(monthly)),/来源归集|水位|非应付|公司调整|不代表|演示/);assert.equal(monthly.el('coverage').textContent,'','never render raw backend coverage');
+ const tinyMismatch={...monthlyItem,monthly:{...monthlyItem.monthly,profit_micro:'319999999'}},tiny=await fixture(()=>ok({...base,items:[tinyMismatch]}));click(tiny,'earnings');await flush();assert.equal(tiny.el('customers').children.length,0,'hidden sub-cent mismatch must still be rejected');
+ const pendingItem={...monthlyItem,estimate_fen:undefined,monthly:{...monthlyItem.monthly,cost_micro:null,profit_micro:null}};
+ const pending=await fixture(()=>ok({...base,items:[pendingItem]}));click(pending,'earnings');await flush();assert.equal(amount(pending,'estimate-amount'),'预计收益 待确认');assert.equal(find(card(pending),'monthly-grid').children[1].children[1].textContent,'待确认');
+ for(const change of [x=>x.monthly.profit_micro='1',x=>x.estimate_fen='-1',x=>x.monthly.cost_micro=null,x=>x.monthly.rate_bps='2500',x=>x.monthly.method='profit',x=>x.monthly.cost_status='estimated',x=>x.monthly.revenue_micro='4e8']){const x={...monthlyItem,monthly:{...monthlyItem.monthly}};change(x);const invalid=await fixture(()=>ok({...base,items:[x]}));click(invalid,'earnings');await flush();assert.equal(invalid.el('customers').children.length,0,'monthly invalid money must clear whole view');}
+ const revenuePending={...pendingItem,estimate_fen:'3840',monthly:{...pendingItem.monthly}};const revenue=await fixture(()=>ok({...base,items:[revenuePending]}));click(revenue,'earnings');await flush();assert.equal(amount(revenue,'estimate-amount'),'预计收益 ¥38.40 人民币');
+ const notGranted=await fixture(()=>ok({...base,items:[monthlyItem]}));click(notGranted,'usage');await flush();assert.equal(notGranted.el('customers').children.length,0,'usage must not acquire monthly financial disclosure');
+ assert.match(find(card(earnings),'customer-status').textContent,/预计收益/);assert(!find(card(earnings),'amount'));
+ click(earnings,'usage');assert.equal(earnings.el('customers').children.length,0);await flush();assert.equal(amount(earnings),'¥480.00 人民币');assert(!find(card(earnings),'estimate-amount'));
+ const zero=await fixture(()=>ok({...base,items:[{...item,usage_micro:undefined,estimate_fen:'0',estimate_status:'estimate_not_payable'}]}));click(zero,'earnings');await flush();assert.match(amount(zero,'estimate-amount'),/¥0\.00/);
+ const invalid=await fixture(()=>ok({...base,items:[{...item,usage_micro:undefined,estimate_fen:'8000',estimate_status:'confirmed'}]}));click(invalid,'earnings');await flush();assert.equal(invalid.el('customers').children.length,0);
+ for(const stamp of ['',undefined,'1','1e9','253402300800']){
+  const bad=await fixture(()=>ok({...base,month:'2026-12',items:[{...december,as_of:stamp}]}),['2026-12']);click(bad);await flush();assert.equal(bad.el('customers').children.length,0);assert.match(bad.el('state').textContent,/计算时间待核对/);
+ }
+ const empty=await fixture(()=>ok({...base,items:[]}));click(empty,'earnings');await flush();assert.equal(businessCalls(empty).length,1);assert.equal(empty.el('customers').children.length,0);assert.match(empty.el('state').textContent,/暂无可查看的数据/);
+ const none=await fixture(()=>{throw Error('unexpected query');},[]);for(const p of ['roster','usage','earnings']){assert.equal(none.el('show-'+p).disabled,true);click(none,p);}await flush();assert.equal(businessCalls(none).length,0);
+ const net=await fixture(()=>{throw Error('网络中断');});click(net);await flush();assert.equal(net.el('customers').children.length,0);assert.match(net.el('state').textContent,/网络中断/);
+ for(const status of [401,403]){const x=await fixture(()=>({ok:false,status,json:async()=>({code:status===401?'AUTH_REQUIRED':'DENIED'})}));click(x);await flush();assert.equal(x.el('signed-in').hidden,true);assert.equal(x.el('month').children.length,0);}
+ for(const kind of ['roster','usage','earnings']){const extra=await fixture(()=>ok({...base,items:[{...item,estimate_fen:'8000',estimate_status:'estimate_not_payable'}]}));click(extra,kind);await flush();assert.equal(extra.el('customers').children.length,0,'mixed purpose payload rejected');}
+ const dailyItem={...item,usage_micro:undefined,basis:'current-calculation',as_of:'1798100000',daily_cost_basis:'after_company_adjustments',days:[{day:'2026-11-01',revenue_micro:'1100000',cost_micro:null,revenue_status:'known',cost_status:'pending'},{day:'2026-11-02',revenue_micro:'2500000',cost_micro:'750002',revenue_status:'known',cost_status:'allocated'}]};
+ const day=await fixture(()=>ok({...base,items:[dailyItem]}));assert.equal(businessCalls(day).length,0);click(day,'daily');await flush();assert.equal(businessCalls(day).length,1);assert.match(businessCalls(day)[0].url,/limit=5/);assert.match(find(card(day),'daily-count').textContent,/2 天/);
+ const table=find(card(day),'daily-table');assert.equal(table.children.length,3);assert.equal(table.children[1].children[1].textContent,'¥1.10');assert.equal(table.children[1].children[2].textContent,'待确认');assert.equal(table.children[2].children[2].textContent,'¥0.75');assert(!find(card(day),'amount'));assert(!find(card(day),'daily-basis'));
+ for(const kind of ['usage','roster','earnings']){const leak=await fixture(()=>ok({...base,items:[{...item,days:dailyItem.days,daily_cost_basis:dailyItem.daily_cost_basis}]}));click(leak,kind);await flush();assert.equal(leak.el('customers').children.length,0);}
+ for(const change of [r=>{r.days[0].cost_micro='0';},r=>{r.days[0].day='2026-11-31';},r=>{r.days.push({...r.days[0]});},r=>{r.days[0].revenue_micro='9223372036854775808';},r=>{r.days[0].cost_status='actual';},r=>{r.days=[];}]){const badItem={...dailyItem,days:dailyItem.days.map(x=>({...x}))};change(badItem);const bad=await fixture(()=>ok({...base,items:[badItem]}));click(bad,'daily');await flush();assert.equal(bad.el('customers').children.length,0,'invalid daily clears all amounts');}
+ // Latest user-approved monthly presentation: one earnings view, automatic
+ // authorized load, and a full pinned-view total. Legacy presentation above
+ // retains its explicit per-purpose behavior; this is not broader permission.
+ const auto=await fixture(()=>ok({...base,items:[monthlyItem]}),['2026-11'],true);
+ assert.equal(businessCalls(auto).length,1);assert.match(businessCalls(auto)[0].url,/\/earnings\?.*limit=100/);assert.equal(amount(auto,'estimate-amount'),'预计收益 ¥80.00 人民币');assert.equal(auto.el('earnings-total').textContent,'¥80.00');assert.equal(auto.el('earnings-summary').hidden,false);
+ const second={...monthlyItem,ref:'d'.repeat(32),alias:'第二家',estimate_fen:'5000',monthly:{...monthlyItem.monthly,revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000'}};
+ const pages=await fixture(url=>ok(url.includes('cursor=')?{...base,items:[second]}:{...base,next_cursor:'c'.repeat(64),items:[monthlyItem]}),['2026-11'],true);
+ assert.equal(businessCalls(pages).length,2);assert.match(businessCalls(pages)[1].url,/view=bbbb.*cursor=cccc/);assert.equal(pages.el('customers').children.length,2);assert.equal(pages.el('earnings-total').textContent,'¥130.00');assert.equal(pages.el('more').hidden,true);
+ for(const corrupt of ['denied','other-view','duplicate','cursor-loop']){
+  const broken=await fixture(url=>url.includes('cursor=')?(corrupt==='denied'?{ok:false,status:404,json:async()=>({code:'NOT_FOUND'})}:ok({...base,view:corrupt==='other-view'?'f'.repeat(64):base.view,next_cursor:corrupt==='cursor-loop'?'c'.repeat(64):'',items:[corrupt==='duplicate'?monthlyItem:second]})):ok({...base,next_cursor:'c'.repeat(64),items:[monthlyItem]}),['2026-11'],true);
+  assert.equal(broken.el('customers').children.length,0,'incomplete/corrupt view must not show partial earnings');assert.equal(broken.el('earnings-summary').hidden,true);assert.equal(broken.el('earnings-total').textContent,'—');
+ }
+ const pendingTotal=await fixture(()=>ok({...base,items:[monthlyItem,{...pendingItem,ref:'e'.repeat(32)}]}),['2026-11'],true);
+ assert.equal(pendingTotal.el('earnings-total').textContent,'¥80.00');assert.match(pendingTotal.el('earnings-total-note').textContent,/另有 1 家客户待确认，未计入合计/);
+ const allPending=await fixture(()=>ok({...base,items:[pendingItem]}),['2026-11'],true);assert.equal(allPending.el('earnings-total').textContent,'待确认');
+ const emptyTotal=await fixture(()=>ok({...base,items:[]}),['2026-11'],true);assert.equal(emptyTotal.el('earnings-total').textContent,'—');assert.match(emptyTotal.el('earnings-total-note').textContent,/暂无收益数据/);
+ const maxFen={...item,usage_micro:undefined,estimate_fen:'9223372036854775807',estimate_status:'estimate_not_payable'};
+ const bigTotal=await fixture(()=>ok({...base,items:[maxFen,{...maxFen,ref:'e'.repeat(32)}]}),['2026-11'],true);assert.equal(bigTotal.el('earnings-total').textContent,'¥184,467,440,737,095,516.14');
+ for(const bad of [{...base,view:'bad',items:[monthlyItem]},{...base,next_cursor:'bad',items:[monthlyItem]},{...base,items:[{...monthlyItem,ref:''}]}]){const rejected=await fixture(()=>ok(bad),['2026-11'],true);assert.equal(rejected.el('earnings-summary').hidden,true);assert.equal(rejected.el('customers').children.length,0);}
+ let resolveOld;const switching=await fixture(url=>new URLSearchParams(url.split('?')[1]).get('month')==='2026-12'?new Promise(resolve=>resolveOld=resolve):ok({...base,items:[monthlyItem]}),['2026-11','2026-12'],true);
+ switching.el('month').value='2026-11';switching.el('month').emit('change');await flush();assert.equal(switching.el('earnings-total').textContent,'¥80.00');resolveOld(ok({...base,month:'2026-12',items:[]}));await flush();assert.equal(switching.el('earnings-total').textContent,'¥80.00','old month response replaced new total');
+ auto.events.pagehide();assert.equal(auto.el('earnings-summary').hidden,true);assert.equal(auto.el('earnings-total').textContent,'—');
+ console.log(JSON.stringify({ok:true,scenarios:['legacy explicit purpose reads unchanged','monthly earnings-only auto load and month switch','full authorized pinned-view total across pages','sum exact displayed fen with BigInt','pending and empty never false zero','page failure/mixed version/duplicate/repeated cursor clears total','late month reply and page exit clear','two-decimal display and original financial validation','original isolation, withdrawal, field and daily regressions']}));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+const december={...item,month:'2026-12',basis:'current-calculation',from:'2026-12-01',until:'2027-01-01',usage_micro:'650000000',as_of:'1798100000'};

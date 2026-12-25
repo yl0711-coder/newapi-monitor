@@ -48,6 +48,25 @@ COPY artifacts/monitor /app
 COPY artifacts/buildinfo/ /buildinfo/
 FROM ${ARTIFACT_STAGE} AS artifacts
 
+# ---- 代理商 Finance 门户（独立镜像，docker build --target financeportal）----
+# 门户只通过私有 Unix socket 访问 Monitor，不含数据库、主站凭据或 Monitor 程序。
+# referralstore 是代理商库的离线初始化/升级/来源登记工具。默认镜像不构建本段。
+FROM builder AS finance-builder
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /finance/ ./cmd/financeportal ./cmd/referralstore
+FROM ${RUNTIME_IMAGE} AS financeportal
+USER root
+ARG OFFLINE_RUNTIME=false
+RUN if [ "$OFFLINE_RUNTIME" != "true" ]; then apk upgrade --no-cache; fi
+ARG VCS_REF=unknown
+ARG IMAGE_VERSION=unknown
+LABEL org.opencontainers.image.revision="$VCS_REF"
+LABEL org.opencontainers.image.version="$IMAGE_VERSION"
+COPY --from=finance-builder --chmod=0555 /finance/ /app/
+USER 10001:10001
+EXPOSE 8091
+ENTRYPOINT ["/app/financeportal"]
+STOPSIGNAL SIGTERM
+
 # ---- 运行阶段(最小镜像)----
 FROM ${RUNTIME_IMAGE} AS runtime
 USER root
