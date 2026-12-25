@@ -35,11 +35,13 @@ func archiveOpenAt(parent int, name string, directory bool, flags int) (*os.File
 	}
 	f := os.NewFile(uintptr(fd), name)
 	var st unix.Stat_t
-	want := uint32(unix.S_IFREG)
+	e = unix.Fstat(fd, &st)
+	// Stat_t.Mode is uint16 on macOS and uint32 on Linux: compare untyped constants.
+	kind := st.Mode&unix.S_IFMT == unix.S_IFREG
 	if directory {
-		want = unix.S_IFDIR
+		kind = st.Mode&unix.S_IFMT == unix.S_IFDIR
 	}
-	if e = unix.Fstat(fd, &st); e != nil || uint32(st.Mode)&unix.S_IFMT != want || st.Mode&0077 != 0 || st.Uid != uint32(os.Geteuid()) || !directory && st.Nlink != 1 {
+	if e != nil || !kind || st.Mode&0077 != 0 || st.Uid != uint32(os.Geteuid()) || !directory && st.Nlink != 1 {
 		f.Close()
 		return nil, ErrArchiveUnsafe
 	}
