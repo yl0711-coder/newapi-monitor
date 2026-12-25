@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,16 +14,51 @@ import (
 	"gorm.io/gorm"
 )
 
-// Only online backup creation gets a size-dependent budget. Keep the
-// original timeout for migrations, restore and the live snapshot barrier.
+// StoreBackupMaxDuration bounds one backup or verification pass at any size.
+const StoreBackupMaxDuration = 2 * time.Hour
+
+// runtimeBackupBudget scales whole-file work on runtime backup sets: creation,
+// adoption, retention checks and restore. Migrations and the live snapshot
+// barrier keep storeBackupTimeout. Once a store outgrows the page cache,
+// quick_check reads it from disk more than once: a 5 GiB meter store needed
+// over eight minutes for that step alone.
 func runtimeBackupBudget(n int64) time.Duration {
 	if n <= 2<<30 {
 		return storeBackupTimeout
 	}
-	// One additional two-minute allowance per started GiB above 2 GiB.
-	// Cap the whole operation; an earlier parent deadline still wins.
-	extra := min(int64(5), 1+((n-(2<<30)-1)>>30))
-	return storeBackupTimeout + time.Duration(extra)*2*time.Minute
+	// At least an hour, then six minutes per started GiB above 2 GiB once that
+	// is longer (from 11 GiB). An earlier parent deadline still wins.
+	extra := min(int64(StoreBackupMaxDuration/time.Minute), 1+((n-(2<<30)-1)>>30))
+	return min(StoreBackupMaxDuration, max(time.Hour, storeBackupTimeout+time.Duration(extra)*6*time.Minute))
+}
+
+func (set storeBackupSetManifest) totalBytes() int64 {
+	return storeBackupMemberBytes(set.Main, set.Facts, set.Meter)
+}
+
+func storeBackupMemberBytes(members ...*storeBackupFileManifest) int64 {
+	var total int64
+	for _, member := range members {
+		if member != nil && member.Bytes > 0 {
+			total += min(member.Bytes, 1<<40) // An untrusted size must not overflow.
+		}
+	}
+	return total
+}
+
+// storeBackupRestoreBudget reads only the declared sizes; every byte is still
+// verified later. Restore checks the set, copies it and checks the copy.
+func storeBackupRestoreBudget(manifestPath string) time.Duration {
+	var set storeBackupSetManifest
+	info, err := os.Lstat(manifestPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return storeBackupTimeout // Verification reports the actual problem.
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil || json.Unmarshal(data, &set) != nil {
+		return storeBackupTimeout
+	}
+	return 2 * runtimeBackupBudget(set.totalBytes())
 }
 
 type runtimeBackupMember struct {

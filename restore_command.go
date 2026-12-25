@@ -67,7 +67,7 @@ func runRestoreStoreBackupSetCommand(args []string, output io.Writer) error {
 	if *confirmation != restoreStoreBackupSetConfirmation {
 		return fmt.Errorf("必须显式提供 --confirm=%s", restoreStoreBackupSetConfirmation)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*monitor.StoreBackupMaxDuration)
 	defer cancel()
 	if err := monitor.RestoreStoreBackupSet(ctx, *manifest, *targetDir, *mainName, *factsName); err != nil {
 		return fmt.Errorf("恢复运行期 SQLite 备份集失败: %w", err)

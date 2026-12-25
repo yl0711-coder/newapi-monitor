@@ -1249,13 +1249,13 @@ func (m *Monitor) preflightStoreRestoreActivation(parent context.Context, mainPa
 	}
 	// First activation hashes and quick-checks both complete databases. A
 	// multi-GiB facts store cannot safely share the ordinary 60-second probe;
-	// use the same bounded maintenance budget as backup/restore.
-	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
-	defer cancel()
+	// use the same size-based maintenance budget as backup/restore.
 	ready, err := loadStoreRestoreReadyRecord(readyPath)
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(parent, runtimeBackupBudget(storeBackupMemberBytes(&ready.Main, &ready.Facts, ready.Meter)))
+	defer cancel()
 	if err = m.checkMeterActivation(mainDir, ready); err != nil {
 		return err
 	}
@@ -1317,7 +1317,7 @@ func prepareStoreRestoreDirectory(targetDir string) error {
 // re-runs hash/quick_check and the cross-store member/publication signature,
 // then writes READY last.  A crash before READY is therefore not startable.
 func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, mainName, factsName string) error {
-	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
+	ctx, cancel := context.WithTimeout(parent, storeBackupRestoreBudget(manifestPath))
 	defer cancel()
 	if err := validateStoreRestoreLeafName(mainName, "main-name"); err != nil {
 		return err
@@ -1652,7 +1652,9 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	}
 	m.storeBackupSetLastSuccess.Store(successAt)
 	m.storeBackupSetVerified.Store(true)
-	if err := pruneStoreBackupSetsWithPolicy(ctx, dir, m.storeBackupRetention(), m.storeBackupRetentionDays(), now, paths); err != nil {
+	// Retention re-reads older sets, so it gets its own budget instead of
+	// whatever this backup left over.
+	if err := pruneStoreBackupSetsWithPolicy(storeOperationContext(parent, "backup_set"), dir, m.storeBackupRetention(), m.storeBackupRetentionDays(), now, paths); err != nil {
 		return manifestPath, &storeBackupRetentionPendingError{cause: err}
 	}
 	return manifestPath, nil
