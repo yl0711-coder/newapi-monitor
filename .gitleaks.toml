@@ -49,3 +49,10 @@ condition = "AND"
 paths = ['''(^|/)docs/channel-bill-freshness-20260908\.md$''']
 regexTarget = "secret"
 regexes = ['''^bill-freshness-20260908$''']
+
+[[rules.allowlists]]
+description = "Sequential placeholder proving a legacy finance session token is rejected"
+condition = "AND"
+paths = ['''(^|/)internal/finance/referral/store/accounts_integrity_test\.go$''']
+regexTarget = "secret"
+regexes = ['''^1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef$''']
