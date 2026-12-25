@@ -164,6 +164,11 @@ func (a *referralAuth) bindLogin(c *gin.Context, m *Monitor, name string, role i
 	d, e := a.runtime.IssueStaff(c.Request.Context(), store.StaffLogin{Subject: a.runtime.StaffSubject(observed.ID), SourceVersion: observed.Version,
 		Role: role, MonitorToken: monitorToken, MonitorExpiresAt: time.Unix(issued, 0).Add(sessionTTL)})
 	if e != nil {
+		// Administrators outside the manager roster are refused here on every
+		// login; anything else needs an operator's attention.
+		if !errors.Is(e, ident.ErrForbidden) {
+			slog.Warn("代理商管理会话签发失败，仅登录 Monitor", "error", e)
+		}
 		setReferralCookies(c, store.SessionDelivery{})
 		return monitorToken, false, true
 	}

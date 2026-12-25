@@ -164,13 +164,11 @@ func (a *StaffSessions) Issue(ctx context.Context, in StaffLogin) (SessionDelive
 		if e = revokeStaffPair(ctx, c, in.PreviousMonitor, in.PreviousToken, now.Unix()); e != nil {
 			return e
 		}
-		var n int
-		if e = c.QueryRowContext(ctx, `SELECT count(*) FROM ref_session WHERE realm='staff' AND staff_id=? AND expires_at>?
- AND issued_grant_revision=? AND issued_credential_revision=? AND recovery_id=?`, p.ID, now.Unix(), p.Grant, p.Credential, r.Incarnation).Scan(&n); e != nil {
+		// Keep at most eight sessions. A ninth sign-in ends the oldest one: closed
+		// browsers never log out, so refusing here would lock the manager out.
+		if _, e = c.ExecContext(ctx, `DELETE FROM ref_session WHERE token_digest IN (SELECT token_digest FROM ref_session
+ WHERE staff_id=? AND realm='staff' ORDER BY issued_at DESC,rowid DESC LIMIT -1 OFFSET 7)`, p.ID); e != nil {
 			return e
-		}
-		if n >= 8 {
-			return ident.ErrBusy
 		}
 		_, e = c.ExecContext(ctx, `INSERT INTO ref_session
  (issued_agency_revision,token_digest,id,realm,staff_id,principal_id,issued_grant_revision,issued_credential_revision,issued_authority_version,bound_monitor_digest,recovery_id,csrf_digest,issued_at,expires_at)

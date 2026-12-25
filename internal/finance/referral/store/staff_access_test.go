@@ -399,6 +399,37 @@ func TestStaffIssuanceRequiresCredentialVersionAndRevokesMatchedPair(t *testing.
 	}
 }
 
+// Closed browsers never log out, so a ninth sign-in must not lock staff out.
+func TestStaffNinthSignInEndsOldestSessionOnly(t *testing.T) {
+	f := staffAccessFixture(t)
+	other := f.tokens[101]
+	in := StaffLogin{Subject: ident.Subject{SiteID: "main", SourceEpoch: "e1", UserID: 103}, SourceVersion: 7, Role: 100, MonitorExpiresAt: time.Now().Add(2 * time.Hour)}
+	var last SessionDelivery
+	for i := range 8 { // The fixture already holds one session for 103.
+		in.MonitorToken = "browser-" + strconv.Itoa(i)
+		out, e := f.issuer.Issue(bg, in)
+		if e != nil {
+			t.Fatal("sign-in refused", i, e)
+		}
+		last = out
+	}
+	if _, e := f.auth.AuthorizeStaff(bg, f.tokens[103].Token, f.monitors[103], ident.Read); !errors.Is(e, ident.ErrUnauthenticated) {
+		t.Fatal("oldest session still open", e)
+	}
+	if _, e := f.auth.AuthorizeStaff(bg, last.Token, in.MonitorToken, ident.Read); e != nil {
+		t.Fatal("newest session unusable", e)
+	}
+	if _, e := f.auth.AuthorizeStaff(bg, other.Token, f.monitors[101], ident.Read); e != nil {
+		t.Fatal("another manager was signed out", e)
+	}
+	var live int
+	if e := f.s.Read(bg, func(tx *sql.Tx) error {
+		return tx.QueryRow("SELECT count(*) FROM ref_session WHERE realm='staff' AND staff_id=?", f.person(t, 103).ID).Scan(&live)
+	}); e != nil || live != 8 {
+		t.Fatal("session budget", live, e)
+	}
+}
+
 func TestStaffSourceRaceAndTypedNilFailClosed(t *testing.T) {
 	f := staffAccessFixture(t)
 	var missing staffAuthorityFunc
