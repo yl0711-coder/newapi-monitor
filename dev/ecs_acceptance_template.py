@@ -3,8 +3,11 @@
 Creating the stack leaves DesiredCount=0. Starting tasks is a separate gate.
 """
 import json
+import os
 import re
 from pathlib import Path
+
+OPERATOR = os.environ.get("ECS_ACCEPTANCE_OPERATOR", "acceptance-operator")
 
 
 def ref(name):
@@ -92,7 +95,7 @@ def template(name, monitor_url, deadline, images):
     role("BridgeRole", "lambda.amazonaws.com", [statement("secretsmanager:GetSecretValue", ref("BridgeSecret")),
         statement(["logs:CreateLogStream", "logs:PutLogEvents"], att("BridgeLogs"))])
     add("ReceiverRole", "AWS::IAM::Role", {"RoleName": name + "-receiver", "Tags": tags,
-        "AssumeRolePolicyDocument": policy([{"Effect": "Allow", "Principal": {"AWS": sub("arn:aws:iam::${AWS::AccountId}:user/yanglei")}, "Action": "sts:AssumeRole"}]),
+        "AssumeRolePolicyDocument": policy([{"Effect": "Allow", "Principal": {"AWS": sub("arn:aws:iam::${AWS::AccountId}:user/" + OPERATOR)}, "Action": "sts:AssumeRole"}]),
         "Policies": [{"PolicyName": "read-only-test", "PolicyDocument": policy([
             statement("ecs:DescribeTasks", sub("arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/" + name + "/*")),
             {**statement("ecs:ListTasks", "*"), "Condition": {"ArnEquals": {"ecs:cluster": cluster_arn}}},

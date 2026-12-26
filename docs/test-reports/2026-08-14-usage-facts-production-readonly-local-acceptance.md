@@ -92,7 +92,7 @@
 启动和恢复命令：
 
 ```bash
-cd /Users/yl/Documents/work/AI孵化器/脚本/newapi-monitor
+cd '<newapi-monitor 仓库目录>'
 MONITOR_PROD_READONLY_IMAGE=newapi-monitor:local-production-readonly \
 MONITOR_PROD_READONLY_FACTS_DAYS=90 \
   dev/run-local-production-readonly.sh up

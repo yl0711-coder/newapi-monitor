@@ -110,11 +110,11 @@ test('source labels distinguish daily coverage from monthly evidence and preserv
 
 test('historical AWS monthly bills remain explicit full UTC reference amounts with safe details',()=>{
   const {api,element}=fixture();
-  const rows=[{period:'2026-08',from_utc:'2026-08-01',to_utc_exclusive:'2026-09-01',net_usd:'197.1008700236',range_relation:'partial_overlap',status:'reconciled',verified_days:31,record_types:[{name:'Usage',usd:'217.1008700236'},{name:'Credit',usd:'-20'}],services:[{name:'<script>bad</script>',usd:'197.1008700236'}]}];
+  const rows=[{period:'2026-08',from_utc:'2026-08-01',to_utc_exclusive:'2026-09-01',net_usd:'123.4508700236',range_relation:'partial_overlap',status:'reconciled',verified_days:31,record_types:[{name:'Usage',usd:'217.1008700236'},{name:'Credit',usd:'-20'}],services:[{name:'<script>bad</script>',usd:'123.4508700236'}]}];
   const before=JSON.stringify(rows);api.renderAWSMonthlyBills(rows);
   const html=element('finAWSMonthlyRows').innerHTML;
   assert.equal(element('finAWSMonthlyCard').hidden,false);
-  assert.match(html,/\$197\.1008700236/);assert.match(html,/抵扣：\$-20/);
+  assert.match(html,/\$123\.4508700236/);assert.match(html,/抵扣：\$-20/);
   assert.match(html,/仅部分重叠.*未按天拆分/);assert.match(html,/非发票核验/);
   assert.match(html,/另一种分组，不能再相加/);assert.doesNotMatch(html,/<script>/);
   assert.match(html,/服务、费用类型与每日汇总一致/);assert.doesNotMatch(html,/三方汇总/);

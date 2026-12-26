@@ -1,7 +1,7 @@
 # NexusAPI CloudWatch 监控与日志使用手册
 
 > 适用环境：NexusAPI 生产环境
-> AWS 账号：`842806122225`
+> AWS 账号：`<AWS 账号 ID，向管理员索取>`
 > 最后核验时间：2026-09-13
 > 文档用途：日常巡检、故障发现、客户报障定位、日志查询、交接培训
 > 变更边界：本文主要说明“怎么看、怎么查、怎么判断”，不授权读者修改或删除生产资源。
@@ -100,9 +100,9 @@ CloudFront 是全球服务，但 CloudFront 指标以及本次标准日志 v2 �
 两组日志来自同一个 CloudFront 分配：
 
 ```text
-CloudFront Distribution ID：E25FZDB19ACOZ2
+CloudFront Distribution ID：<向管理员索取>
 域名：us.nexusapi.link
-Delivery Source：nexusapi-cloudfront-e25fzdb19acoz2
+Delivery Source：nexusapi-cloudfront-<分配 ID 小写>
 ```
 
 ### 4.3 ECS 与 RDS 生产日志组
@@ -838,7 +838,7 @@ deadlock
 ### 11.1 账号原则
 
 - 每位开发或运维人员使用独立 IAM 用户或企业统一身份。
-- 不共享 `yanglei` 管理账号。
+- 不共享管理员账号。
 - 不创建和传播长期 Access Key。
 - 使用临时登录凭证并启用 MFA。
 - 本地 profile 名称只是别名，实际权限由 AWS 身份决定。
@@ -854,7 +854,7 @@ aws sts get-caller-identity --profile monitor-dev
 返回的账号必须是：
 
 ```text
-842806122225
+<AWS 账号 ID，向管理员索取>
 ```
 
 如果 ARN 显示其他用户或其他账号，立即停止查询并退出：

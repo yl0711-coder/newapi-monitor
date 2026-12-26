@@ -114,7 +114,7 @@ func TestFinanceBillingMonthPartialRangesAndMissingSource(t *testing.T) {
 }
 
 func TestFinanceBillingMonthSignedPrecisionAndMargins(t *testing.T) {
-	for raw, want := range map[string]string{"197.1008700236": "197100870", "0.0000005": "1", "-0.0000005": "-1", "-20": "-20000000", "9.9999999968": "10000000", "0": "0"} {
+	for raw, want := range map[string]string{"123.4508700236": "123450870", "0.0000005": "1", "-0.0000005": "-1", "-20": "-20000000", "9.9999999968": "10000000", "0": "0"} {
 		got, err := financeBillingMoney(raw)
 		if err != nil || got.MicroUSD != want {
 			t.Fatal(raw, got, err)

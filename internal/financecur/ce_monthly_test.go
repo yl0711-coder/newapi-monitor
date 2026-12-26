@@ -128,7 +128,7 @@ func TestCEMonthlyEstimatedAndDecimalPrecision(t *testing.T) {
 	if err != nil || !out.Months[0].Estimated {
 		t.Fatal("provisional day promoted to verified month", err)
 	}
-	for _, s := range []string{"0", "-0", "0.000000000000000001", "-0.0000000452", "197.1008700236", "999999999999.123456789012345678"} {
+	for _, s := range []string{"0", "-0", "0.000000000000000001", "-0.0000000452", "123.4508700236", "999999999999.123456789012345678"} {
 		n, e := ceNetAmount(ceTestMetric(s))
 		if e != nil {
 			t.Fatal(e)
@@ -189,7 +189,18 @@ func TestCEMonthlyRetainedHistoricalEvidence(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	want := []string{"9.9999999968", "4.9999999995", "79.7693883741", "197.1008700236"}
+	// Real amounts stay beside the evidence, outside this public repository.
+	raw, e := os.ReadFile(filepath.Join(dir, "cur-local-expectations.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var expected struct {
+		MonthlyNetUSD []string `json:"monthly_net_usd"`
+	}
+	if e := json.Unmarshal(raw, &expected); e != nil {
+		t.Fatal(e)
+	}
+	want := expected.MonthlyNetUSD
 	if len(out.Months) != len(want) {
 		t.Fatal("month lost")
 	}

@@ -5,7 +5,7 @@ import path from 'node:path';
 const out=path.resolve('.local-test-kit/incident-review-20261023/v128/data'),origin='http://127.0.0.3:8204';mkdirSync(out,{recursive:true});
 const scratch=path.resolve('.tmp-incident-review-20261023/acceptance-tmp');mkdirSync(scratch,{recursive:true});
 const childEnv={...process.env,TEMP:scratch,TMP:scratch};
-const docker='C:/Users/86177/AppData/Local/Programs/DockerDesktop/resources/bin/docker.exe';
+const docker=process.env.DOCKER_BIN||'docker';
 const write=(name,v)=>writeFileSync(path.join(out,name+'.json'),JSON.stringify(v,null,2)+'\n');
 const login=await fetch(origin+'/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'local',password:'local'}),signal:AbortSignal.timeout(10000)});assert.equal(login.status,200);
 const cookie=login.headers.getSetCookie().map(s=>s.split(';')[0]).join('; '),checks=[];

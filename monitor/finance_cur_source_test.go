@@ -16,7 +16,7 @@ import (
 func TestFinanceCURSourceRejectsCEMonthlyAsDailyCost(t *testing.T) {
 	monthly := financecur.CEMonthlyEvidence{
 		Kind: "aws_ce_monthly_evidence", TimeZone: "UTC", Currency: "USD", Metric: "NetUnblendedCost",
-		Months: []financecur.CEMonthEvidence{{Period: "2026-08", FromUTC: "2026-08-01", ToUTC: "2026-09-01", NetUSD: "197.1008700236", VerifiedDays: 31}},
+		Months: []financecur.CEMonthEvidence{{Period: "2026-08", FromUTC: "2026-08-01", ToUTC: "2026-09-01", NetUSD: "123.4508700236", VerifiedDays: 31}},
 	}
 	raw, err := json.Marshal(monthly)
 	if err != nil {

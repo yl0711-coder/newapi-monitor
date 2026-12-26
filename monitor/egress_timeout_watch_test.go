@@ -19,13 +19,13 @@ func TestEgressTimeoutFindingsReportOnlyConcentratedInstances(t *testing.T) {
 	bad := "new-api/new-api/66cbede0df5146089338bef3091e45c0"
 	// Production 2026-11-18 01:30-01:40Z: one task, six mainland upstreams.
 	incident := []map[string]string{
-		egressRow(bad, "47.93.195.130", "7"), egressRow(bad, "47.93.232.227", "7"), egressRow(bad, "47.93.234.101", "7"),
-		egressRow(bad, "47.93.226.25", "5"), egressRow(bad, "180.184.47.154", "3"), egressRow(bad, "101.126.13.31", "3"),
-		egressRow("new-api/new-api/aaaa", "47.93.195.130", "1"),
+		egressRow(bad, "192.0.2.130", "7"), egressRow(bad, "192.0.2.227", "7"), egressRow(bad, "192.0.2.234", "7"),
+		egressRow(bad, "192.0.2.25", "5"), egressRow(bad, "198.51.100.154", "3"), egressRow(bad, "203.0.113.31", "3"),
+		egressRow("new-api/new-api/aaaa", "192.0.2.130", "1"),
 	}
 	got := egressTimeoutFindings(incident, 10)
 	if len(got) != 1 || got[0].Task != "66cbede0df5146089338bef3091e45c0" || got[0].Timeouts != 32 || got[0].Total != 33 ||
-		len(got[0].Upstreams) != 6 || got[0].Upstreams[0].Address != "47.93.195.130" || got[0].Upstreams[5].Count != 3 {
+		len(got[0].Upstreams) != 6 || got[0].Upstreams[0].Address != "192.0.2.130" || got[0].Upstreams[5].Count != 3 {
 		t.Fatalf("incident not reported as one concentrated instance: %+v", got)
 	}
 	// An upstream down for everyone: spread over many tasks, no instance alert.
@@ -88,7 +88,7 @@ func TestEgressTimeoutCheckRecordsAlertAndRespectsCooldown(t *testing.T) {
 		getFn: func(context.Context, *cloudwatchlogs.GetQueryResultsInput) (*cloudwatchlogs.GetQueryResultsOutput, error) {
 			return &cloudwatchlogs.GetQueryResultsOutput{Status: cwlogtypes.QueryStatusComplete, Results: [][]cwlogtypes.ResultField{{
 				{Field: aws.String("@logStream"), Value: aws.String("new-api/new-api/66cbede0df5146089338bef3091e45c0")},
-				{Field: aws.String("upstream"), Value: aws.String("47.93.195.130")},
+				{Field: aws.String("upstream"), Value: aws.String("192.0.2.130")},
 				{Field: aws.String("timeouts"), Value: aws.String("32")},
 			}}, Statistics: &cwlogtypes.QueryStatistics{RecordsMatched: 32}}, nil
 		},
@@ -123,8 +123,8 @@ func TestEgressTimeoutCheckRecordsAlertAndRespectsCooldown(t *testing.T) {
 
 func TestEgressTimeoutAlertTextNamesInstanceAndAction(t *testing.T) {
 	f := egressTimeoutFindings([]map[string]string{
-		egressRow("new-api/new-api/66cbede0df5146089338bef3091e45c0", "47.93.195.130", "30"),
-		egressRow("new-api/new-api/66cbede0df5146089338bef3091e45c0", "101.126.13.31", "2"),
+		egressRow("new-api/new-api/66cbede0df5146089338bef3091e45c0", "192.0.2.130", "30"),
+		egressRow("new-api/new-api/66cbede0df5146089338bef3091e45c0", "203.0.113.31", "2"),
 	}, 10)[0]
 	subject, body := egressTimeoutAlertText(f, egressTimeoutWindow)
 	for _, want := range []string{"66cbede0", "近 10 分钟 32 次"} {
@@ -132,7 +132,7 @@ func TestEgressTimeoutAlertTextNamesInstanceAndAction(t *testing.T) {
 			t.Fatalf("subject %q missing %q", subject, want)
 		}
 	}
-	for _, want := range []string{"47.93.195.130：30 次", "101.126.13.31：2 次", "占全部实例的 100%", "停止该任务", "固定出口代理"} {
+	for _, want := range []string{"192.0.2.130：30 次", "203.0.113.31：2 次", "占全部实例的 100%", "停止该任务", "固定出口代理"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("body missing %q:\n%s", want, body)
 		}
