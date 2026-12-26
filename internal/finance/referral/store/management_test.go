@@ -45,7 +45,7 @@ func TestManagementFourFieldsPersistAndDoNotGrantFinancialAccess(t *testing.T) {
 	in.Key = "edit"
 	in.Account = "newapi-partner"
 	in.Method = "revenue"
-	in.RateBPS = 825
+	in.RateBPS = 800
 	managementSave(t, f, in)
 	if _, e = f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage), in); e != nil {
 		t.Fatal("same key replay", e)
@@ -122,7 +122,7 @@ func TestManagementRejectsInvalidAndDuplicateFields(t *testing.T) {
 	f := contractFixtureFor(t)
 	base := ManagementAgencySave{Key: "base", Name: "代理甲", Account: "partner", Method: "profit", RateBPS: 2500}
 	managementSave(t, f, base)
-	for _, edit := range []func(*ManagementAgencySave){func(v *ManagementAgencySave) { v.Name = "" }, func(v *ManagementAgencySave) { v.Name = "bad\nname" }, func(v *ManagementAgencySave) { v.RateBPS = -1 }, func(v *ManagementAgencySave) { v.RateBPS = 10001 }, func(v *ManagementAgencySave) { v.Method = "paid" }} {
+	for _, edit := range []func(*ManagementAgencySave){func(v *ManagementAgencySave) { v.Name = "" }, func(v *ManagementAgencySave) { v.Name = "bad\nname" }, func(v *ManagementAgencySave) { v.RateBPS = -1 }, func(v *ManagementAgencySave) { v.RateBPS = 10100 }, func(v *ManagementAgencySave) { v.RateBPS = 2550 }, func(v *ManagementAgencySave) { v.Login = "partner-one" }, func(v *ManagementAgencySave) { v.Method = "paid" }} {
 		in := base
 		in.Key = "bad"
 		edit(&in)

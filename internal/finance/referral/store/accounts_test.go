@@ -43,7 +43,7 @@ func (f *accountFixture) proof(t *testing.T) ident.Proof {
 }
 func (f *accountFixture) create(t *testing.T, login string) AccountDelivery {
 	t.Helper()
-	out, e := f.accounts.Create(bg, f.staffToken, f.proof(t), AccountCreate{"create:" + login, "fixture verified recipient", strings.Repeat("b", 32), login, "recipient-proof:fixture", 1})
+	out, e := f.accounts.Create(bg, f.staffToken, f.proof(t), AccountCreate{"create:" + login, "fixture verified recipient", strings.Repeat("b", 32), login, "recipient-proof:fixture", 1, ""})
 	if e != nil || out.ActivationToken == "" || out.Replayed {
 		t.Fatal("account create", e)
 	}
@@ -121,7 +121,7 @@ func TestAccountCreateActivationLoginAndRestart(t *testing.T) {
 }
 func TestAccountDeliveryReplayHasNoSecretsAndWrongInputConflicts(t *testing.T) {
 	f := accountsFixture(t)
-	in := AccountCreate{"same-command", "fixture recipient", strings.Repeat("b", 32), "partner-one", "recipient:one", 1}
+	in := AccountCreate{"same-command", "fixture recipient", strings.Repeat("b", 32), "partner-one", "recipient:one", 1, ""}
 	first, e := f.accounts.Create(bg, f.staffToken, f.proof(t), in)
 	if e != nil {
 		t.Fatal(e)
@@ -148,7 +148,7 @@ func TestAccountDeliveryReplayHasNoSecretsAndWrongInputConflicts(t *testing.T) {
 }
 func TestAccountScopePermissionAndReplayRevalidation(t *testing.T) {
 	f := accountsFixture(t)
-	in := AccountCreate{"create-one", "fixture", strings.Repeat("b", 32), "partner-one", "recipient-proof", 1}
+	in := AccountCreate{"create-one", "fixture", strings.Repeat("b", 32), "partner-one", "recipient-proof", 1, ""}
 	wrong, e := f.auth.AuthorizeStaff(bg, f.staffToken, "monitor-instance-1", ident.Read)
 	if e != nil {
 		t.Fatal(e)

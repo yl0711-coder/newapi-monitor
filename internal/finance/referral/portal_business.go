@@ -121,7 +121,7 @@ func (a *agentBusiness) months(ctx context.Context, session string) (portal.Mont
 }
 
 // published returns the frozen automatic result when it exists for this month,
-// otherwise an earlier manual publication. Paused months return no customers.
+// the running amounts while the month is open, otherwise an earlier manual publication. Paused months return no customers.
 func (a *agentBusiness) published(ctx context.Context, session string, p ident.Proof, month, purpose string, refs []string) (store.PublishedSet, error) {
 	if purpose == "estimate" {
 		items, managed, e := a.contracts.PartnerEarnings(ctx, session, p, month, refs)
@@ -133,7 +133,11 @@ func (a *agentBusiness) published(ctx context.Context, session string, p ident.P
 			from, _ := time.Parse("2006-01", month)
 			for _, v := range items {
 				out.Refs = append(out.Refs, v.ID)
-				out.Items = append(out.Items, store.PublicCustomer{Ref: v.ID, Alias: v.Name, Month: month, Basis: "fixed-close", EstimateStatus: "estimate_not_payable",
+				basis, asOf := "fixed-close", ""
+				if v.AsOf > 0 {
+					basis, asOf = "current-calculation", strconv.FormatInt(v.AsOf, 10)
+				}
+				out.Items = append(out.Items, store.PublicCustomer{Ref: v.ID, Alias: v.Name, Month: month, Basis: basis, AsOf: asOf, EstimateStatus: "estimate_not_payable",
 					From: from.Format("2006-01-02"), Until: from.AddDate(0, 1, 0).Format("2006-01-02"), EstimateFen: decimalString(v.Estimated),
 					Monthly: &statement.View{RevenueMicro: strconv.FormatInt(v.RevenueMicro, 10), CostMicro: decimalString(v.CostMicro), ProfitMicro: decimalString(v.ProfitMicro)}})
 			}

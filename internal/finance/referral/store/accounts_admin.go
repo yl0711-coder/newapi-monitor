@@ -35,6 +35,11 @@ func NewAgentAccounts(ctx context.Context, s *Store, passwords *ident.Passwords)
 	}
 	return &AgentAccounts{s, passwords.Hash, passwords.Verify, dummy, time.Now}, nil
 }
+
+// HashPassword runs outside any write transaction.
+func (a *AgentAccounts) HashPassword(ctx context.Context, password string) (string, error) {
+	return a.hash(ctx, password)
+}
 func normalizeLogin(v string) (string, error) {
 	v = strings.ToLower(strings.TrimSpace(v))
 	if len(v) < 3 || len(v) > 64 {
@@ -52,6 +57,18 @@ func normalizeLogin(v string) (string, error) {
 type AccountCreate struct {
 	Key, Reason, AgencyID, Login, RecipientProof string
 	ExpectedAgencyRevision                       int64
+	// OriginalRecord is the hashed password chosen by the manager. It replaces
+	// the activation code and never enters the stored request fingerprint.
+	OriginalRecord string `json:"-"`
+}
+
+// AccountPassword changes what the manager controls: the original password
+// (OriginalRecord) and, with ClearOwn, the one the partner chose.
+type AccountPassword struct {
+	Key, Reason, PrincipalID   string
+	ExpectedCredentialRevision int64
+	ClearOwn                   bool
+	OriginalRecord             string `json:"-"`
 }
 type AccountReset struct {
 	Key, Reason, PrincipalID, RecipientProof           string
@@ -121,7 +138,7 @@ func (a *AgentAccounts) Create(ctx context.Context, staffToken string, proof ide
 		return AccountDelivery{}, e
 	}
 	in.Login = login
-	if !validID(in.AgencyID) || in.ExpectedAgencyRevision < 1 || !validText(in.RecipientProof, 160) {
+	if !validID(in.AgencyID) || in.ExpectedAgencyRevision < 1 || in.OriginalRecord == "" && !validText(in.RecipientProof, 160) {
 		return AccountDelivery{}, ErrInvalid
 	}
 	token, e := ident.NewToken()
@@ -150,19 +167,9 @@ func (a *AgentAccounts) Create(ctx context.Context, staffToken string, proof ide
 		if rev != in.ExpectedAgencyRevision {
 			return "", ErrConflict
 		}
-		var n int
-		if e = c.QueryRowContext(ctx, "SELECT count(*) FROM ref_principal WHERE login_norm=?", login).Scan(&n); e != nil {
-			return "", e
-		}
-		if n != 0 {
-			return "", ErrConflict
-		}
-		id, e := newID()
-		if e != nil {
-			return "", e
-		}
-		if _, e = c.ExecContext(ctx, "INSERT INTO ref_principal VALUES(?,?,?,'',1,1,1)", id, in.AgencyID, login); e != nil {
-			return "", e
+		id, e := insertPrincipal(ctx, c, in.AgencyID, login, in.OriginalRecord)
+		if e != nil || in.OriginalRecord != "" {
+			return id, e
 		}
 		expires, e = a.activation(ctx, c, id, token, 1, rev, in.RecipientProof, proof.Principal())
 		return id, e
@@ -171,11 +178,76 @@ func (a *AgentAccounts) Create(ctx context.Context, staffToken string, proof ide
 		return AccountDelivery{}, e
 	}
 	result := AccountDelivery{PrincipalID: out.Resource, Replayed: out.Replayed}
-	if !out.Replayed {
+	if !out.Replayed && in.OriginalRecord == "" {
 		result.ActivationToken = token
 		result.ExpiresAt = expires
 	}
 	return result, nil
+}
+
+// insertPrincipal opens one login. An empty original record leaves the account
+// without any password until it is activated.
+func insertPrincipal(ctx context.Context, c *sql.Conn, agency, login, original string) (string, error) {
+	var n int
+	if e := c.QueryRowContext(ctx, "SELECT count(*) FROM ref_principal WHERE login_norm=?", login).Scan(&n); e != nil {
+		return "", e
+	}
+	if n != 0 {
+		return "", ErrLoginTaken
+	}
+	id, e := newID()
+	if e != nil {
+		return "", e
+	}
+	if _, e = c.ExecContext(ctx, "INSERT INTO ref_principal VALUES(?,?,?,'',1,1,1)", id, agency, login); e != nil {
+		return "", e
+	}
+	if original != "" {
+		_, e = c.ExecContext(ctx, "INSERT INTO ref_principal_original VALUES(?,?)", id, original)
+	}
+	return id, e
+}
+
+// SetPassword replaces the original password and/or removes the partner's own
+// one. At least one password always remains, and every open session ends.
+func (a *AgentAccounts) SetPassword(ctx context.Context, staffToken string, proof ident.Proof, in AccountPassword) (Outcome, error) {
+	if !validID(in.PrincipalID) || in.ExpectedCredentialRevision < 1 || in.ExpectedCredentialRevision == math.MaxInt64 || in.OriginalRecord == "" && !in.ClearOwn {
+		return Outcome{}, ErrInvalid
+	}
+	check := func(c *sql.Conn) error {
+		p, e := principal(ctx, c, in.PrincipalID)
+		if e != nil {
+			return e
+		}
+		return checkStaffScope(ctx, c, staffToken, proof, p.AgencyID, a.now())
+	}
+	return a.store.executeChecked(ctx, adminCommand(proof, "account.password", in.Key, in.Reason, in), false, check, func(c *sql.Conn) (string, error) {
+		p, e := principal(ctx, c, in.PrincipalID)
+		if e != nil {
+			return "", e
+		}
+		if p.Credential != in.ExpectedCredentialRevision {
+			return "", ErrConflict
+		}
+		own, original := p.Password, p.Original
+		if in.OriginalRecord != "" {
+			original = in.OriginalRecord
+		}
+		if in.ClearOwn {
+			own = ""
+		}
+		if original == "" {
+			return "", ErrInvalid
+		}
+		if _, e = c.ExecContext(ctx, "INSERT INTO ref_principal_original VALUES(?,?) ON CONFLICT(principal_id) DO UPDATE SET password_record=excluded.password_record", p.ID, original); e != nil {
+			return "", e
+		}
+		if _, e = c.ExecContext(ctx, "UPDATE ref_principal SET password_record=?,credential_revision=credential_revision+1 WHERE id=?", own, p.ID); e != nil {
+			return "", e
+		}
+		_, e = c.ExecContext(ctx, "UPDATE ref_activation SET consumed=1 WHERE principal_id=?", p.ID)
+		return p.ID, e
+	})
 }
 func (a *AgentAccounts) activation(ctx context.Context, c *sql.Conn, id, token string, cred, agencyRev int64, recipientProof, issuer string) (time.Time, error) {
 	recovery, e := activeRecovery(ctx, c)
@@ -191,7 +263,8 @@ func (a *AgentAccounts) activation(ctx context.Context, c *sql.Conn, id, token s
 }
 
 type principalState struct {
-	ID, AgencyID, Password            string
+	ID, AgencyID                      string
+	Password, Original                string // Chosen by the partner; set in Monitor.
 	Enabled, AgencyEnabled            bool
 	Credential, Grant, AgencyRevision int64
 	Recovery                          Recovery
@@ -199,8 +272,8 @@ type principalState struct {
 
 func principal(ctx context.Context, q queryer, id string) (principalState, error) {
 	var p principalState
-	e := q.QueryRowContext(ctx, `SELECT p.id,p.agency_id,p.password_record,p.enabled,p.credential_revision,p.grant_revision,a.enabled,a.revision
-  FROM ref_principal p JOIN ref_agency a ON a.id=p.agency_id WHERE p.id=?`, id).Scan(&p.ID, &p.AgencyID, &p.Password, &p.Enabled, &p.Credential, &p.Grant, &p.AgencyEnabled, &p.AgencyRevision)
+	e := q.QueryRowContext(ctx, `SELECT p.id,p.agency_id,p.password_record,COALESCE(o.password_record,''),p.enabled,p.credential_revision,p.grant_revision,a.enabled,a.revision
+  FROM ref_principal p JOIN ref_agency a ON a.id=p.agency_id LEFT JOIN ref_principal_original o ON o.principal_id=p.id WHERE p.id=?`, id).Scan(&p.ID, &p.AgencyID, &p.Password, &p.Original, &p.Enabled, &p.Credential, &p.Grant, &p.AgencyEnabled, &p.AgencyRevision)
 	if errors.Is(e, sql.ErrNoRows) {
 		return p, ident.ErrUnauthenticated
 	}
@@ -241,6 +314,9 @@ func (a *AgentAccounts) Reset(ctx context.Context, staffToken string, proof iden
 			return "", ErrConflict
 		}
 		if _, e = c.ExecContext(ctx, "UPDATE ref_principal SET password_record='',credential_revision=credential_revision+1 WHERE id=?", p.ID); e != nil {
+			return "", e
+		}
+		if _, e = c.ExecContext(ctx, "DELETE FROM ref_principal_original WHERE principal_id=?", p.ID); e != nil {
 			return "", e
 		}
 		if _, e = c.ExecContext(ctx, "UPDATE ref_activation SET consumed=1 WHERE principal_id=?", p.ID); e != nil {

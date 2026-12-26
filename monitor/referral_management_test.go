@@ -2,6 +2,8 @@ package monitor
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -14,7 +16,7 @@ func TestReferralManagementEmbeddedCreateOptionalAccountAndSingleAssociation(t *
 	if root.Code != 200 || !strings.Contains(root.Body.String(), `id="tab-referral"`) || !strings.Contains(root.Body.String(), `data-tab="referral"`) || strings.Contains(root.Body.String(), `class="tab" href="/referral"`) {
 		t.Fatal("management is not embedded in Monitor", root.Code)
 	}
-	body := `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0"}`
+	body := `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","password":""}`
 	w := adminRequest(f, "/api/referral/v1/management/agencies", body, "create-profile", one, nil)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
@@ -71,13 +73,13 @@ func TestReferralManagementWritePermissionsAndStrictFields(t *testing.T) {
 	if w.Code != 200 || jsonBody(t, w)["can_manage"] != false {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	body := `{"id":"","name":"no-right","newapi_account":"","method":"revenue","rate_bps":"800","expected_revision":"0"}`
+	body := `{"id":"","name":"no-right","newapi_account":"","method":"revenue","rate_bps":"800","expected_revision":"0","login":"","password":""}`
 	w = adminRequest(f, "/api/referral/v1/management/agencies", body, "cannot-create", one, nil)
 	if w.Code != 403 {
 		t.Fatal("read-only created agency", w.Code)
 	}
 	full, _, writer, _ := organizationHTTP(t)
-	for _, bad := range []string{`{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":2500,"expected_revision":"0"}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","role":"root"}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"10001","expected_revision":"0"}`} {
+	for _, bad := range []string{`{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":2500,"expected_revision":"0","login":"","password":""}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","password":"","role":"root"}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2550","expected_revision":"0","login":"","password":""}`} {
 		w = adminRequest(full, "/api/referral/v1/management/agencies", bad, "bad-payload", writer, nil)
 		if w.Code != 400 {
 			t.Fatal("invalid payload accepted", w.Code, w.Body.String())
@@ -95,5 +97,82 @@ func TestReferralManagementWritePermissionsAndStrictFields(t *testing.T) {
 	w = adminRequest(full, "/api/referral/v1/management/agencies", body, "source-down", writer, nil)
 	if w.Code != 503 || strings.Contains(w.Body.String(), "synthetic authority") {
 		t.Fatal("source failure not closed/redacted", w.Code)
+	}
+}
+
+func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
+	f := referralHTTP(t, ident.Read|ident.Manage|ident.Grant, ident.Read|ident.Manage)
+	one, two := f.login(t, "one", nil), f.login(t, "two", nil)
+	const api = "/api/referral/v1/management"
+	create := func(name, login, password, key string, cookies map[string]*http.Cookie) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]string{"id": "", "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": "0", "login": login, "password": password})
+		return adminRequest(f, api+"/agencies", string(b), key, cookies, nil)
+	}
+	const password = "synthetic-original-password"
+	if w := create("合作代理", "partner-east", "short", "short", one); w.Code != 400 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w := create("合作代理", "partner-east", password, "create", one)
+	if w.Code != 201 || strings.Contains(w.Body.String(), password) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	id := jsonBody(t, w)["resource_id"].(string)
+	if w = create("合作代理", "partner-west", password, "name", one); w.Code != 409 || jsonBody(t, w)["code"] != "NAME_TAKEN" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = create("另一代理", "partner-east", password, "login", one); w.Code != 409 || jsonBody(t, w)["code"] != "LOGIN_TAKEN" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = create("无权代理", "partner-south", password, "right", two); w.Code != 403 {
+		t.Fatal("manager without the account right opened a login", w.Code)
+	}
+	agency := func() map[string]any {
+		t.Helper()
+		w := f.request("GET", api+"/agencies?month=2026-12", "", one, nil)
+		for _, raw := range jsonBody(t, w)["agencies"].([]any) {
+			if v := raw.(map[string]any); v["id"] == id {
+				return v
+			}
+		}
+		t.Fatal(w.Body.String())
+		return nil
+	}
+	if v := agency(); v["logins"] != "partner-east" || v["enabled"] != true {
+		t.Fatal(v)
+	}
+	account := func() map[string]any {
+		t.Helper()
+		w := f.request("GET", "/api/referral/v1/agencies/"+id+"/accounts?limit=100", "", one, nil)
+		if strings.Contains(w.Body.String(), "argon2") {
+			t.Fatal("password record exposed")
+		}
+		return jsonBody(t, w)["items"].([]any)[0].(map[string]any)
+	}
+	v := account()
+	if v["own_password"] != false || v["original_password"] != true || v["last_login_at"] != "0" {
+		t.Fatal(v)
+	}
+	path := api + "/accounts/" + v["id"].(string) + "/password"
+	if w = adminRequest(f, path, `{"password":"synthetic-original-second","clear_own":"false","expected_credential_revision":"1"}`, "password", one, nil); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	for key, body := range map[string]string{"flag": `{"password":"","clear_own":"yes","expected_credential_revision":"2"}`, "none": `{"password":"","clear_own":"false","expected_credential_revision":"2"}`, "short": `{"password":"short","clear_own":"false","expected_credential_revision":"2"}`} {
+		if w = adminRequest(f, path, body, "bad-"+key, one, nil); w.Code != 400 {
+			t.Fatal(key, w.Code, w.Body.String())
+		}
+	}
+	stop := `{"enabled":"false","expected_agency_revision":"` + agency()["agency_revision"].(string) + `"}`
+	if w = adminRequest(f, api+"/agencies/"+id+"/enabled", stop, "stop", one, nil); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = adminRequest(f, api+"/agencies/"+id+"/enabled", stop, "stop-stale", one, nil); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if v = agency(); v["enabled"] != false || v["name"] != "合作代理" {
+		t.Fatal("stopped agency must stay visible", v)
+	}
+	// Another login can only be added while the agency is active.
+	if w = adminRequest(f, api+"/agencies/"+id+"/accounts", `{"login":"partner-two","password":"`+password+`","expected_agency_revision":"2"}`, "stopped", one, nil); w.Code != 404 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

@@ -102,6 +102,31 @@ func (a *AgentAccounts) loginCandidate(ctx context.Context, login string) (princ
 	})
 	return row, e
 }
+
+// Sign-ins record which password was used. Before a partner chooses their own,
+// both sides use the original one and cannot be told apart.
+const loginOwn, loginOriginal = "agent.login", "agent.login.original"
+
+// matchPassword always checks two records, so the response time does not show
+// which passwords an account has.
+func (a *AgentAccounts) matchPassword(ctx context.Context, p principalState, password string) (original bool, err error) {
+	matched := [2]bool{}
+	for i, record := range []string{p.Password, p.Original} {
+		usable := record != ""
+		if !usable {
+			record = a.dummy
+		}
+		e := a.verify(ctx, record, password)
+		if e != nil && !errors.Is(e, ident.ErrUnauthenticated) {
+			return false, e
+		}
+		matched[i] = usable && e == nil
+	}
+	if !matched[0] && !matched[1] {
+		return false, ident.ErrUnauthenticated
+	}
+	return !matched[0], nil
+}
 func (a *AgentAccounts) Login(ctx context.Context, login, password string) (SessionDelivery, error) {
 	normalized, e := normalizeLogin(login)
 	if e != nil {
@@ -111,17 +136,16 @@ func (a *AgentAccounts) Login(ctx context.Context, login, password string) (Sess
 	if lookupError != nil && !errors.Is(lookupError, ident.ErrUnauthenticated) {
 		return SessionDelivery{}, ident.ErrBackendUnavailable
 	}
-	record := before.Password
-	eligible := lookupError == nil && before.active() && record != ""
-	if !eligible {
-		record = a.dummy
+	if lookupError != nil || !before.active() {
+		before = principalState{}
 	}
-	e = a.verify(ctx, record, password)
+	original, e := a.matchPassword(ctx, before, password)
 	if e != nil {
 		return SessionDelivery{}, e
 	}
-	if !eligible {
-		return SessionDelivery{}, ident.ErrUnauthenticated
+	action := loginOwn
+	if original {
+		action = loginOriginal
 	}
 	token, e := ident.NewToken()
 	if e != nil {
@@ -160,7 +184,7 @@ func (a *AgentAccounts) Login(ctx context.Context, login, password string) (Sess
 		if e != nil {
 			return e
 		}
-		return auditIdentity(ctx, c, current.ID, "agent.login", id, now)
+		return auditIdentity(ctx, c, current.ID, action, id, now)
 	})
 	if e != nil {
 		return SessionDelivery{}, e
@@ -190,6 +214,9 @@ func sessionCredential(ctx context.Context, q queryer, token, csrf string) (iden
 	}
 	return row, nil
 }
+
+// ChangePassword sets the partner's own password. The original one set in
+// Monitor is not touched and keeps working.
 func (a *AgentAccounts) ChangePassword(ctx context.Context, token, csrf, oldPassword, newPassword string) error {
 	authorization, e := ident.New(a.store, nil)
 	if e != nil {
@@ -211,7 +238,7 @@ func (a *AgentAccounts) ChangePassword(ctx context.Context, token, csrf, oldPass
 	if e != nil {
 		return e
 	}
-	if e = a.verify(ctx, before.Password, oldPassword); e != nil {
+	if _, e = a.matchPassword(ctx, before, oldPassword); e != nil {
 		return e
 	}
 	record, e := a.hash(ctx, newPassword)

@@ -72,7 +72,7 @@ func TestAccountAuditFailuresRollbackAllIdentityWrites(t *testing.T) {
 			switch operation {
 			case "create":
 				var out AccountDelivery
-				out, e = f.accounts.Create(bg, f.staffToken, f.proof(t), AccountCreate{"failed-create", "verified recipient", strings.Repeat("b", 32), "partner-one", "recipient-proof", 1})
+				out, e = f.accounts.Create(bg, f.staffToken, f.proof(t), AccountCreate{"failed-create", "verified recipient", strings.Repeat("b", 32), "partner-one", "recipient-proof", 1, ""})
 				if out.ActivationToken != "" || out.PrincipalID != "" {
 					t.Fatal("failed create returned delivery")
 				}

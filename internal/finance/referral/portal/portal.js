@@ -4,6 +4,7 @@
  const earningsOnly=document.body?.dataset?.earningsOnly==='true';
  const messages={AUTH_REQUIRED:'请登录',DENIED:'授权已变化，请重新登录',NOT_FOUND:'当前版本已失效或不可访问，请重新选择月份',INVALID:'请检查输入',RETRY_LATER:'尝试过于频繁，请稍后重试',OUTCOME_UNKNOWN:'操作结果待确认，请勿重复提交；请联系管理员核查',UNAVAILABLE:'服务暂不可用，请稍后重试'};
  let active=true,busy=false,generation=0,page=null,purpose='';
+ const forms=earningsOnly?['login','password']:['login','activate','password'];
  const purposes=earningsOnly?['earnings']:['roster','usage','earnings','daily'];
  function wipe(){page=null;el('customers').replaceChildren();el('coverage').textContent='';el('more').hidden=true;if(earningsOnly){el('earnings-summary').hidden=true;el('earnings-total').textContent='—';el('earnings-total-note').textContent='';el('earnings-customer-count').textContent='';}}
  function earningsSummary(items){
@@ -11,13 +12,13 @@
   let total=0n,pending=0;for(const item of items){if(item.estimate_fen===undefined)pending++;else total+=BigInt(item.estimate_fen);}
   const abs=total<0n?-total:total;
   el('earnings-total').textContent=!items.length?'—':pending===items.length?'待确认':(total<0n?'-¥':'¥')+(abs/100n).toLocaleString('en-US')+'.'+String(abs%100n).padStart(2,'0');
-  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无收益数据':'');
+  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无数据':'')+(items.some(item=>item.basis==='current-calculation')?' · 本月未定稿，金额会变化，以定稿为准':'');
   el('earnings-customer-count').textContent=items.length+' 家客户';el('earnings-summary').hidden=false;
  }
  function controls(){
   for(const id of ['month','more','logout'])el(id).disabled=busy||!active;
   for(const kind of purposes){const button=el('show-'+kind);button.disabled=busy||!active||!el('month').value;button.setAttribute('aria-pressed',String(purpose===kind));}
-  for(const name of ['login','activate','password'])el(name).querySelector('button').disabled=busy||!active;
+  for(const name of forms)el(name).querySelector('button').disabled=busy||!active;
  }
  async function send(path,data){
   const csrf=document.cookie.split('; ').find(x=>x.startsWith('__Host-finance-csrf='))?.split('=')[1]||'';
@@ -35,12 +36,13 @@
  function monthly(item,card){
   const m=item.monthly,integer=v=>{if(typeof v!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(v)||v==='-0'||BigInt(v)<-9223372036854775808n||BigInt(v)>9223372036854775807n)throw Error('月度金额待核对');return BigInt(v);};
   if(!m||typeof m!=='object'||Array.isArray(m)||Object.keys(m).some(k=>!['revenue_micro','cost_micro','profit_micro'].includes(k)))throw Error('月度汇总待核对');
-  const revenue=integer(m.revenue_micro);
+  const revenue=integer(m.revenue_micro);let margin='待确认';
   if(m.cost_micro===null||m.profit_micro===null){if(m.cost_micro!==null||m.profit_micro!==null)throw Error('月度汇总待核对');}
   else if(revenue-integer(m.cost_micro)!==integer(m.profit_micro))throw Error('月度毛利不平');
-  if(item.estimate_fen!==undefined&&integer(item.estimate_fen)<0n)throw Error('预计收益待核对');
+  else{const profit=integer(m.profit_micro),abs=profit<0n?-profit:profit,n=revenue>0n?(abs*20000n+revenue)/(2n*revenue):0n;margin=revenue>0n?(profit<0n&&n?'-':'')+(n/100n)+'.'+(n%100n).toString().padStart(2,'0')+'%':'—';}
+  if(item.estimate_fen!==undefined&&integer(item.estimate_fen)<0n)throw Error('可分金额待核对');
   const grid=document.createElement('div');grid.className='monthly-grid';
-  for(const[label,key]of [['客户消费收入','revenue_micro'],['成本','cost_micro'],['毛利','profit_micro']]){const cell=document.createElement('div'),name=document.createElement('span'),value=document.createElement('strong');name.textContent=label;value.textContent=m[key]===null?'待确认':money(m[key]);cell.append(name);cell.append(value);grid.append(cell);}
+  for(const[label,key]of [['收入','revenue_micro'],['成本','cost_micro'],['毛利','profit_micro'],['毛利率','']]){const cell=document.createElement('div'),name=document.createElement('span'),value=document.createElement('strong');name.textContent=label;value.textContent=!key?margin:m[key]===null?'待确认':money(m[key]);cell.append(name);cell.append(value);grid.append(cell);}
   card.append(grid);
  }
  function render(items,kind){
@@ -52,9 +54,9 @@
    if(kind==='daily'&&(item.usage_micro!==undefined||item.estimate_fen!==undefined||item.estimate_status!==undefined)||kind!=='daily'&&(item.days!==undefined||item.daily_cost_basis!==undefined))throw Error('获准字段待核对');
    const title=document.createElement('summary'),name=document.createElement('span');name.className='customer-name';name.textContent=item.alias;title.append(name);card.append(title);
    if(item.usage_micro!==undefined){const amount=document.createElement('span');amount.className='amount';amount.textContent=money(item.usage_micro)+' 人民币';title.append(amount);}
-   if(item.estimate_fen!==undefined){if(item.estimate_status!=='estimate_not_payable')throw Error('预计状态待核对');const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='预计收益 '+money(item.estimate_fen,100n)+' 人民币';title.append(amount);}
-   if(hasMonthly){if(item.estimate_status!=='estimate_not_payable')throw Error('月度状态待核对');if(item.estimate_fen===undefined){const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='预计收益 待确认';title.append(amount);}monthly(item,card);card.open=true;}
-   const status=document.createElement('span');status.className='customer-status';status.textContent=item.month+' · '+({roster:'客户信息',usage:'客户消费',earnings:'预计收益',daily:'消费明细'}[kind]);title.append(status);
+   if(item.estimate_fen!==undefined){if(item.estimate_status!=='estimate_not_payable')throw Error('预计状态待核对');const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='可分金额 '+money(item.estimate_fen,100n)+' 人民币';title.append(amount);}
+   if(hasMonthly){if(item.estimate_status!=='estimate_not_payable')throw Error('月度状态待核对');if(item.estimate_fen===undefined){const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='可分金额 待确认';title.append(amount);}monthly(item,card);card.open=true;}
+   const status=document.createElement('span');status.className='customer-status';status.textContent=item.month+' · '+({roster:'客户信息',usage:'客户消费',earnings:'可分金额',daily:'消费明细'}[kind])+(kind==='earnings'&&item.basis==='current-calculation'?' · 未定稿':'');title.append(status);
    if(kind==='earnings'){const help=document.createElement('p');help.className='review-help';help.textContent='如有账务疑问，请联系您的合作对接人。';card.append(help);}
    if(item.basis==='current-calculation'){
     const from=Date.parse(item.month+'-01T00:00:00+08:00')/1000;
@@ -108,7 +110,7 @@
      data=await send('/me/earnings?'+new URLSearchParams({month:selected,limit:'100',view,cursor:data.next_cursor}));
      if(!active||current!==generation)return;
     }
-    page=data;render(items,'earnings');earningsSummary(items);el('more').hidden=true;state.textContent=items.length?'收益已更新。':'暂无可查看的收益。';return;
+    page=data;render(items,'earnings');earningsSummary(items);el('more').hidden=true;state.textContent=items.length?'已更新。':'暂无可查看的数据。';return;
    }
    page=data;render(data.items,kind);el('more').hidden=!data.next_cursor;
    state.textContent=data.items.length?'客户信息已加载。':'暂无可查看的数据。';
@@ -128,7 +130,7 @@
    else state.textContent='选择月份，查看客户与收益。';
   }catch(e){if(active&&current===generation){fail(e);if(!authenticated||e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;}else{el('business').hidden=true;el('unavailable').hidden=false;el('unavailable').textContent='数据服务暂不可用，请稍后重试。';}}}
  }
- for(const name of ['login','activate','password']){
+ for(const name of forms){
   const form=el(name);
   form.addEventListener('submit',async event=>{
    event.preventDefault();if(busy||!active)return;
@@ -145,7 +147,7 @@
  el('month').addEventListener('change',()=>{generation++;busy=false;purpose='';wipe();if(earningsOnly){void load(false,'earnings');}else{controls();state.textContent='月份已变化，请选择要查询的内容。';}});
  for(const kind of purposes)el('show-'+kind).addEventListener('click',()=>load(false,kind));
  el('more').addEventListener('click',()=>load(true));
- window.addEventListener('pagehide',()=>{active=false;generation++;wipe();el('month').replaceChildren();el('signed-in').hidden=true;for(const name of ['login','activate','password'])el(name).reset();controls();});
+ window.addEventListener('pagehide',()=>{active=false;generation++;wipe();el('month').replaceChildren();el('signed-in').hidden=true;for(const name of forms)el(name).reset();controls();});
  window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
  busy=true;controls();refresh().finally(()=>{busy=false;controls();});
 })();

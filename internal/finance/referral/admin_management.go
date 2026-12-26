@@ -40,12 +40,32 @@ func (r *Runtime) ManagementCatalog(ctx context.Context, token, monitor string) 
 	}
 	return out, nil
 }
-func (r *Runtime) SaveManagementAgency(ctx context.Context, token, monitor, csrf string, in store.ManagementAgencySave) (store.Outcome, error) {
+
+// SaveManagementAgency creates a new agency together with its Finance login
+// when in.Login is set. password is hashed here and never stored or logged.
+func (r *Runtime) SaveManagementAgency(ctx context.Context, token, monitor, csrf string, in store.ManagementAgencySave, password string) (store.Outcome, error) {
+	need := ident.Manage
+	if in.Login != "" {
+		need |= ident.Grant
+	}
+	p, e := r.commandProof(ctx, token, monitor, csrf, need)
+	if e != nil {
+		return store.Outcome{}, e
+	}
+	if in.Login != "" || password != "" {
+		if in.OriginalRecord, p, e = r.originalPassword(ctx, token, monitor, password, need); e != nil {
+			return store.Outcome{}, e
+		}
+	}
+	out, e := r.contracts.SaveManagementAgency(ctx, token, p, in)
+	return out, hideAccountObject(e)
+}
+func (r *Runtime) SetManagementAgencyEnabled(ctx context.Context, token, monitor, csrf string, in store.ManagementAgencyEnable) (store.Outcome, error) {
 	p, e := r.commandProof(ctx, token, monitor, csrf, ident.Manage)
 	if e != nil {
 		return store.Outcome{}, e
 	}
-	out, e := r.contracts.SaveManagementAgency(ctx, token, p, in)
+	out, e := r.contracts.SetManagementAgencyEnabled(ctx, token, p, in)
 	return out, hideAccountObject(e)
 }
 func (r *Runtime) managementSnapshot(ctx context.Context, group int64) (source.DirectorySnapshot, string, error) {
@@ -199,9 +219,9 @@ func (r *Runtime) ManagementReport(ctx context.Context, token, monitor, month st
 	for i, v := range out.Customers {
 		groups[i] = v.GroupID
 	}
-	income, e := r.contracts.CloseIncome(ctx, token, p, month, groups)
-	final := e == nil
-	if final { // A close already names the customer of every row.
+	income, final, e := r.contracts.CloseIncome(ctx, token, p, month, groups)
+	named := e == nil
+	if named { // Recon already names the customer of every row.
 		members = make([][]int64, len(groups))
 		for i, g := range groups {
 			members[i] = []int64{g}
@@ -210,7 +230,7 @@ func (r *Runtime) ManagementReport(ctx context.Context, token, monitor, month st
 	if e != nil && !errors.Is(e, store.ErrNotFound) {
 		return ManagementReport{}, hideAccountObject(e)
 	}
-	if !final {
+	if !named {
 		var err error
 		if selected, err = r.importedMonth(p, month); err != nil {
 			return ManagementReport{}, err

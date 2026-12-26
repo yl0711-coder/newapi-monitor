@@ -98,7 +98,7 @@ func publicationAt13(t *testing.T, f *publicationFixture) {
 			t.Fatal(e)
 		}
 	}
-	script := "DROP TRIGGER ref_publication_daily_decision; DROP TABLE ref_publication_daily; DROP TABLE ref_day_org_snapshot; DROP TABLE ref_day_head; DROP TABLE ref_day_acceptance; DROP TABLE ref_day_chunk; DROP TABLE ref_day_fact; DROP TABLE ref_day_batch; DROP TABLE ref_publication_estimate;\n" + estimatePublicationSQL[:start] + publicationSQL + "\n" + estimatePublicationSQL[restore:end] + "\nDELETE FROM ref_schema_migration WHERE version>=14; PRAGMA user_version=13;"
+	script := "DROP INDEX ref_audit_actor; DROP TABLE ref_principal_original; DROP TRIGGER ref_publication_daily_decision; DROP TABLE ref_publication_daily; DROP TABLE ref_day_org_snapshot; DROP TABLE ref_day_head; DROP TABLE ref_day_acceptance; DROP TABLE ref_day_chunk; DROP TABLE ref_day_fact; DROP TABLE ref_day_batch; DROP TABLE ref_publication_estimate;\n" + estimatePublicationSQL[:start] + publicationSQL + "\n" + estimatePublicationSQL[restore:end] + "\nDELETE FROM ref_schema_migration WHERE version>=14; PRAGMA user_version=13;"
 	if _, e = c.ExecContext(bg, script); e != nil {
 		t.Fatal(e)
 	}

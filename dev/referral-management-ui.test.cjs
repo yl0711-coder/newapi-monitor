@@ -16,14 +16,15 @@ class Node{
  querySelectorAll(){return this.walk().filter(n=>n.tag==='button');}
  emit(k,e={}){return this.events[k]?.({preventDefault(){},...e});}
 }
-const flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};
-const agency='a'.repeat(32),base={state:'shown',version:'1',close_sequence:'2',latest_sequence:'2',kind:'first',method:'profit',rate_bps:'2500',recorded_at:'1798100000',estimate_fen:'5000',customers:2,pending:1};
-const listOf=(earnings,extra={})=>({currency:'CNY',agencies:[{id:agency,name:'华东代理',newapi_account:'',method:'profit',rate_bps:'2500',revision:'3',agency_revision:'4',earnings}],groups:[],customers:[{group_id:'11',directory_epoch:'d',agency_id:agency,name:'甲公司',revenue_micro:'300000000'}],directory_epoch:'d',can_manage:true,can_grant:true,automatic:{enabled:true,checked_at:'1798100000',problem:''},...extra});
+const secret='synthetic-original-password',flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};
+const agency='a'.repeat(32),base={state:'shown',version:'1',close_sequence:'2',latest_sequence:'2',kind:'first',revenue_micro:'500000000',cost_micro:null,profit_micro:null,method:'profit',rate_bps:'2500',recorded_at:'1798100000',estimate_fen:'5000',customers:2,pending:1};
+const listOf=(earnings,extra={})=>({currency:'CNY',agencies:[{id:agency,name:'华东代理',enabled:true,logins:'partner-east',newapi_account:'',method:'profit',rate_bps:'2500',revision:'3',agency_revision:'4',earnings}],groups:[],customers:[{group_id:'11',directory_epoch:'d',agency_id:agency,name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000'}],directory_epoch:'d',can_manage:true,can_grant:true,automatic:{enabled:true,checked_at:'1798100000',problem:''},...extra});
 const detailOf=(earnings,extra={})=>({...earnings,problem:'',events:[{action:'earnings.recalculate',reason:'按当前比例和客户关联重新计算',at:'1798100000'}],items:[{group_id:'11',name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000',estimate_fen:'5000',cost_status:'confirmed'},{group_id:'12',name:'乙公司',revenue_micro:'200000000',cost_micro:null,profit_micro:null,estimate_fen:null,cost_status:'pending'}],...extra});
+const linked=listOf(base);linked.agencies.push({...linked.agencies[0],id:'c'.repeat(32),name:'另一代理',logins:''});linked.groups=[{group_id:'11',directory_epoch:'d',agency_id:agency,revision:'6'},{group_id:'18',directory_epoch:'d',agency_id:'c'.repeat(32),revision:'1'}];
 async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post=()=>({status:201,body:{resource_id:'x'}}),confirm=true}={}){
  const nodes=new Map(),calls=[],body=new Node('body');
  for(const id of html.matchAll(/ id="([^"]+)"([^>]*)/g)){const n=new Node();n.hidden=/ hidden/.test(id[2]);nodes.set(id[1],n);}
- const form=nodes.get('partner-form');form.elements={};for(const n of ['name','account','method','percent'])form.elements[n]=new Node('input');form.reset=()=>{for(const n of Object.values(form.elements))n.value='';};
+ const form=nodes.get('partner-form');form.elements={};for(const n of ['name','login','password','method','percent'])form.elements[n]=new Node('input');form.reset=()=>{for(const n of Object.values(form.elements))n.value='';};
  for(const id of html.matchAll(/<button[^>]* id="([^"]+)"/g))nodes.get(id[1]).tag='button';
  const buttons=[...html.slice(html.indexOf('id="partner-detail"')).matchAll(/<button[^>]* id="([^"]+)"/g)].map(m=>nodes.get(m[1]));
  nodes.get('partner-detail').querySelectorAll=()=>[...buttons,...nodes.get('partner-account-rows').walk().filter(n=>n.tag==='button')];
@@ -31,11 +32,12 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
   const reply=v=>({ok:v.status<400,status:v.status,json:async()=>v.body}),month=new URLSearchParams(url.split('?')[1]).get('month');
   if(opt.method==='POST')return reply(post(url,sent));
   if(url.includes('/earnings?'))return reply({status:200,body:{...(typeof detail==='function'?detail():detail),month}});
+  if(url==='/usage/groups')return reply({status:200,body:{groups:[{id:11,name:'甲公司'},{id:17,name:'示例客户'},{id:18,name:'别家客户'}]}});
   if(url.includes('/accounts?'))return reply({status:200,body:{items:accounts}});
   return reply({status:200,body:{...(typeof list==='function'?list():list),month}});};
  const window={addEventListener(){},confirm:()=>confirm,monitorNavigate(){}};let uuid=0;
  const document={documentElement:{dataset:{referralEnabled:'true'}},body,cookie:'__Host-monitor_referral_csrf=csrf',activeElement:new Node(),getElementById:id=>nodes.get(id)||null,createElement:t=>new Node(t),querySelectorAll:()=>[],addEventListener(){}};
- const context=vm.createContext({window,document,fetch,crypto:{randomUUID:()=>'key-'+(++uuid)},setTimeout:f=>f(),URLSearchParams});
+ const context=vm.createContext({window,document,fetch,crypto:{randomUUID:()=>'key-'+(++uuid)},setTimeout:f=>f(),URLSearchParams,TextEncoder});
  vm.runInContext('const IS_ROOT=true;',context);vm.runInContext(code,context);
  const f={el:id=>nodes.get(id),calls,window,form,posts:()=>calls.filter(c=>c.method==='POST'),text:id=>nodes.get(id).textContent,button:(id,label)=>nodes.get(id).walk().find(n=>n.tag==='button'&&n.textContent===label)};
  await window.MonitorAgency.activate();await flush();
@@ -44,12 +46,12 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
 }
 (async()=>{
  let f=await fixture();
- assert.match(f.text('partner-rows'),/华东代理.*毛利分账.*25\.00%.*¥300\.00.*¥50\.00（另 1 家待确认）/);
- assert.match(f.text('partner-automatic'),/上次检查.*正常/);
+ assert.match(f.text('partner-rows'),/华东代理.*partner-east.*毛利分账 25%.*¥500\.00.*待确认.*待确认.*—.*¥50\.00（另 1 家待确认）/);
+ assert.match(f.text('partner-automatic'),/上次检查.*正常/);assert.equal(f.text('partner-income'),'¥500.00');assert.equal(f.text('partner-share'),'¥50.00');assert.match(f.text('partner-share-note'),/1 家待确认未计入/);
  await f.open();
  assert.equal(f.el('partner-detail').hidden,false);
- assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.00¥50\.00乙公司¥200\.00待确认待确认待确认/);
- assert.match(f.text('partner-earnings-note'),/Finance 正在显示本月.*毛利分账 25\.00%.*第 1 版.*定稿第 2 版/);
+ assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.0066\.67%¥50\.00乙公司¥200\.00待确认待确认—待确认合计¥500\.00待确认待确认—¥50\.00/);
+ assert.match(f.text('partner-earnings-note'),/Finance 正在显示本月.*毛利分账 25%.*第 1 版.*定稿第 2 版/);
  assert.match(f.text('partner-event-rows'),/重新计算/);assert.equal(f.el('partner-accounts').hidden,false);
 
  // Recalculation asks first and sends the version on screen.
@@ -68,25 +70,55 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
  // Open month: no generated amount, no button, never a false zero.
  const open={...base,state:'not_closed',version:'0',close_sequence:'0',latest_sequence:'0',estimate_fen:null,customers:0,pending:0};
  f=await fixture({list:listOf(open),detail:detailOf(open,{items:[],events:[]})});assert.match(f.text('partner-rows'),/对账未定稿/);await f.open();
- assert.equal(f.el('partner-recalculate').hidden,true);assert.equal(f.el('partner-pause').hidden,true);assert.match(f.text('partner-earnings-note'),/对账还没定稿/);
- const missing={...open,state:'not_generated',latest_sequence:'2'};f=await fixture({list:listOf(missing),detail:detailOf(missing,{items:[],events:[],problem:'OVERLAP'})});await f.open();assert.equal(f.text('partner-recalculate'),'生成本月收益');assert.match(f.text('partner-earnings-note'),/另一个代理商/);
+ assert.equal(f.el('partner-recalculate').hidden,true);assert.equal(f.el('partner-pause').hidden,true);assert.match(f.text('partner-earnings-note'),/本月还没定稿/);
+ const unread=listOf(open);Object.assign(unread.customers[0],{revenue_micro:null,cost_micro:null,profit_micro:null});f=await fixture({list:unread,detail:detailOf(open,{items:[],events:[]})});assert.match(f.text('partner-rows'),/待更新待更新待更新—对账未定稿/);assert.equal(f.text('partner-income'),'待更新');
+ const running={...open,state:'provisional',recorded_at:'1798284544',estimate_fen:'5000',customers:2,pending:1};f=await fixture({list:listOf(running),detail:detailOf(running,{events:[]})});assert.match(f.text('partner-rows'),/¥50\.00（未定稿，另 1 家待确认）/);await f.open();
+ assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.0066\.67%¥50\.00乙公司¥200\.00待确认/);assert.match(f.text('partner-earnings-note'),/还没定稿.*正在显示截至.*自动换成正式金额.*毛利分账 25%/);assert.doesNotMatch(f.text('partner-earnings-note'),/第 0 版/);assert.equal(f.el('partner-recalculate').hidden,true);assert.equal(f.el('partner-pause').hidden,true);
+ const missing={...open,state:'not_generated',latest_sequence:'2'};f=await fixture({list:listOf(missing),detail:detailOf(missing,{items:[],events:[],problem:'OVERLAP'})});await f.open();assert.equal(f.text('partner-recalculate'),'生成本月金额');assert.match(f.text('partner-earnings-note'),/另一个代理商/);
  const all={...base,estimate_fen:null,customers:1,pending:1};f=await fixture({list:listOf(all)});assert.match(f.text('partner-rows'),/待确认/);assert.doesNotMatch(f.text('partner-rows'),/¥0\.00/);
  f=await fixture({list:listOf(base,{automatic:{enabled:false,checked_at:'0',problem:''}})});assert.match(f.text('partner-automatic'),/未启动/);
  f=await fixture({list:listOf(base,{automatic:{enabled:true,checked_at:'1798100000',problem:'RECON_UNAVAILABLE'}})});assert.match(f.text('partner-automatic'),/连不上对账程序/);
 
- // Finance account: recipient is required, the code appears once, then clears.
- f=await fixture({post:()=>({status:201,body:{activation_token:'one-time-code'}})});await f.open();
- f.el('partner-account-login').value='partner-east';f.el('partner-account-create').emit('click');await flush();assert.equal(f.posts().length,0);assert.match(f.text('partner-account-note'),/激活码交给谁/);
- f.el('partner-account-recipient').value='张三，电话已核对';f.el('partner-account-create').emit('click');await flush();
- assert.deepEqual({...f.posts()[0].body},{login:'partner-east',recipient_proof:'张三，电话已核对',reason:'开通 Finance 账号',expected_agency_revision:'4'});
- assert.equal(f.text('partner-activation-code'),'one-time-code');assert.equal(f.el('partner-activation').hidden,false);
- f.el('partner-detail-close').emit('click');assert.equal(f.text('partner-activation-code'),'');assert.equal(f.el('partner-activation').hidden,true);
- const account={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,credential_revision:'2'};
- f=await fixture({accounts:[account]});await f.open();assert.match(f.text('partner-account-rows'),/partner-east · 正常/);
- f.button('partner-account-rows','停用').emit('click');await flush();assert.match(f.posts()[0].url,/\/disable$/);assert.equal(f.posts()[0].body.expected_credential_revision,'2');
- f.el('partner-account-recipient').value='张三';f.button('partner-account-rows','重置密码').emit('click');await flush();assert.match(f.posts()[1].url,/\/reset$/);
- f=await fixture({accounts:[{...account,enabled:false}]});await f.open();assert(f.button('partner-account-rows','启用'));assert(!f.button('partner-account-rows','重置密码'));
- f=await fixture({list:listOf(base,{can_manage:false,can_grant:false})});await f.open();assert.equal(f.el('partner-accounts').hidden,true);assert.equal(f.el('partner-recalculate').hidden,true);assert(!f.calls.some(c=>c.url.includes('/accounts?')));
+ // Finance account: shown state, original password, own password, stop.
+ const account={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,own_password:true,original_password:true,credential_revision:'2',last_login_at:'1798100000',last_login_original:true};
+ f=await fixture();await f.open();assert.match(f.text('partner-account-rows'),/还没有账号/);assert.equal(f.el('partner-account-form').hidden,false);
+ f.el('partner-account-login').value='partner-east';f.el('partner-account-password').value='short';f.el('partner-account-save').emit('click');await flush();assert.equal(f.posts().length,0);assert.match(f.text('partner-account-note'),/至少 12 位/);
+ f.el('partner-account-password').value=secret;f.el('partner-account-save').emit('click');await flush();
+ assert.match(f.posts()[0].url,/management\/agencies\/a{32}\/accounts$/);assert.deepEqual({...f.posts()[0].body},{login:'partner-east',password:secret,expected_agency_revision:'4'});assert.equal(f.el('partner-account-password').value,'','password must not stay on the page');
+ f=await fixture({accounts:[account]});await f.open();assert.match(f.text('partner-account-rows'),/partner-east · 正常代理商已改过密码 · 最近登录.*用的是初始密码/);assert.equal(f.el('partner-account-form').hidden,true);
+ f.button('partner-account-rows','修改初始密码').emit('click');assert.equal(f.el('partner-account-login').disabled,true);f.el('partner-account-password').value=secret;f.el('partner-account-save').emit('click');await flush();
+ assert.match(f.posts()[0].url,/management\/accounts\/b{32}\/password$/);assert.deepEqual({...f.posts()[0].body},{password:secret,clear_own:'false',expected_credential_revision:'2'});
+ f.button('partner-account-rows','清除代理商自改密码').emit('click');await flush();assert.deepEqual({...f.posts()[1].body},{password:'',clear_own:'true',expected_credential_revision:'2'});
+ f.button('partner-account-rows','停用账号').emit('click');await flush();assert.match(f.posts()[2].url,/v1\/accounts\/b{32}\/disable$/);assert.equal(f.posts()[2].body.expected_credential_revision,'2');
+ f=await fixture({accounts:[{...account,enabled:false,own_password:false,last_login_at:'0'}]});await f.open();assert(f.button('partner-account-rows','启用账号'));assert(!f.button('partner-account-rows','清除代理商自改密码'));assert.match(f.text('partner-account-rows'),/已停用代理商还没改过密码 · 还没登录过/);
+ f=await fixture({accounts:[account]});await f.open();f.button('partner-account-rows','修改初始密码').emit('click');f.el('partner-account-password').value=secret;f.el('partner-detail-close').emit('click');assert.equal(f.el('partner-account-password').value,'');
+ f=await fixture({list:listOf(base,{can_manage:false,can_grant:false})});await f.open();assert.equal(f.el('partner-accounts').hidden,true);assert.equal(f.el('partner-recalculate').hidden,true);assert.equal(f.el('partner-enabled').hidden,true);assert.equal(f.el('partner-link-add').hidden,true);assert(!f.button('partner-link-rows','移除'));assert(!f.calls.some(c=>c.url.includes('/accounts?')));
+
+ // Customers are linked by searching the group name inside the details.
+ f=await fixture({list:linked});await f.open();assert.match(f.text('partner-link-rows'),/甲公司移除/);
+ f.el('partner-link-search').value='示例';f.el('partner-link-search').emit('input');await flush();
+ assert(f.calls.some(c=>c.url==='/usage/groups'));assert.match(f.text('partner-link-results'),/^示例客户添加$/);
+ f.button('partner-link-results','添加').emit('click');await flush();assert.match(f.posts()[0].url,/\/associations$/);assert.deepEqual({...f.posts()[0].body},{group_id:'17',agency_id:agency,expected_revision:'0'});assert.match(f.text('partner-link-note'),/已关联/);
+ f.el('partner-link-search').value='别家';f.el('partner-link-search').emit('input');await flush();assert.match(f.text('partner-link-results'),/别家客户已关联 另一代理/);assert(!f.button('partner-link-results','添加'),'a customer belongs to one agency');
+ f.el('partner-link-search').value='甲公司';f.el('partner-link-search').emit('input');await flush();assert.match(f.text('partner-link-results'),/没有匹配/);
+ f.button('partner-link-rows','移除').emit('click');await flush();assert.deepEqual({...f.posts()[1].body},{group_id:'11',agency_id:'',expected_revision:'6'});
+ f=await fixture({list:linked,confirm:false});await f.open();f.button('partner-link-rows','移除').emit('click');await flush();assert.equal(f.posts().length,0);
+
+ // Stopping asks first; a stopped agency stays listed and can be resumed.
+ f=await fixture({confirm:false});await f.open();f.el('partner-enabled').emit('click');await flush();assert.equal(f.posts().length,0);
+ f=await fixture();await f.open();assert.equal(f.text('partner-enabled'),'停用代理商');f.el('partner-enabled').emit('click');await flush();assert.match(f.posts()[0].url,/\/agencies\/a{32}\/enabled$/);assert.deepEqual({...f.posts()[0].body},{enabled:'false',expected_agency_revision:'4'});
+ const stopped=listOf(base);stopped.agencies[0].enabled=false;f=await fixture({list:stopped,confirm:false});assert.match(f.text('partner-rows'),/已停用/);await f.open();assert.equal(f.el('partner-link-add').hidden,true);assert.equal(f.el('partner-recalculate').hidden,true);assert.equal(f.text('partner-enabled'),'启用代理商');f.el('partner-enabled').emit('click');await flush();assert.equal(f.posts()[0].body.enabled,'true');
+
+ // Adding an agency: name, login and password together, whole percentages.
+ const fill=(f,v)=>{for(const[k,x]of Object.entries(v))f.form.elements[k].value=x;},submit=async f=>{f.form.querySelectorAll=()=>[];await f.form.emit('submit');await flush();};
+ f=await fixture();f.el('partner-add').emit('click');assert.equal(f.form.elements.method.value,'profit','gross profit is the default');assert.equal(f.el('partner-login-fields').hidden,false);
+ for(const[bad,error]of [[{percent:'25.5'},/整数/],[{percent:'101'},/整数/],[{percent:''},/整数/],[{name:''},/名字/],[{login:'x'},/登录账号/],[{password:'short'},/至少 12 位/]]){fill(f,{name:'新代理',login:'partner-new',password:secret,percent:'30',...bad});await submit(f);assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),error);}
+ for(const percent of ['0','100','30']){fill(f,{name:'新代理',login:'partner-new',password:secret,method:'profit',percent});await submit(f);assert.equal(f.posts().at(-1).body.rate_bps,String(Number(percent)*100));if(percent!=='30')f.el('partner-add').emit('click');}
+ assert.deepEqual({...f.posts().at(-1).body},{id:'',name:'新代理',newapi_account:'',method:'profit',rate_bps:'3000',expected_revision:'0',login:'partner-new',password:secret});assert.equal(f.form.elements.password.value,'');
+ f=await fixture({post:()=>({status:409,body:{code:'LOGIN_TAKEN',error:'这个登录账号已被使用，请换一个'}})});f.el('partner-add').emit('click');fill(f,{name:'新代理',login:'partner-new',password:secret,percent:'30'});await submit(f);assert.match(f.text('partner-form-error'),/已被使用/);assert.equal(f.el('partner-editor').hidden,false);
+
+ // A losing customer has a share of 0, which is a known amount.
+ const zero={...base,estimate_fen:'0',customers:1,pending:0};f=await fixture({list:listOf(zero),detail:detailOf(zero,{items:[{group_id:'11',name:'甲公司',revenue_micro:'100000000',cost_micro:'150000000',profit_micro:'-50000000',estimate_fen:'0',cost_status:'confirmed'}]})});assert.equal(f.text('partner-share'),'¥0.00');await f.open();assert.match(f.text('partner-detail-rows'),/甲公司¥100\.00¥150\.00-¥50\.00-50\.00%¥0\.00/);
 
  // The retired "paid" rule cannot be saved again without a new choice.
  const old=listOf(base);old.agencies[0].method='paid';f=await fixture({list:old});f.button('partner-rows','编辑').emit('click');assert.equal(f.form.elements.method.value,'');

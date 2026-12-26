@@ -120,7 +120,7 @@ type publicationPlan struct {
 func (p publicationPlan) hash() string { b, _ := json.Marshal(p); return digest(string(b)) }
 func readPublicationPrincipal(ctx context.Context, q queryer, id string) (publicationPrincipal, error) {
 	var p publicationPrincipal
-	e := q.QueryRowContext(ctx, "SELECT id,agency_id,credential_revision,grant_revision,enabled,password_record<>'' FROM ref_principal WHERE id=?", id).Scan(&p.ID, &p.Agency, &p.Credential, &p.Grant, &p.Enabled, &p.Activated)
+	e := q.QueryRowContext(ctx, "SELECT id,agency_id,credential_revision,grant_revision,enabled,(password_record<>'' OR EXISTS(SELECT 1 FROM ref_principal_original o WHERE o.principal_id=ref_principal.id)) FROM ref_principal WHERE id=?", id).Scan(&p.ID, &p.Agency, &p.Credential, &p.Grant, &p.Enabled, &p.Activated)
 	if errors.Is(e, sql.ErrNoRows) {
 		e = ErrNotFound
 	}

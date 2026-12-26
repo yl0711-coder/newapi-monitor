@@ -75,7 +75,7 @@ func (a *ContractTerms) AgencyOverview(ctx context.Context, token string, p iden
 		if len(out.Organizations) > 500 {
 			return ErrSourceLimit
 		}
-		rows, e = tx.QueryContext(ctx, `SELECT id,login_norm,enabled,password_record<>'' FROM ref_principal WHERE agency_id=? ORDER BY id LIMIT 101`, agency)
+		rows, e = tx.QueryContext(ctx, `SELECT id,login_norm,enabled,(password_record<>'' OR EXISTS(SELECT 1 FROM ref_principal_original o WHERE o.principal_id=ref_principal.id)) FROM ref_principal WHERE agency_id=? ORDER BY id LIMIT 101`, agency)
 		if e != nil {
 			return e
 		}

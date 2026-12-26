@@ -19,12 +19,12 @@ func TestFormalPagePreservesAuthentication(t *testing.T) {
 			if root.Code != 200 || !strings.Contains(body, "NexusAPI") || strings.Contains(body, "{{DATA_NOTICE}}") || strings.Contains(body, "<style") || strings.Contains(body, "onclick=") {
 				t.Fatal("invalid monthly presentation")
 			}
-			for _, internal := range []string{"APIBridge", "演示", "合成联调", "非应付", "非正式应付", "来源归集", "完整水位", "尚未开放", "source-notice", "分成比例", "怎么算"} {
+			for _, internal := range []string{"APIBridge", "演示", "合成联调", "非应付", "非正式应付", "来源归集", "完整水位", "尚未开放", "source-notice", "分成比例", "怎么算", "激活"} {
 				if strings.Contains(body, internal) {
 					t.Fatalf("internal copy exposed: %s", internal)
 				}
 			}
-			for _, id := range []string{"state", "signed-out", "login", "activate", "signed-in", "business", "month", "show-earnings", "earnings-summary", "earnings-total", "earnings-total-note", "earnings-customer-count", "coverage", "customers", "more", "unavailable", "password", "logout"} {
+			for _, id := range []string{"state", "signed-out", "login", "signed-in", "business", "month", "show-earnings", "earnings-summary", "earnings-total", "earnings-total-note", "earnings-customer-count", "coverage", "customers", "more", "unavailable", "password", "logout"} {
 				if strings.Count(body, `id="`+id+`"`) != 1 {
 					t.Fatal("missing or duplicate functional element", id)
 				}

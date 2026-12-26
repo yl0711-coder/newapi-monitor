@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -18,6 +19,8 @@ import (
 // issued statement or turn a referenced New API username into portal access.
 type ManagementAgency struct {
 	ID, Name, Account, Method string
+	Logins                    string // Finance logins, only for staff who may manage them.
+	Enabled                   bool
 	RateBPS                   *int64
 	Revision, AgencyRevision  int64
 }
@@ -34,11 +37,25 @@ type ManagementCatalog struct {
 type ManagementAgencySave struct {
 	Key, AgencyID, Name, Account, Method string
 	RateBPS, ExpectedRevision            int64
+	// Login opens the Finance account together with a new agency.
+	Login          string `json:",omitempty"`
+	OriginalRecord string `json:"-"`
+}
+type ManagementAgencyEnable struct {
+	Key, AgencyID  string
+	Enabled        bool
+	ExpectedAgency int64
 }
 type ManagementAssociationSave struct {
 	Key, AgencyID, DirectoryEpoch, SnapshotDigest string
 	GroupID, ExpectedRevision                     int64
 }
+
+// Both are conflicts that the manager can fix by choosing another value.
+var (
+	ErrNameTaken  = fmt.Errorf("%w: agency name or account in use", ErrConflict)
+	ErrLoginTaken = fmt.Errorf("%w: login in use", ErrConflict)
+)
 
 func managementText(v string, limit int, empty bool) bool {
 	if len(v) > limit || strings.TrimSpace(v) != v || (!empty && v == "") {
@@ -85,17 +102,18 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 			return e
 		}
 		out.CanManage, out.CanGrant = row.Capabilities&ident.Manage != 0, row.Capabilities&ident.Grant != 0
-		rows, e := tx.QueryContext(ctx, `SELECT a.id,COALESCE(m.name,a.name),COALESCE(m.newapi_account,''),COALESCE(m.method,''),m.rate_bps,COALESCE(m.revision,0),a.revision
+		rows, e := tx.QueryContext(ctx, `SELECT a.id,COALESCE(m.name,a.name),COALESCE(m.newapi_account,''),COALESCE(m.method,''),m.rate_bps,COALESCE(m.revision,0),a.revision,a.enabled,
+ CASE WHEN ? THEN COALESCE((SELECT group_concat(login_norm,'、') FROM (SELECT login_norm FROM ref_principal WHERE agency_id=a.id ORDER BY id)),'') ELSE '' END
  FROM ref_agency a LEFT JOIN ref_management_agency m ON m.agency_id=a.id AND m.site_id=? AND m.source_epoch=?
- WHERE a.enabled=1 AND (m.owner_staff_id=? OR EXISTS(SELECT 1 FROM ref_scope_agency s WHERE s.scope_ref=? AND s.agency_id=a.id))
- ORDER BY COALESCE(m.name,a.name),a.id LIMIT 501`, a.site, a.epoch, row.PrincipalID, row.ScopeRef)
+ WHERE (m.owner_staff_id=? OR EXISTS(SELECT 1 FROM ref_scope_agency s WHERE s.scope_ref=? AND s.agency_id=a.id))
+ ORDER BY a.enabled DESC,COALESCE(m.name,a.name),a.id LIMIT 501`, out.CanGrant, a.site, a.epoch, row.PrincipalID, row.ScopeRef)
 		if e != nil {
 			return e
 		}
 		for rows.Next() {
 			var v ManagementAgency
 			var b sql.NullInt64
-			if e = rows.Scan(&v.ID, &v.Name, &v.Account, &v.Method, &b, &v.Revision, &v.AgencyRevision); e != nil {
+			if e = rows.Scan(&v.ID, &v.Name, &v.Account, &v.Method, &b, &v.Revision, &v.AgencyRevision, &v.Enabled, &v.Logins); e != nil {
 				break
 			}
 			if b.Valid {
@@ -167,11 +185,19 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 	return out, nil
 }
 func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, p ident.Proof, in ManagementAgencySave) (Outcome, error) {
-	if in.AgencyID != "" && !validID(in.AgencyID) || !managementText(in.Name, 128, false) || !managementText(in.Account, 128, true) || (in.Method != "profit" && in.Method != "revenue") || in.RateBPS < 0 || in.RateBPS > 10000 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 {
+	if in.AgencyID != "" && !validID(in.AgencyID) || !managementText(in.Name, 128, false) || !managementText(in.Account, 128, true) || (in.Method != "profit" && in.Method != "revenue") || in.RateBPS < 0 || in.RateBPS > 10000 || in.RateBPS%100 != 0 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 {
 		return Outcome{}, ErrInvalid
 	}
+	need := ident.Manage
+	if in.Login != "" || in.OriginalRecord != "" {
+		login, e := normalizeLogin(in.Login)
+		if e != nil || in.AgencyID != "" || in.OriginalRecord == "" {
+			return Outcome{}, ErrInvalid
+		}
+		in.Login, need = login, ident.Manage|ident.Grant
+	}
 	return a.s.executeChecked(ctx, adminCommand(p, "management.agency", in.Key, "Monitor代理商配置", in), false, func(c *sql.Conn) error {
-		row, e := a.managementStaff(ctx, c, token, p, ident.Manage)
+		row, e := a.managementStaff(ctx, c, token, p, need)
 		if e != nil {
 			return e
 		}
@@ -211,7 +237,7 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 			return "", e
 		}
 		if duplicate > 0 {
-			return "", ErrConflict
+			return "", ErrNameTaken
 		}
 		_, e = c.ExecContext(ctx, `INSERT INTO ref_management_agency(agency_id,site_id,source_epoch,owner_staff_id,name,name_key,newapi_account,method,rate_bps,revision) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agency_id,site_id,source_epoch) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,newapi_account=excluded.newapi_account,method=excluded.method,rate_bps=excluded.rate_bps,revision=excluded.revision`, id, a.site, a.epoch, owner, in.Name, strings.ToLower(in.Name), in.Account, in.Method, in.RateBPS, revision+1)
 		if e != nil {
@@ -220,9 +246,45 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		if e = a.managementChange(ctx, c, p, "agency", id, in); e != nil {
 			return "", e
 		}
+		if in.Login != "" {
+			if _, e = insertPrincipal(ctx, c, id, in.Login, in.OriginalRecord); e != nil {
+				return "", e
+			}
+		}
 		return id, nil
 	})
 }
+
+// SetManagementAgencyEnabled stops or resumes one agency. Stopping ends every
+// Finance session and all new earnings; generated months and customers stay.
+func (a *ContractTerms) SetManagementAgencyEnabled(ctx context.Context, token string, p ident.Proof, in ManagementAgencyEnable) (Outcome, error) {
+	if !validID(in.AgencyID) || in.ExpectedAgency < 1 || in.ExpectedAgency == math.MaxInt64 {
+		return Outcome{}, ErrInvalid
+	}
+	action, reason := agencyDisable, "停用代理商"
+	if in.Enabled {
+		action, reason = agencyEnable, "启用代理商"
+	}
+	return a.s.executeChecked(ctx, adminCommand(p, action, in.Key, reason, in), false, func(c *sql.Conn) error {
+		row, e := a.managementStaff(ctx, c, token, p, ident.Manage)
+		if e != nil {
+			return e
+		}
+		return a.managementAccess(ctx, c, row, in.AgencyID)
+	}, func(c *sql.Conn) (string, error) {
+		r, e := c.ExecContext(ctx, "UPDATE ref_agency SET enabled=?,revision=revision+1 WHERE id=? AND revision=? AND enabled<>?", in.Enabled, in.AgencyID, in.ExpectedAgency, in.Enabled)
+		if e != nil {
+			return "", e
+		}
+		if n, e := r.RowsAffected(); e != nil || n != 1 {
+			return "", errors.Join(ErrConflict, e)
+		}
+		return in.AgencyID, nil
+	})
+}
+
+const agencyEnable, agencyDisable = "management.agency.enable", "management.agency.disable"
+
 func (a *ContractTerms) managementChange(ctx context.Context, c *sql.Conn, p ident.Proof, kind, resource string, v any) error {
 	id, e := newID()
 	if e != nil {

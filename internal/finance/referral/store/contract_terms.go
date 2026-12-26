@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sync"
 	"time"
 
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
@@ -20,6 +21,9 @@ type ContractTerms struct {
 	authority   ident.Authority
 	site, epoch string
 	now         func() time.Time
+
+	openMu sync.Mutex
+	open   map[string]*openMonth
 }
 
 func NewContractTerms(s *Store, a ident.Authority, site, epoch string) (*ContractTerms, error) {
@@ -30,7 +34,7 @@ func NewContractTerms(s *Store, a ident.Authority, site, epoch string) (*Contrac
 	if e != nil || !auth.HasAuthority() {
 		return nil, ErrInvalid
 	}
-	return &ContractTerms{s, a, site, epoch, time.Now}, nil
+	return &ContractTerms{s: s, authority: a, site: site, epoch: epoch, now: time.Now}, nil
 }
 func (a *ContractTerms) check(ctx context.Context, q queryer, token string, p ident.Proof, need ident.Capability, agency string, write bool) (ident.Session, error) {
 	row, e := directorySession(ctx, q, token, p, need)

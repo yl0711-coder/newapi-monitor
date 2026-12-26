@@ -56,6 +56,46 @@ func (r *Runtime) CreateAccount(ctx context.Context, token, monitor, csrf string
 	out, e := r.accounts.Create(ctx, token, p, in)
 	return out, hideAccountObject(e)
 }
+
+// originalPassword hashes first and then authorizes again, because hashing may
+// outlive the short proof.
+func (r *Runtime) originalPassword(ctx context.Context, token, monitor, password string, need ident.Capability) (string, ident.Proof, error) {
+	record, e := r.accounts.HashPassword(ctx, password)
+	if e != nil {
+		return "", ident.Proof{}, e
+	}
+	p, e := r.CheckStaff(ctx, token, monitor, need)
+	return record, p, e
+}
+
+// OpenAccount adds a Finance login with a password chosen by the manager.
+func (r *Runtime) OpenAccount(ctx context.Context, token, monitor, csrf string, in store.AccountCreate, password string) (store.Outcome, error) {
+	if _, e := r.commandProof(ctx, token, monitor, csrf, ident.Grant); e != nil {
+		return store.Outcome{}, e
+	}
+	record, p, e := r.originalPassword(ctx, token, monitor, password, ident.Grant)
+	if e != nil {
+		return store.Outcome{}, e
+	}
+	in.OriginalRecord = record
+	out, e := r.accounts.Create(ctx, token, p, in)
+	return store.Outcome{Resource: out.PrincipalID, Replayed: out.Replayed}, hideAccountObject(e)
+}
+
+// SetAccountPassword changes the original password when password is not empty.
+func (r *Runtime) SetAccountPassword(ctx context.Context, token, monitor, csrf string, in store.AccountPassword, password string) (store.Outcome, error) {
+	p, e := r.commandProof(ctx, token, monitor, csrf, ident.Grant)
+	if e != nil {
+		return store.Outcome{}, e
+	}
+	if password != "" {
+		if in.OriginalRecord, p, e = r.originalPassword(ctx, token, monitor, password, ident.Grant); e != nil {
+			return store.Outcome{}, e
+		}
+	}
+	out, e := r.accounts.SetPassword(ctx, token, p, in)
+	return out, hideAccountObject(e)
+}
 func (r *Runtime) ResetAccount(ctx context.Context, token, monitor, csrf string, in store.AccountReset) (store.AccountDelivery, error) {
 	p, e := r.commandProof(ctx, token, monitor, csrf, ident.Grant)
 	if e != nil {

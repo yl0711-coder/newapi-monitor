@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
 	"time"
 )
@@ -15,7 +16,11 @@ type AgencySummary struct {
 type AccountSummary struct {
 	ID, Login          string
 	Enabled, Activated bool
+	OwnPassword        bool // The partner has chosen a password of their own.
+	OriginalPassword   bool // The password set in Monitor exists.
 	CredentialRevision int64
+	LastLoginAt        int64 // 0 when there was no sign-in yet.
+	LastLoginOriginal  bool
 }
 type DirectoryPage[T any] struct {
 	Items []T
@@ -89,7 +94,7 @@ func (s *Store) Accounts(ctx context.Context, token string, proof ident.Proof, a
 		if e = accountAgencyAccess(ctx, tx, current, agency); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, `SELECT id,login_norm,enabled,password_record<>'',credential_revision FROM ref_principal
+		rows, e := tx.QueryContext(ctx, `SELECT id,login_norm,enabled,password_record<>'',EXISTS(SELECT 1 FROM ref_principal_original o WHERE o.principal_id=ref_principal.id),credential_revision FROM ref_principal
  WHERE agency_id=? AND id>? ORDER BY id LIMIT ?`, agency, after, limit+1)
 		if e != nil {
 			return e
@@ -97,12 +102,25 @@ func (s *Store) Accounts(ctx context.Context, token string, proof ident.Proof, a
 		defer rows.Close()
 		for rows.Next() {
 			var a AccountSummary
-			if e = rows.Scan(&a.ID, &a.Login, &a.Enabled, &a.Activated, &a.CredentialRevision); e != nil {
+			if e = rows.Scan(&a.ID, &a.Login, &a.Enabled, &a.OwnPassword, &a.OriginalPassword, &a.CredentialRevision); e != nil {
 				return e
 			}
+			a.Activated = a.OwnPassword || a.OriginalPassword
 			out.Items = append(out.Items, a)
 		}
-		return rows.Err()
+		if e = rows.Err(); e != nil {
+			return e
+		}
+		_ = rows.Close()
+		for i := range out.Items {
+			a, action := &out.Items[i], ""
+			e = tx.QueryRowContext(ctx, "SELECT occurred_at,action FROM ref_audit WHERE actor=? AND action IN (?,?) ORDER BY seq DESC LIMIT 1", a.ID, loginOwn, loginOriginal).Scan(&a.LastLoginAt, &action)
+			if e != nil && !errors.Is(e, sql.ErrNoRows) {
+				return e
+			}
+			a.LastLoginOriginal = action == loginOriginal
+		}
+		return nil
 	})
 	if e != nil {
 		return DirectoryPage[AccountSummary]{}, e

@@ -35,7 +35,7 @@ var (
 	ErrRecovery      = errors.New("referral recovery reconciliation required")
 )
 
-const SchemaVersion = 19
+const SchemaVersion = 20
 
 type Options struct {
 	Directory   string

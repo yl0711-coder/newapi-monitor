@@ -19,11 +19,13 @@ const (
 	earningsMonths   = 12
 )
 
-// closeSource is the finalized-month provider. Trial calculations have no path
-// into it: a month that Recon has not closed answers recon.ErrNoClose.
+// closeSource provides finalized months and, separately, the running calculation
+// of a month that is still open. An open month answers Latest with
+// recon.ErrNoClose; its Current amounts are never stored as a close.
 type closeSource interface {
 	Latest(context.Context, string) (int64, string, error)
 	Fetch(context.Context, recon.Permit) (recon.Receipt, error)
+	Current(context.Context, recon.Permit) (recon.Batch, error)
 	Archive() *recon.Archive
 }
 
@@ -126,6 +128,9 @@ func earningsProblem(e error) string {
 // problem never blocks another agency.
 func (r *Runtime) updateEarnings(ctx context.Context, now time.Time) error {
 	first := r.adoptCloses(ctx, now)
+	if e := r.updateOpenMonths(ctx, now); first == nil {
+		first = e
+	}
 	work, e := r.contracts.EarningsPending(ctx)
 	if first == nil {
 		first = e
@@ -183,6 +188,51 @@ func (r *Runtime) adoptCloses(ctx context.Context, now time.Time) error {
 		}
 	}
 	return first
+}
+
+// updateOpenMonths refreshes the running amounts of this month, and of last
+// month until its close is adopted. An outage keeps the previous amounts, which
+// carry their own time; a revoked or unregistered source removes them.
+func (r *Runtime) updateOpenMonths(ctx context.Context, now time.Time) error {
+	local := now.In(time.FixedZone("CST", 8*3600))
+	current := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, local.Location())
+	months := []string{current.Format("2006-01"), current.AddDate(0, -1, 0).Format("2006-01")}
+	r.contracts.KeepOpenMonths(months)
+	var first error
+	for i, month := range months {
+		e := r.updateOpenMonth(ctx, month)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if e == nil || i > 0 && errors.Is(e, store.ErrIdentity) { // Before the registered history.
+			continue
+		}
+		slog.Warn("未定稿月份的金额尚未更新，稍后自动重试", "month", month, "reason", earningsProblem(e))
+		if first == nil {
+			first = e
+		}
+	}
+	return first
+}
+func (r *Runtime) updateOpenMonth(ctx context.Context, month string) error {
+	permit, e := r.contracts.EarningsPermit(ctx, month)
+	if e != nil {
+		r.contracts.DropOpenMonth(month)
+		return e
+	}
+	adopted, e := r.contracts.AdoptedClose(ctx, month)
+	if e != nil {
+		return e
+	}
+	if adopted > 0 {
+		r.contracts.DropOpenMonth(month)
+		return nil
+	}
+	batch, e := r.closes.Current(ctx, permit)
+	if e != nil {
+		return e
+	}
+	return r.contracts.SetOpenMonth(r.directoryEpoch, batch)
 }
 func (r *Runtime) adoptClose(ctx context.Context, month string) error {
 	permit, e := r.contracts.EarningsPermit(ctx, month)

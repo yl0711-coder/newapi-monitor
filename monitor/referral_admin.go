@@ -36,6 +36,10 @@ func referralFailure(c *gin.Context, e error) {
 		status, code, message = 409, "OVERLAP", "有客户本月已计入另一个代理商，请先在原代理商里重新计算本月"
 	case errors.Is(e, store.ErrEarningsUnready):
 		status, code, message = 409, "NOT_READY", "本月对账尚未定稿，或该代理商还没有保存分账方式和比例"
+	case errors.Is(e, store.ErrLoginTaken):
+		status, code, message = 409, "LOGIN_TAKEN", "这个登录账号已被使用，请换一个"
+	case errors.Is(e, store.ErrNameTaken):
+		status, code, message = 409, "NAME_TAKEN", "这个代理商名字已被使用，请换一个"
 	case errors.Is(e, store.ErrConflict):
 		status, code, message = 409, "STALE", "版本或幂等请求冲突，请重新核对"
 	case errors.Is(e, store.ErrBusy) || errors.Is(e, ident.ErrBusy):
@@ -266,7 +270,7 @@ func (m *Monitor) registerReferralAdmin(r *gin.Engine) {
 		}
 		items := make([]gin.H, 0, len(page.Items))
 		for _, v := range page.Items {
-			items = append(items, gin.H{"id": v.ID, "login": v.Login, "enabled": v.Enabled, "activated": v.Activated, "credential_revision": strconv.FormatInt(v.CredentialRevision, 10)})
+			items = append(items, gin.H{"id": v.ID, "login": v.Login, "enabled": v.Enabled, "activated": v.Activated, "own_password": v.OwnPassword, "original_password": v.OriginalPassword, "last_login_at": strconv.FormatInt(v.LastLoginAt, 10), "last_login_original": v.LastLoginOriginal, "credential_revision": strconv.FormatInt(v.CredentialRevision, 10)})
 		}
 		c.JSON(200, gin.H{"items": items, "next": page.Next})
 	})

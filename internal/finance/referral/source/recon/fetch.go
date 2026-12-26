@@ -89,6 +89,47 @@ func (c *CloseClient) Fetch(ctx context.Context, p Permit) (Receipt, error) {
 	return r, err
 }
 
+// Current reads one matching audit/export pair of a month that is not finalized
+// yet. It is verified like an archived original but kept in memory only: it
+// changes every hour and is never evidence for a finalized amount.
+func (c *CloseClient) Current(ctx context.Context, p Permit) (Batch, error) {
+	if _, _, err := bounds(p); err != nil || p.Sequence != 0 || p.FactsSHA256 != "" {
+		return Batch{}, ErrInvalid
+	}
+	// Recon can recalculate between the two reads. One more pair settles that; a
+	// pair that still disagrees is a real problem.
+	b, err := c.currentPair(ctx, p)
+	if errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+		b, err = c.currentPair(ctx, p)
+	}
+	return b, err
+}
+func (c *CloseClient) currentPair(ctx context.Context, p Permit) (Batch, error) {
+	evidence, err := fetchAudit(ctx, c.t, c.origin, p)
+	if err != nil {
+		return Batch{}, err
+	}
+	facts, err := fetchPart(ctx, c.t, c.origin, "/export.csv?m="+p.Month, "text/csv")
+	if err != nil {
+		return Batch{}, err
+	}
+	return Current(ctx, p, facts, evidence)
+}
+
+func fetchAudit(ctx context.Context, t http.RoundTripper, origin string, p Permit) (Artifact, error) {
+	audit, err := fetchPart(ctx, t, origin, "/audit.json?m="+p.Month, "application/json")
+	if err != nil {
+		return Artifact{}, err
+	}
+	h := audit.Header
+	hash := single(h, "X-Recon-Facts-SHA256")
+	if single(h, "X-Recon-Audit-Schema") != "1" || single(h, "X-Recon-Basis") != "current-calculation" ||
+		!validDigest(hash) || p.FactsSHA256 != "" && p.FactsSHA256 != hash {
+		return Artifact{}, ErrInvalid
+	}
+	return audit, nil
+}
+
 func (a *Archive) fetchFrom(ctx context.Context, origin string, p Permit, t http.RoundTripper) (Receipt, bool, error) {
 	if _, _, err := bounds(p); err != nil || (p.Sequence > 0 || p.FactsSHA256 != "") && !validDigest(p.FactsSHA256) {
 		return Receipt{}, false, ErrInvalid
@@ -97,15 +138,9 @@ func (a *Archive) fetchFrom(ctx context.Context, origin string, p Permit, t http
 		path := "/close.csv?m=" + p.Month + "&seq=" + strconv.FormatInt(p.Sequence, 10) + "&detail=1"
 		var evidence *Artifact
 		if p.Sequence == 0 {
-			audit, err := fetchPart(ctx, t, origin, "/audit.json?m="+p.Month, "application/json")
+			audit, err := fetchAudit(ctx, t, origin, p)
 			if err != nil {
 				return Receipt{}, false, err
-			}
-			h := audit.Header
-			hash := single(h, "X-Recon-Facts-SHA256")
-			if single(h, "X-Recon-Audit-Schema") != "1" || single(h, "X-Recon-Basis") != "current-calculation" ||
-				!validDigest(hash) || p.FactsSHA256 != "" && p.FactsSHA256 != hash {
-				return Receipt{}, false, ErrInvalid
 			}
 			evidence = &audit
 			path = "/export.csv?m=" + p.Month

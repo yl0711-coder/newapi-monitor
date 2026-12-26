@@ -1,0 +1,312 @@
+//go:build unix
+
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
+)
+
+const originalPassword, ownPassword = "synthetic-original-password", "synthetic-partner-choice"
+
+type partnerFixture struct {
+	*earningsFixture
+	accounts *AgentAccounts
+	agencyID string
+}
+
+// partnerFixtureFor creates agency and login together, as the page does.
+func partnerFixtureFor(t *testing.T) *partnerFixture {
+	t.Helper()
+	f := &partnerFixture{earningsFixture: earningsFixtureFor(t, "synthetic")}
+	var e error
+	if f.accounts, e = NewAgentAccounts(bg, f.s, ident.NewPasswords()); e != nil {
+		t.Fatal(e)
+	}
+	out, e := f.save(t, "new", "代理甲", "Partner-East")
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.agencyID = out.Resource
+	return f
+}
+func (f *partnerFixture) record(t *testing.T, password string) string {
+	t.Helper()
+	v, e := f.accounts.HashPassword(bg, password)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return v
+}
+func (f *partnerFixture) save(t *testing.T, key, name, login string) (Outcome, error) {
+	t.Helper()
+	return f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, Name: name, Method: "profit", RateBPS: 2500, Login: login, OriginalRecord: f.record(t, originalPassword)})
+}
+func (f *partnerFixture) account(t *testing.T) AccountSummary {
+	t.Helper()
+	page, e := f.s.Accounts(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), f.agencyID, "", 25)
+	if e != nil || len(page.Items) != 1 {
+		t.Fatal(page, e)
+	}
+	return page.Items[0]
+}
+func (f *partnerFixture) login(t *testing.T, password string, ok bool) SessionDelivery {
+	t.Helper()
+	d, e := f.accounts.Login(bg, "partner-east", password)
+	if ok && e != nil || !ok && !errors.Is(e, ident.ErrUnauthenticated) {
+		t.Fatal("login", ok, e)
+	}
+	return d
+}
+func (f *partnerFixture) signedIn(t *testing.T, d SessionDelivery) bool {
+	t.Helper()
+	auth, e := ident.New(f.s, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = auth.AuthorizeAgent(bg, d.Token)
+	return e == nil
+}
+func (f *partnerFixture) enable(t *testing.T, key string, on bool) error {
+	t.Helper()
+	var revision int64
+	if e := f.s.Read(bg, func(tx *sql.Tx) error { var e error; _, revision, e = agencyState(bg, tx, f.agencyID); return e }); e != nil {
+		t.Fatal(e)
+	}
+	_, e := f.contracts.SetManagementAgencyEnabled(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage), ManagementAgencyEnable{Key: key, AgencyID: f.agencyID, Enabled: on, ExpectedAgency: revision})
+	return e
+}
+
+func TestPartnerOwnAndOriginalPasswordsBothWork(t *testing.T) {
+	f := partnerFixtureFor(t)
+	if a := f.account(t); a.Login != "partner-east" || !a.Activated || a.OwnPassword || !a.OriginalPassword || a.LastLoginAt != 0 {
+		t.Fatal(a)
+	}
+	if count(t, f.s, "ref_activation") != 0 {
+		t.Fatal("activation code created")
+	}
+	f.login(t, "synthetic-wrong-password", false)
+	first := f.login(t, originalPassword, true)
+	if a := f.account(t); a.LastLoginAt == 0 || !a.LastLoginOriginal {
+		t.Fatal(a)
+	}
+	if e := f.accounts.ChangePassword(bg, first.Token, first.CSRF, "synthetic-wrong-password", ownPassword); !errors.Is(e, ident.ErrUnauthenticated) {
+		t.Fatal("wrong current password", e)
+	}
+	if e := f.accounts.ChangePassword(bg, first.Token, first.CSRF, originalPassword, ownPassword); e != nil {
+		t.Fatal(e)
+	}
+	if f.signedIn(t, first) {
+		t.Fatal("old session survived")
+	}
+	own := f.login(t, ownPassword, true)
+	if a := f.account(t); !a.OwnPassword || !a.OriginalPassword || a.LastLoginOriginal {
+		t.Fatal(a)
+	}
+	f.login(t, originalPassword, true)
+	if a := f.account(t); !a.LastLoginOriginal {
+		t.Fatal(a)
+	}
+	// The manager replaces the original one: the partner's own still works.
+	set := func(key string, record string, clear bool, revision int64) error {
+		_, e := f.accounts.SetPassword(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountPassword{Key: key, Reason: "修改", PrincipalID: f.account(t).ID, ExpectedCredentialRevision: revision, ClearOwn: clear, OriginalRecord: record})
+		return e
+	}
+	revision := f.account(t).CredentialRevision
+	next := f.record(t, "synthetic-original-second")
+	if e := set("replace", next, false, revision); e != nil {
+		t.Fatal(e)
+	}
+	if f.signedIn(t, own) {
+		t.Fatal("session survived a password change")
+	}
+	f.login(t, originalPassword, false)
+	f.login(t, "synthetic-original-second", true)
+	f.login(t, ownPassword, true)
+	if e := set("stale", next, false, revision); !errors.Is(e, ErrConflict) {
+		t.Fatal("stale revision accepted", e)
+	}
+	if e := set("clear", "", true, revision+1); e != nil {
+		t.Fatal(e)
+	}
+	f.login(t, ownPassword, false)
+	f.login(t, "synthetic-original-second", true)
+	if e := set("nothing", "", false, revision+2); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
+	}
+	outsider := AccountPassword{Key: "outsider", Reason: "修改", PrincipalID: f.account(t).ID, ExpectedCredentialRevision: revision + 2, OriginalRecord: next}
+	if _, e := f.accounts.SetPassword(bg, f.tokens[104].Token, f.proof(t, 104, ident.Grant), outsider); !errors.Is(e, ident.ErrForbidden) {
+		t.Fatal("other manager changed the password", e)
+	}
+	// Neither passwords nor their records reach the change history.
+	var leaked int
+	if e := f.s.Read(bg, func(tx *sql.Tx) error {
+		return tx.QueryRow("SELECT (SELECT count(*) FROM ref_management_change WHERE payload LIKE '%argon2%' OR payload LIKE '%synthetic-original%')+(SELECT count(*) FROM ref_audit WHERE reason LIKE '%argon2%')").Scan(&leaked)
+	}); e != nil || leaked != 0 {
+		t.Fatal("password in history", leaked, e)
+	}
+}
+
+func TestLastOwnPasswordCannotBeClearedWithoutOriginal(t *testing.T) {
+	f := earningsFixtureFor(t, "synthetic")
+	d, accounts, _ := f.partner(t, f.agency(t, "one", "profit", 2500), "partner-one")
+	_, e := accounts.SetPassword(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountPassword{Key: "clear", Reason: "清除", PrincipalID: d.PrincipalID, ExpectedCredentialRevision: 2, ClearOwn: true})
+	if !errors.Is(e, ErrInvalid) {
+		t.Fatal("account left without any password", e)
+	}
+	if _, e = accounts.Login(bg, "partner-one", "synthetic-partner-password"); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestAgencyWithLoginIsAllOrNothing(t *testing.T) {
+	f := partnerFixtureFor(t)
+	agencies, logins := count(t, f.s, "ref_agency"), count(t, f.s, "ref_principal")
+	if _, e := f.save(t, "same-login", "代理乙", "PARTNER-EAST"); !errors.Is(e, ErrLoginTaken) || !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	if _, e := f.save(t, "same-name", "代理甲", "partner-west"); !errors.Is(e, ErrNameTaken) {
+		t.Fatal(e)
+	}
+	if count(t, f.s, "ref_agency") != agencies || count(t, f.s, "ref_principal") != logins {
+		t.Fatal("rejected creation left data")
+	}
+	if out, e := f.save(t, "new", "代理甲", "partner-east"); e != nil || !out.Replayed || out.Resource != f.agencyID {
+		t.Fatal("retry of the same command", out, e)
+	}
+	// Opening a login needs the account right, not only the management right.
+	in := ManagementAgencySave{Key: "no-grant", Name: "代理丙", Method: "profit", RateBPS: 2500, Login: "partner-north", OriginalRecord: "x"}
+	if _, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage), in); !errors.Is(e, ident.ErrForbidden) {
+		t.Fatal(e)
+	}
+	catalog := func(user int64) string {
+		c, e := f.contracts.ManagementCatalog(bg, f.tokens[user].Token, f.proof(t, user, ident.Read))
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, a := range c.Agencies {
+			if a.ID == f.agencyID {
+				return a.Logins
+			}
+		}
+		return "missing"
+	}
+	if got := catalog(101); got != "partner-east" {
+		t.Fatal(got)
+	}
+	if got := catalog(104); got != "missing" {
+		t.Fatal("outsider sees the agency", got)
+	}
+}
+
+func TestStoppedAgencyKeepsHistoryAndGetsNothingNew(t *testing.T) {
+	f := partnerFixtureFor(t)
+	f.link(t, f.agencyID, 11, 0)
+	old, late := previousMonth(2), previousMonth(1)
+	f.close(t, old, 1, knownRows)
+	if e := f.generate(t, f.agencyID, old, customerOf(11, "甲公司")); e != nil {
+		t.Fatal(e)
+	}
+	session := f.login(t, originalPassword, true)
+	before := f.detail(t, f.agencyID, old)
+	if e := f.enable(t, "stop", false); e != nil {
+		t.Fatal(e)
+	}
+	if e := f.enable(t, "stop-again", false); !errors.Is(e, ErrConflict) {
+		t.Fatal("stopped twice", e)
+	}
+	if f.signedIn(t, session) {
+		t.Fatal("session survived stopping")
+	}
+	f.login(t, originalPassword, false)
+	f.close(t, late, 1, knownRows)
+	if work, e := f.contracts.EarningsPending(bg); e != nil || len(work) != 0 {
+		t.Fatal("stopped agency gets new earnings", work, e)
+	}
+	if after := f.detail(t, f.agencyID, old); after.EstimateFen != before.EstimateFen || after.Version != before.Version || after.State != "shown" {
+		t.Fatal("history changed", after)
+	}
+	c, e := f.contracts.ManagementCatalog(bg, f.tokens[101].Token, f.proof(t, 101, ident.Read))
+	if e != nil || len(c.Groups) != 1 || c.Groups[0].AgencyID != f.agencyID {
+		t.Fatal("customer link lost", c.Groups, e)
+	}
+	time.Sleep(1100 * time.Millisecond) // Audit times have whole seconds.
+	if e = f.enable(t, "start", true); e != nil {
+		t.Fatal(e)
+	}
+	if f.signedIn(t, session) {
+		t.Fatal("old session came back")
+	}
+	f.login(t, originalPassword, true)
+	if work, e := f.contracts.EarningsPending(bg); e != nil || len(work) != 0 {
+		t.Fatal("month closed while stopped was filled in silently", work, e)
+	}
+	if _, e = f.contracts.SetManagementAgencyEnabled(bg, f.tokens[104].Token, f.proof(t, 104, ident.Manage), ManagementAgencyEnable{Key: "outsider", AgencyID: f.agencyID, ExpectedAgency: 3}); !errors.Is(e, ident.ErrForbidden) {
+		t.Fatal("outsider stopped the agency", e)
+	}
+}
+
+func TestEarningsTotalsWaitForUnknownCost(t *testing.T) {
+	f := earningsFixtureFor(t, "synthetic")
+	known, mixed := f.agency(t, "one", "profit", 2500, 11, 13), f.agency(t, "two", "profit", 2500, 12)
+	month := previousMonth(1)
+	f.close(t, month, 1, knownRows+unknownRows+lossRows)
+	if e := f.generate(t, known, month, customerOf(11, "甲"), customerOf(13, "丙")); e != nil {
+		t.Fatal(e)
+	}
+	if e := f.generate(t, mixed, month, customerOf(12, "乙")); e != nil {
+		t.Fatal(e)
+	}
+	// 280+10 revenue, 100+15 cost. The loss of 5 is part of the profit total but
+	// counts as 0 in the share and is not taken from the other customer.
+	v := f.detail(t, known, month)
+	if *v.RevenueMicro != "290000000" || *v.CostMicro != "115000000" || *v.ProfitMicro != "175000000" || v.EstimateFen != "4500" {
+		t.Fatal(*v.RevenueMicro, *v.CostMicro, *v.ProfitMicro, v.EstimateFen)
+	}
+	v = f.detail(t, mixed, month)
+	if *v.RevenueMicro != "200000000" || v.CostMicro != nil || v.ProfitMicro != nil || v.PendingCustomers != 1 {
+		t.Fatal(v)
+	}
+}
+
+func TestUpgradeToOriginalPasswordKeepsAccounts(t *testing.T) {
+	f := earningsFixtureFor(t, "synthetic")
+	f.partner(t, f.agency(t, "one", "profit", 2500), "partner-one")
+	o := f.options
+	if e := f.s.Close(); e != nil {
+		t.Fatal(e)
+	}
+	db, e := openDB(bg, filepath.Join(o.Directory, "referral.sqlite"), false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec("DROP INDEX ref_audit_actor; DROP TABLE ref_principal_original; DELETE FROM ref_schema_migration WHERE version=20; UPDATE ref_control SET min_reader=19,min_writer=19; PRAGMA user_version=19;"); e != nil {
+		t.Fatal(e)
+	}
+	_ = db.Close()
+	if s, e := Open(bg, o); e == nil {
+		_ = s.Close()
+		t.Fatal("old database opened without an upgrade")
+	}
+	r, e := Upgrade(bg, o, filepath.Join(t.TempDir(), "backup"))
+	if e != nil || r.FromVersion != 19 || r.ToVersion != 20 {
+		t.Fatal(r, e)
+	}
+	s, e := Open(bg, o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	accounts, e := NewAgentAccounts(bg, s, ident.NewPasswords())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = accounts.Login(bg, "partner-one", "synthetic-partner-password"); e != nil {
+		t.Fatal("existing password lost", e)
+	}
+}

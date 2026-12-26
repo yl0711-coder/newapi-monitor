@@ -61,6 +61,7 @@ type EarningsItem struct {
 	ID, Name, CostStatus              string
 	GroupID, RevenueMicro             int64
 	CostMicro, ProfitMicro, Estimated *int64
+	AsOf                              int64 // Computation time of an open month; 0 when finalized.
 }
 type EarningsEvent struct {
 	Action, Reason string
@@ -74,6 +75,7 @@ type EarningsMonth struct {
 	RateBPS, Version, Sequence, RecordedAt int64
 	LatestSequence                         int64
 	EstimateFen                            string
+	RevenueMicro, CostMicro, ProfitMicro   *string // Totals; cost and profit stay nil while any cost is unknown.
 	PendingCustomers, Customers            int
 	Items                                  []EarningsItem
 	Events                                 []EarningsEvent
@@ -300,6 +302,7 @@ func (a *ContractTerms) earningsPlan(ctx context.Context, q rowsQueryer, agency 
 // EarningsPending lists automatic work. An agency set up only after a close was
 // adopted, or more than one month after the period, does not silently receive
 // that old month; a manager can still generate it from the agency's details.
+// The same holds for closes adopted while the agency was stopped.
 func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, error) {
 	out := []EarningsWork{}
 	e := a.s.Read(ctx, func(tx *sql.Tx) error {
@@ -328,7 +331,8 @@ func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, er
 		}
 		todo := []missing{}
 		rows, e = tx.QueryContext(ctx, `SELECT m.agency_id,c.month,min(c.adopted_at) FROM ref_earnings_close c JOIN ref_management_agency m ON m.site_id=c.site_id AND m.source_epoch=c.source_epoch JOIN ref_agency a ON a.id=m.agency_id AND a.enabled=1
- WHERE c.site_id=? AND c.source_epoch=? AND NOT EXISTS(SELECT 1 FROM ref_earnings_head h WHERE h.site_id=c.site_id AND h.source_epoch=c.source_epoch AND h.month=c.month AND h.agency_id=m.agency_id) GROUP BY m.agency_id,c.month ORDER BY c.month,m.agency_id`, a.site, a.epoch)
+ WHERE c.site_id=? AND c.source_epoch=? AND NOT EXISTS(SELECT 1 FROM ref_earnings_head h WHERE h.site_id=c.site_id AND h.source_epoch=c.source_epoch AND h.month=c.month AND h.agency_id=m.agency_id)
+ GROUP BY m.agency_id,c.month HAVING min(c.adopted_at)>=COALESCE((SELECT max(x.occurred_at) FROM ref_audit x WHERE x.resource=m.agency_id AND x.action='management.agency.enable'),0) ORDER BY c.month,m.agency_id`, a.site, a.epoch)
 		if e != nil {
 			return e
 		}
@@ -702,8 +706,20 @@ func (a *ContractTerms) earningsView(ctx context.Context, q rowsQueryer, agency,
 		out.State = "not_closed"
 	}
 	head, e := a.earningsHead(ctx, q, agency, month)
-	if e != nil || head.edition == "" {
+	if e != nil {
 		return out, e
+	}
+	if head.edition == "" {
+		if out.LatestSequence > 0 {
+			return out, nil
+		}
+		plan, items, e := a.openEarnings(ctx, q, agency, month)
+		if e != nil || len(items) == 0 {
+			return out, e
+		}
+		out.State, out.Method, out.RateBPS, out.RecordedAt, out.Items = "provisional", plan.Method, plan.RateBPS, items[0].AsOf, items
+		out.total()
+		return out, nil
 	}
 	out.State = "shown"
 	if head.paused {
@@ -716,16 +732,31 @@ func (a *ContractTerms) earningsView(ctx context.Context, q rowsQueryer, agency,
 	if out.Items, e = a.earningsItems(ctx, q, head.edition); e != nil {
 		return out, e
 	}
-	total := new(big.Int)
-	for _, v := range out.Items {
+	out.total()
+	return out, nil
+}
+func (m *EarningsMonth) total() {
+	total, revenue, cost, known := new(big.Int), new(big.Int), new(big.Int), true
+	for _, v := range m.Items {
+		revenue.Add(revenue, big.NewInt(v.RevenueMicro))
+		if v.CostMicro == nil {
+			known = false
+		} else {
+			cost.Add(cost, big.NewInt(*v.CostMicro))
+		}
 		if v.Estimated == nil {
-			out.PendingCustomers++
+			m.PendingCustomers++
 		} else {
 			total.Add(total, big.NewInt(*v.Estimated))
 		}
 	}
-	out.Customers, out.EstimateFen = len(out.Items), total.String()
-	return out, nil
+	m.Customers, m.EstimateFen = len(m.Items), total.String()
+	r := revenue.String()
+	m.RevenueMicro = &r
+	if known {
+		c, p := cost.String(), new(big.Int).Sub(revenue, cost).String()
+		m.CostMicro, m.ProfitMicro = &c, &p
+	}
 }
 
 // EarningsOverview returns one row per agency the manager may operate.
@@ -782,11 +813,12 @@ func (a *ContractTerms) EarningsDetail(ctx context.Context, token string, p iden
 	return out, e
 }
 
-// CloseIncome supplies the management list from the adopted close. The caller
+// CloseIncome supplies the management list from the adopted close, or from the
+// running calculation while the month is open (final is false). The caller
 // passes only customers that this manager can already see.
-func (a *ContractTerms) CloseIncome(ctx context.Context, token string, p ident.Proof, month string, groups []int64) (map[int64]ManagementUserIncome, error) {
+func (a *ContractTerms) CloseIncome(ctx context.Context, token string, p ident.Proof, month string, groups []int64) (income map[int64]ManagementUserIncome, final bool, err error) {
 	if _, ok := earningsMonth(month); !ok || len(groups) > 5000 {
-		return nil, ErrInvalid
+		return nil, false, ErrInvalid
 	}
 	out := map[int64]ManagementUserIncome{}
 	e := a.s.Read(ctx, func(tx *sql.Tx) error {
@@ -798,15 +830,25 @@ func (a *ContractTerms) CloseIncome(ctx context.Context, token string, p ident.P
 			return e
 		}
 		if seq == 0 {
-			return ErrNotFound
+			open := a.openMonth(month)
+			if open == nil {
+				return ErrNotFound
+			}
+			for _, id := range groups {
+				if v, ok := open.customers[id]; ok {
+					out[id] = ManagementUserIncome{Revenue: v.revenue, Cost: v.cost, Unknown: v.unknown}
+				}
+			}
+			return nil
 		}
+		final = true
 		money, e := closeMoney(ctx, tx, batch, groups)
 		for id, v := range money {
 			out[id] = ManagementUserIncome{Revenue: v.revenue, Cost: v.cost, Unknown: v.unknown}
 		}
 		return e
 	})
-	return out, e
+	return out, final, e
 }
 
 // PartnerMonths lists months the signed-in partner can open, newest first.
@@ -833,12 +875,31 @@ func (a *ContractTerms) PartnerMonths(ctx context.Context, token string, p ident
 				visible = append(visible, month)
 			}
 		}
-		return rows.Err()
+		e = rows.Err()
+		_ = rows.Close()
+		if e != nil {
+			return e
+		}
+		for _, month := range a.openMonths() {
+			if managed[month] {
+				continue
+			}
+			items, e := a.partnerOpenEarnings(ctx, tx, row.AgencyID, month)
+			if e != nil {
+				return e
+			}
+			if len(items) > 0 {
+				managed[month] = true
+				visible = append(visible, month)
+			}
+		}
+		return nil
 	})
 	return
 }
 
-// PartnerEarnings reads the frozen result of the signed-in partner. managed is
+// PartnerEarnings reads the frozen result of the signed-in partner, or the
+// running amounts of a month that is not finalized yet. managed is
 // true once automatic earnings own the month, including while it is paused, so
 // an older manual publication can never reappear behind it.
 func (a *ContractTerms) PartnerEarnings(ctx context.Context, token string, p ident.Proof, month string, refs []string) (items []EarningsItem, managed bool, err error) {
@@ -851,11 +912,18 @@ func (a *ContractTerms) PartnerEarnings(ctx context.Context, token string, p ide
 			return e
 		}
 		head, e := a.earningsHead(ctx, tx, row.AgencyID, month)
-		if e != nil || head.edition == "" {
+		if e != nil {
 			return e
 		}
 		managed, items = true, []EarningsItem{}
-		if !head.paused {
+		if head.edition == "" {
+			if items, e = a.partnerOpenEarnings(ctx, tx, row.AgencyID, month); e != nil {
+				return e
+			}
+			if managed = len(items) > 0; !managed {
+				return nil
+			}
+		} else if !head.paused {
 			if items, e = a.earningsItems(ctx, tx, head.edition); e != nil {
 				return e
 			}

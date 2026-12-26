@@ -87,7 +87,7 @@ func TestReferralAccountAndEarningsFromManagementPage(t *testing.T) {
 	}
 	one, two := f.login(t, "one", nil), f.login(t, "two", nil)
 	const api = "/api/referral/v1"
-	w := adminRequest(f, api+"/management/agencies", `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0"}`, "create", one, nil)
+	w := adminRequest(f, api+"/management/agencies", `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","password":""}`, "create", one, nil)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
