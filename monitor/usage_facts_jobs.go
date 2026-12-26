@@ -2191,6 +2191,11 @@ func (m *Monitor) executeUsageFactHistoryVerify(ctx context.Context, claim usage
 					job.CompletedHours = max(job.NextHour-job.FromTs, 0) / usageFactHourSeconds
 					updates["tail_through_hour"] = job.ThroughTs
 				}
+			} else if next >= dayTarget {
+				usageFactResumeCollection(&job, result.state)
+				if job.Kind == usageFactHistoryKindVerify {
+					job.NextRetryAt = now.Add(time.Minute).Unix()
+				}
 			}
 			if saveErr := tx.Save(&job).Error; saveErr != nil {
 				return saveErr
