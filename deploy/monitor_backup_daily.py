@@ -3,8 +3,10 @@
 
 1. Wait for today's application-published backup set.
 2. Stream it compressed to the short-term host, which verifies every member.
-3. Only then remove older local sets (the newest local set always stays).
+3. Only then remove older local sets.
 4. Stage and publish the same set to S3 with the existing publisher.
+5. When both copies verified, remove the delivered local set as well.
+The agent data (its own small store) travels with every set to both targets.
 Steps 2 and 4 are independent: a failure of one never skips the other, but the
 run is reported failed. Local sets are never removed without a verified copy.
 """
@@ -23,7 +25,10 @@ import sys
 import tempfile
 import time
 
+import monitor_backup_bundle as bundle
+
 CHUNK = 1 << 20
+AGENTS = "referral.tar.zst"
 SET = r"[0-9]{8}-[0-9]{6}\.[0-9]{9}"
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, sqlite3.Error)
 
@@ -126,13 +131,14 @@ def ship(ssh, path, raw, manifest, members):
     return result["sets"]
 
 
-def prune_local(root, keep, read_set):
-    """Remove complete sets older than `keep`, manifest first, exact names only."""
+def prune_local(root, newest, read_set, include_newest=False):
+    """Remove complete sets older than `newest` (and itself on request), manifest first, exact names only."""
     if any(p.name.endswith(".tmp") for p in root.iterdir()):
         raise ValueError("a backup is being written; local cleanup postponed")
     removed = []
     for path in sorted(root.glob("backup-set-*.json")):
-        if not re.fullmatch(rf"backup-set-{SET}\.json", path.name) or path.name >= keep.name:
+        if not re.fullmatch(rf"backup-set-{SET}\.json", path.name) or path.name > newest.name or (
+                path == newest and not include_newest):
             continue
         manifest, _, members = read_set(path)
         files = [root / m[1] for m in members]
@@ -147,9 +153,25 @@ def prune_local(root, keep, read_set):
     return removed
 
 
-def to_s3(modules, path, manifest_sha, manifest, monthly, state, bucket, owner, aws):
+def ship_agents(modules, ssh, source, set_id, state):
+    """A consistent copy of the agent store, verified again by the receiver."""
+    host, _, _, arch = modules
+    with tempfile.TemporaryDirectory(dir=state, prefix="offsite-run-") as temp:
+        work = Path(temp)
+        arch.archive(source, work / AGENTS, work, lambda: host.guard_space(state))
+        raw = work / AGENTS.removesuffix(".zst")
+        with raw.open("xb") as out:
+            subprocess.run(["zstd", "-q", "-d", "-c", str(work / AGENTS)], stdout=out, check=True)
+        (work / "send").mkdir()
+        # The store is live: a retry carries newer content and needs its own name.
+        name = f"{set_id}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{secrets.token_hex(4)}"
+        bundle.deliver("referral", name, [(raw.name, raw, *bundle.digest(raw))], work / "send",
+                       lambda: host.guard_space(state), ssh=ssh)
+
+
+def to_s3(modules, path, manifest_sha, manifest, business, state, bucket, owner, aws):
     host, publisher, runtime, arch = modules
-    publisher.BUSINESS = ("monthly-statements.tar.zst",)
+    publisher.BUSINESS = tuple(name for name, _ in business)
     when = set_time(manifest["set_id"])
     planned = host.destinations(bucket, when, manifest, secrets.token_hex(12))
     for prefix in planned:
@@ -181,7 +203,8 @@ def to_s3(modules, path, manifest_sha, manifest, monthly, state, bucket, owner, 
         if packed["manifest_sha256"] != manifest_sha:
             raise ValueError("runtime manifest changed after selection")
         archives.mkdir(mode=0o700)
-        arch.archive(monthly, archives / publisher.BUSINESS[0], work, lambda: host.guard_space(state))
+        for name, source in business:
+            arch.archive(source, archives / name, work, lambda: host.guard_space(state))
         for prefix in planned:
             publisher.publish(staged, archives, prefix, aws, expected_owner=owner)
             print(f"verified offsite prefix: {prefix}", flush=True)
@@ -234,6 +257,8 @@ def deliver(cfg, modules, resolve, aws, state, now, failures, done, finished):
     try:
         kept = ship(cfg["ssh"], path, raw, manifest, members)
         print("short-term copy verified; remote sets:", *kept, flush=True)
+        ship_agents(modules, cfg["ssh"], Path(cfg["referral"]).resolve(strict=True), manifest["set_id"], state)
+        print("short-term agent data verified", flush=True)
         done("shortterm", True)
     except ERRORS as e:
         failures.append(f"short-term: {e}")
@@ -244,17 +269,24 @@ def deliver(cfg, modules, resolve, aws, state, now, failures, done, finished):
         except ERRORS as e:
             failures.append(f"local cleanup: {e}")
     try:
-        to_s3(modules, path, sha, manifest, Path(cfg["monthly"]).resolve(strict=True), state,
-              cfg["bucket"], cfg["owner"], aws)
+        business = [("monthly-statements.tar.zst", Path(cfg["monthly"]).resolve(strict=True)),
+                    (AGENTS, Path(cfg["referral"]).resolve(strict=True))]
+        to_s3(modules, path, sha, manifest, business, state, cfg["bucket"], cfg["owner"], aws)
         done("offsite", True)
     except ERRORS as e:
         failures.append(f"S3: {e}")
         done("offsite", False)
+    if not failures:
+        # Both copies were verified in this run, so this host need not keep one.
+        try:
+            print("removed delivered local sets:", *(prune_local(root, path, runtime.read_set, True) or ["none"]), flush=True)
+        except ERRORS as e:
+            failures.append(f"local cleanup: {e}")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", type=Path, required=True, help="JSON: modules, state, monthly, bucket, owner, aws, ssh, slot")
+    p.add_argument("--config", type=Path, required=True, help="JSON: modules, state, monthly, referral, bucket, owner, aws, ssh, slot")
     p.add_argument("--wait-seconds", type=int, default=0, help="wait for today's set; 0 uses the newest set now")
     args = p.parse_args()
     os.umask(0o077)

@@ -146,6 +146,7 @@ jobs:
         run: |
           command -v zstd
           python3 -B -m unittest discover -s deploy -p 'test_monitor_offsite*.py' -v
+          python3 -B -m unittest discover -s deploy -p 'test_monitor_backup_bundle.py' -v
       - name: Test offline ECS cutover and rollback guard without credentials
         run: python3 -m unittest discover -s dev -p 'test_ecs_cutover_preflight.py' -v
       - name: Test local image runner safety without Docker or credentials

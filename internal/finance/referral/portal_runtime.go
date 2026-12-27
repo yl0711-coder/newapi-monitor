@@ -40,6 +40,10 @@ func portalError(e error) error {
 	case errors.Is(e, store.ErrCommitUnknown):
 		return portal.ErrUncertain
 	default:
+		// Partners only see a neutral message, so the reason has to be kept here.
+		if !errors.Is(e, context.Canceled) {
+			slog.Error("Finance 请求未完成，代理商只看到“暂时无法连接”", "err", e)
+		}
 		return portal.ErrUnavailable
 	}
 }

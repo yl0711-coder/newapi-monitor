@@ -5,6 +5,8 @@ usage: monitor_backup_receive.py ROOT [KEEP]   (request in SSH_ORIGINAL_COMMAND)
   put SET FILE   store one stream in the private incoming directory
   commit SET     verify every member against the manifest, publish, keep newest KEEP
   status         list published sets
+  bput KIND NAME FILE / bcommit KIND NAME / bstatus KIND
+                 the same for a bundle: a release backup or the agent data
 A set is visible under sets/ only after full verification. Nothing outside ROOT
 is touched, and older sets are removed only after a newer one was published.
 """
@@ -22,6 +24,9 @@ SET = r"[0-9]{8}-[0-9]{6}\.[0-9]{9}"
 MEMBERS = {"main": "monitor-main.db.zst", "facts": "monitor-facts.db.zst",
            "token_meter": "monitor-token-meter.db.zst"}
 MANIFEST = "backup-set.json"
+BUNDLE = "bundle.json"
+NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}"
+KINDS = {"release": 2, "referral": 7}  # bundles kept per kind
 CHUNK = 1 << 20
 
 
@@ -42,7 +47,10 @@ def sync_dir(path):
 def put(root, set_id, name, stream):
     if name not in (MANIFEST, *MEMBERS.values()):
         raise ValueError("unexpected file name")
-    incoming = root / "incoming"
+    return store(root, root / "incoming", set_id, name, stream, name == MANIFEST)
+
+
+def store(root, incoming, set_id, name, stream, small):
     # One sender: anything left from another interrupted set is not a backup.
     for other in incoming.iterdir():
         if other.name != set_id:
@@ -50,7 +58,7 @@ def put(root, set_id, name, stream):
     (incoming / set_id).mkdir(mode=0o700, exist_ok=True)
     part = incoming / set_id / (name + ".part")
     part.unlink(missing_ok=True)
-    limit = 1 << 20 if name == MANIFEST else None
+    limit = 1 << 20 if small else None
     size = 0
     try:
         with part.open("xb") as f:
@@ -70,6 +78,52 @@ def put(root, set_id, name, stream):
     return {"stored": name, "bytes": size}
 
 
+def check_member(path, label, size, sha):
+    count, digest = 0, hashlib.sha256()
+    with subprocess.Popen(["zstd", "-q", "-d", "-c", str(path)], stdout=subprocess.PIPE) as p:
+        while data := p.stdout.read(CHUNK):
+            count += len(data)
+            digest.update(data)
+        if p.wait() != 0:
+            raise ValueError(f"{label}: decompression failed")
+    if count != size or digest.hexdigest() != sha:
+        raise ValueError(f"{label}: length or SHA-256 does not match the manifest")
+
+
+def verify_bundle(directory, kind, name):
+    raw = (directory / BUNDLE).read_bytes()
+    m = json.loads(raw)
+    if (m["format"], m["kind"], m["name"]) != (1, kind, name) or not m["members"]:
+        raise ValueError("manifest does not describe this bundle")
+    if {p.name for p in directory.iterdir()} != {BUNDLE, *(f + ".zst" for f in m["members"])}:
+        raise ValueError("incomplete or unexpected bundle contents")
+    for file, want in m["members"].items():
+        check_member(directory / (file + ".zst"), file, want["bytes"], want["sha256"])
+    return hashlib.sha256(raw).hexdigest()
+
+
+def bundles(root, kind):
+    """Published bundles in the order they arrived; names carry no usable order."""
+    base = root / kind
+    found = [p for p in base.iterdir() if re.fullmatch(NAME, p.name)] if base.is_dir() else []
+    return [p.name for p in sorted(found, key=lambda p: (p / BUNDLE).stat().st_mtime_ns)]
+
+
+def bundle_commit(root, kind, name):
+    target = root / kind / name
+    if target.exists():
+        return {"verified": name, "manifest_sha256": verify_bundle(target, kind, name), "bundles": bundles(root, kind)}
+    source = root / f"incoming-{kind}" / name
+    sha = verify_bundle(source, kind, name)
+    (root / kind).mkdir(mode=0o700, exist_ok=True)
+    os.rename(source, target)
+    sync_dir(root / kind)
+    for old in bundles(root, kind)[:-KINDS[kind]]:
+        if old != name:
+            shutil.rmtree(root / kind / old)
+    return {"verified": name, "manifest_sha256": sha, "bundles": bundles(root, kind)}
+
+
 def verify(directory, set_id):
     raw = (directory / MANIFEST).read_bytes()
     manifest = json.loads(raw)
@@ -78,15 +132,7 @@ def verify(directory, set_id):
     if {p.name for p in directory.iterdir()} != {MANIFEST, *MEMBERS.values()}:
         raise ValueError("incomplete or unexpected set contents")
     for role, name in MEMBERS.items():
-        want, size, digest = manifest[role], 0, hashlib.sha256()
-        with subprocess.Popen(["zstd", "-q", "-d", "-c", str(directory / name)], stdout=subprocess.PIPE) as p:
-            while data := p.stdout.read(CHUNK):
-                size += len(data)
-                digest.update(data)
-            if p.wait() != 0:
-                raise ValueError(f"{role}: decompression failed")
-        if size != want["bytes"] or digest.hexdigest() != want["sha256"]:
-            raise ValueError(f"{role}: length or SHA-256 does not match the manifest")
+        check_member(directory / name, role, manifest[role]["bytes"], manifest[role]["sha256"])
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -124,6 +170,17 @@ def main(argv, request, stream):
             return put(root, m[1], m[2], stream)
         if m := re.fullmatch(rf"commit ({SET})", request):
             return commit(root, m[1], keep)
+        kinds = "|".join(KINDS)
+        if m := re.fullmatch(rf"bstatus ({kinds})", request):
+            return {"bundles": bundles(root, m[1])}
+        if m := re.fullmatch(rf"bput ({kinds}) ({NAME}) ({NAME})", request):
+            if m[3] != BUNDLE and not m[3].endswith(".zst"):
+                raise ValueError("unexpected file name")
+            incoming = root / f"incoming-{m[1]}"
+            incoming.mkdir(mode=0o700, exist_ok=True)
+            return store(root, incoming, m[2], m[3], stream, m[3] == BUNDLE)
+        if m := re.fullmatch(rf"bcommit ({kinds}) ({NAME})", request):
+            return bundle_commit(root, m[1], m[2])
         raise ValueError("unsupported request")
 
 

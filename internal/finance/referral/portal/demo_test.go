@@ -72,3 +72,20 @@ func TestFormalSiteHasNoDetailRoutes(t *testing.T) {
 		t.Fatal("wrong page selected")
 	}
 }
+
+// Partners see neutral wording only. Review states and their reasons belong to
+// Monitor, never to this page.
+func TestPartnerPageHasNoReviewWording(t *testing.T) {
+	h, _ := webFixture(t)
+	for _, path := range []string{"/", "/portal.js"} {
+		body := webRequest(h, "GET", path, "", nil).Body.String()
+		if body == "" {
+			t.Fatal("nothing served", path)
+		}
+		for _, word := range []string{"定稿", "待确认", "待核对", "未确认", "预计", "暂估", "会变化", "为准", "未计入", "不平", "核查", "未获准", "已失效", "疑问", "有误", "异常"} {
+			if strings.Contains(body, word) {
+				t.Errorf("%s shows partners %q", path, word)
+			}
+		}
+	}
+}

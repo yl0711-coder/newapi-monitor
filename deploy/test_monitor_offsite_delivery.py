@@ -5,6 +5,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), os.environ.get("OFFSITE_MODULES", str(HERE))]
+import monitor_backup_bundle as bundle
 import monitor_backup_daily as daily
 import monitor_backup_receive as receive
 try:
@@ -32,11 +33,12 @@ class S3:
 class Delivery(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, self.tmp)
-        for d in ("backup", "state", "monthly", "remote"): (self.tmp / d).mkdir(mode=0o700)
+        for d in ("backup", "state", "monthly", "remote", "referral"): (self.tmp / d).mkdir(mode=0o700)
         db = sqlite3.connect(self.tmp / "monthly/funding.sqlite"); db.execute("create table t(x)"); db.commit(); db.close()
+        db = sqlite3.connect(self.tmp / "referral/referral.sqlite"); db.execute("create table agent(name)"); db.execute("insert into agent values('demo')"); db.commit(); db.close()
         wrap = self.tmp / "ssh"
         wrap.write_text(f'#!/bin/sh\nSSH_ORIGINAL_COMMAND="$1" exec {sys.executable} {HERE}/monitor_backup_receive.py {self.tmp}/remote 2\n'); wrap.chmod(0o700)
-        self.cfg = dict(state=str(self.tmp / "state"), monthly=str(self.tmp / "monthly"), bucket="test-bucket", owner="0" * 12, ssh=[str(wrap)])
+        self.cfg = dict(state=str(self.tmp / "state"), monthly=str(self.tmp / "monthly"), referral=str(self.tmp / "referral"), bucket="test-bucket", owner="0" * 12, ssh=[str(wrap)])
         self.s3 = S3(); self.root = self.tmp / "backup"
 
     def make(self, set_id):
@@ -56,26 +58,45 @@ class Delivery(unittest.TestCase):
     OLD, NEW = "20261222-054926.000000001", "20261226-054000.000000001"
 
     def test_success_prunes_restores_and_repeats(self):
-        self.make(self.OLD); new = self.make(self.NEW); self.run_it()
-        self.assertEqual((self.local(), self.remote()), ([self.NEW], [self.NEW]))
-        self.assertEqual(len(list(self.root.iterdir())), 4)
+        self.make(self.OLD); new = self.make(self.NEW); raw = new.read_bytes(); self.run_it()
+        self.assertEqual((self.local(), self.remote()), ([], [self.NEW]))
+        self.assertEqual(list(self.root.iterdir()), [])
         self.assertEqual(self.state(), ["offsite.ok", "shortterm.ok"])
         names = sorted(k.split("/")[-1] for k in self.s3.objects)
-        self.assertEqual(names, ["MANIFEST.sha256", "backup-set.json", "monitor-facts.db.zst", "monitor-main.db.zst", "monitor-token-meter.db.zst", "monthly-statements.tar.zst"])
+        self.assertEqual(names, ["MANIFEST.sha256", "backup-set.json", "monitor-facts.db.zst", "monitor-main.db.zst", "monitor-token-meter.db.zst", "monthly-statements.tar.zst", "referral.tar.zst"])
         self.assertTrue(all(k.startswith("daily/2026-12-26/") for k in self.s3.objects))
         out = self.tmp / "restored"; runtime.run("unpack", self.tmp / "remote/sets" / self.NEW, out)
-        self.assertEqual(new.read_bytes(), (out / new.name).read_bytes())
-        self.run_it(); self.assertEqual(self.remote(), [self.NEW])
+        self.assertEqual(raw, (out / new.name).read_bytes())
+        # Agent data restored from each target.
+        near = self.tmp / "agents"; [sent] = (self.tmp / "remote/referral").iterdir(); bundle.unpack(sent, near)
+        far = self.tmp / "far"; far.mkdir(); [f] = [v for k, v in self.s3.objects.items() if k.endswith("referral.tar.zst")]
+        (far / "referral.tar").write_bytes(subprocess.run(["zstd", "-q", "-d", "-c"], input=f, stdout=subprocess.PIPE, check=True).stdout)
+        for d in (near, far):
+            subprocess.run(["tar", "-xf", d / "referral.tar", "-C", d], check=True)
+            db = sqlite3.connect(d / "db/referral.sqlite"); self.assertEqual(db.execute("select name from agent").fetchall(), [("demo",)]); db.close()
 
     def test_receiver_failure_keeps_local_and_still_uploads(self):
         self.make(self.OLD); self.make(self.NEW); self.cfg["ssh"] = ["/bin/false"]
         with self.assertRaisesRegex(ValueError, "short-term"): self.run_it()
         self.assertEqual(self.local(), [self.OLD, self.NEW]); self.assertEqual(self.state(), ["offsite.ok", "shortterm.failed"])
 
+    def test_missing_agent_data_keeps_the_local_set(self):
+        self.make(self.NEW); shutil.rmtree(self.tmp / "referral")
+        with self.assertRaises(ValueError): self.run_it()
+        self.assertEqual(self.local(), [self.NEW]); self.assertEqual(self.state(), ["offsite.failed", "shortterm.failed"])
+
     def test_s3_failure_keeps_short_term(self):
         self.make(self.NEW); self.s3.fail = True
         with self.assertRaisesRegex(ValueError, "S3"): self.run_it()
-        self.assertEqual(self.remote(), [self.NEW]); self.assertEqual(self.state(), ["offsite.failed", "shortterm.ok"])
+        self.assertEqual((self.local(), self.remote()), ([self.NEW], [self.NEW])); self.assertEqual(self.state(), ["offsite.failed", "shortterm.ok"])
+        self.s3.fail = False; self.run_it()
+        self.assertEqual((self.local(), self.remote()), ([], [self.NEW])); self.assertEqual(self.state(), ["offsite.ok", "shortterm.ok"])
+
+    def test_set_written_during_delivery_is_kept(self):
+        self.make(self.NEW); later = "20261226-060000.000000001"; real = daily.to_s3; self.addCleanup(setattr, daily, "to_s3", real)
+        def upload(*a): real(*a); self.make(later)
+        daily.to_s3 = upload; self.run_it()
+        self.assertEqual((self.local(), len(list(self.root.iterdir()))), ([later], 4))
 
     def test_corrupt_local_member_is_never_accepted(self):
         self.make(self.OLD); self.make(self.NEW); p = self.root / f"token-meter-{self.NEW}.db"
