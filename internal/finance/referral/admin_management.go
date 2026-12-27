@@ -41,8 +41,9 @@ func (r *Runtime) ManagementCatalog(ctx context.Context, token, monitor string) 
 	return out, nil
 }
 
-// SaveManagementAgency creates a new agency together with its Finance login
-// when in.Login is set. password is hashed here and never stored or logged.
+// SaveManagementAgency saves an agency together with its Finance login when
+// in.Login is set. An existing login keeps its password when password is empty.
+// password is hashed here and never stored or logged.
 func (r *Runtime) SaveManagementAgency(ctx context.Context, token, monitor, csrf string, in store.ManagementAgencySave, password string) (store.Outcome, error) {
 	need := ident.Manage
 	if in.Login != "" {
@@ -52,7 +53,7 @@ func (r *Runtime) SaveManagementAgency(ctx context.Context, token, monitor, csrf
 	if e != nil {
 		return store.Outcome{}, e
 	}
-	if in.Login != "" || password != "" {
+	if in.Login != "" && in.AgencyID == "" || password != "" {
 		if in.OriginalRecord, p, e = r.originalPassword(ctx, token, monitor, password, need); e != nil {
 			return store.Outcome{}, e
 		}

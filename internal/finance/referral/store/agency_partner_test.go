@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -308,5 +309,116 @@ func TestUpgradeToOriginalPasswordKeepsAccounts(t *testing.T) {
 	}
 	if _, e = accounts.Login(bg, "partner-one", "synthetic-partner-password"); e != nil {
 		t.Fatal("existing password lost", e)
+	}
+}
+
+func TestAgencyEditRenamesLoginWithoutDuplicates(t *testing.T) {
+	f := partnerFixtureFor(t)
+	if _, e := f.save(t, "second", "Partner Two", "partner-west"); e != nil {
+		t.Fatal(e)
+	}
+	revision := int64(1)
+	edit := func(key, name, login, password string) error {
+		t.Helper()
+		in := ManagementAgencySave{Key: key, AgencyID: f.agencyID, Name: name, Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login}
+		if password != "" {
+			in.OriginalRecord = f.record(t, password)
+		}
+		_, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), in)
+		if e == nil {
+			revision++
+		}
+		return e
+	}
+	session := f.login(t, originalPassword, true)
+	if e := edit("same", "代理甲", "partner-east", ""); e != nil {
+		t.Fatal("own name and login must not count as duplicates", e)
+	}
+	if !f.signedIn(t, session) {
+		t.Fatal("unchanged login ended the session")
+	}
+	// A record saved by the earlier version still has the narrower stored key.
+	if e := f.s.write(bg, func(c *sql.Conn) error {
+		_, e := c.ExecContext(bg, "UPDATE ref_management_agency SET name_key='partner two' WHERE name='Partner Two'")
+		return e
+	}); e != nil {
+		t.Fatal(e)
+	}
+	// Upper case, full width, spaces and invisible characters stay the same name.
+	for i, name := range []string{"PARTNER two", "Partner  Two", "PartnerTwo", "Ｐａｒｔｎｅｒ Two", "Partner\u200bTwo"} {
+		if e := edit("name-"+string(rune('a'+i)), name, "partner-east", ""); !errors.Is(e, ErrNameTaken) {
+			t.Fatal(name, e)
+		}
+	}
+	if e := edit("login", "新名字", " PARTNER-WEST ", ""); !errors.Is(e, ErrLoginTaken) {
+		t.Fatal(e)
+	}
+	if f.account(t).Login != "partner-east" || !f.signedIn(t, session) {
+		t.Fatal("refused edit changed the login")
+	}
+	if e := edit("rename", "新名字", "partner-north", ""); e != nil {
+		t.Fatal(e)
+	}
+	if f.signedIn(t, session) {
+		t.Fatal("session survived a new login")
+	}
+	f.login(t, originalPassword, false) // The former login no longer works.
+	if _, e := f.accounts.Login(bg, "partner-north", originalPassword); e != nil {
+		t.Fatal("password lost by renaming", e)
+	}
+	if e := edit("password", "新名字", "partner-north", "synthetic-original-second"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.accounts.Login(bg, "partner-north", originalPassword); !errors.Is(e, ident.ErrUnauthenticated) {
+		t.Fatal(e)
+	}
+	if _, e := f.accounts.Login(bg, "partner-north", "synthetic-original-second"); e != nil {
+		t.Fatal(e)
+	}
+	// A stopped agency keeps its name and login reserved; freed ones are reusable.
+	if e := f.enable(t, "stop", false); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.save(t, "stopped-name", "新名字", "partner-new"); !errors.Is(e, ErrNameTaken) {
+		t.Fatal(e)
+	}
+	if _, e := f.save(t, "stopped-login", "代理丙", "partner-north"); !errors.Is(e, ErrLoginTaken) {
+		t.Fatal(e)
+	}
+	if _, e := f.save(t, "freed", "代理甲", "partner-east"); e != nil {
+		t.Fatal(e)
+	}
+	in := ManagementAgencySave{Key: "no-grant", AgencyID: f.agencyID, Name: "新名字", Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: "partner-south"}
+	if _, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage), in); !errors.Is(e, ident.ErrForbidden) {
+		t.Fatal("login renamed without the account right", e)
+	}
+}
+
+func TestAgencyEditOpensFirstLoginAndRefusesUnclearOnes(t *testing.T) {
+	f := partnerFixtureFor(t)
+	out := managementSave(t, f.contractFixture, ManagementAgencySave{Key: "plain", Name: strings.Repeat("长", 128), Method: "profit", RateBPS: 2500})
+	edit := func(key, record string, revision int64, login string) error {
+		_, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, AgencyID: out.Resource, Name: "代理丁", Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login, OriginalRecord: record})
+		return e
+	}
+	if e := edit("no-password", "", 1, "partner-first"); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
+	}
+	record := f.record(t, originalPassword)
+	if e := edit("first", record, 1, "partner-first"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.accounts.Login(bg, "partner-first", originalPassword); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.accounts.Create(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountCreate{Key: "extra", Reason: "second", AgencyID: out.Resource, Login: "partner-extra", ExpectedAgencyRevision: 1, OriginalRecord: record}); e != nil {
+		t.Fatal(e)
+	}
+	if e := edit("unclear", "", 2, "partner-other"); !errors.Is(e, ErrInvalid) {
+		t.Fatal("renamed one of several logins", e)
+	}
+	managed := ManagementAgencySave{Key: "too-long", Name: strings.Repeat("长", 129), Method: "profit", RateBPS: 2500}
+	if _, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage), managed); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
 	}
 }

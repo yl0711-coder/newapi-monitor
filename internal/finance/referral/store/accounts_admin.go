@@ -185,15 +185,23 @@ func (a *AgentAccounts) Create(ctx context.Context, staffToken string, proof ide
 	return result, nil
 }
 
+// loginFree refuses a login that any other account uses, stopped ones included.
+func loginFree(ctx context.Context, q queryer, login, self string) error {
+	var n int
+	if e := q.QueryRowContext(ctx, "SELECT count(*) FROM ref_principal WHERE login_norm=? AND id<>?", login, self).Scan(&n); e != nil {
+		return e
+	}
+	if n != 0 {
+		return ErrLoginTaken
+	}
+	return nil
+}
+
 // insertPrincipal opens one login. An empty original record leaves the account
 // without any password until it is activated.
 func insertPrincipal(ctx context.Context, c *sql.Conn, agency, login, original string) (string, error) {
-	var n int
-	if e := c.QueryRowContext(ctx, "SELECT count(*) FROM ref_principal WHERE login_norm=?", login).Scan(&n); e != nil {
+	if e := loginFree(ctx, c, login, ""); e != nil {
 		return "", e
-	}
-	if n != 0 {
-		return "", ErrLoginTaken
 	}
 	id, e := newID()
 	if e != nil {

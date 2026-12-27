@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
+	"golang.org/x/text/unicode/norm"
 )
 
 // These are current management preferences, not independently approved
@@ -37,7 +39,8 @@ type ManagementCatalog struct {
 type ManagementAgencySave struct {
 	Key, AgencyID, Name, Account, Method string
 	RateBPS, ExpectedRevision            int64
-	// Login opens the Finance account together with a new agency.
+	// Login opens the Finance account together with a new agency. When editing it
+	// renames the only account; OriginalRecord then optionally replaces its password.
 	Login          string `json:",omitempty"`
 	OriginalRecord string `json:"-"`
 }
@@ -58,7 +61,7 @@ var (
 )
 
 func managementText(v string, limit int, empty bool) bool {
-	if len(v) > limit || strings.TrimSpace(v) != v || (!empty && v == "") {
+	if utf8.RuneCountInString(v) > limit || !utf8.ValidString(v) || strings.TrimSpace(v) != v || (!empty && v == "") {
 		return false
 	}
 	for _, r := range v {
@@ -67,6 +70,17 @@ func managementText(v string, limit int, empty bool) bool {
 		}
 	}
 	return true
+}
+
+// managementNameKey makes names equal that a person cannot tell apart: letter
+// case, full or half width, spaces and invisible characters do not count.
+func managementNameKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, strings.ToLower(norm.NFKC.String(name)))
 }
 func (a *ContractTerms) managementStaff(ctx context.Context, q queryer, token string, p ident.Proof, need ident.Capability) (ident.Session, error) {
 	r, e := directorySession(ctx, q, token, p, need)
@@ -188,10 +202,14 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 	if in.AgencyID != "" && !validID(in.AgencyID) || !managementText(in.Name, 128, false) || !managementText(in.Account, 128, true) || (in.Method != "profit" && in.Method != "revenue") || in.RateBPS < 0 || in.RateBPS > 10000 || in.RateBPS%100 != 0 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 {
 		return Outcome{}, ErrInvalid
 	}
+	nameKey := managementNameKey(in.Name)
+	if nameKey == "" {
+		return Outcome{}, ErrInvalid
+	}
 	need := ident.Manage
 	if in.Login != "" || in.OriginalRecord != "" {
 		login, e := normalizeLogin(in.Login)
-		if e != nil || in.AgencyID != "" || in.OriginalRecord == "" {
+		if e != nil || in.AgencyID == "" && in.OriginalRecord == "" {
 			return Outcome{}, ErrInvalid
 		}
 		in.Login, need = login, ident.Manage|ident.Grant
@@ -232,14 +250,10 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		if owner == "" {
 			owner = p.Principal()
 		}
-		var duplicate int
-		if e = c.QueryRowContext(ctx, `SELECT count(*) FROM ref_agency a LEFT JOIN ref_management_agency m ON m.agency_id=a.id WHERE a.id<>? AND (m.site_id=? AND m.source_epoch=? AND (m.name_key=? OR (?<>'' AND m.newapi_account=?)))`, id, a.site, a.epoch, strings.ToLower(in.Name), in.Account, in.Account).Scan(&duplicate); e != nil {
+		if e = a.managementNameFree(ctx, c, id, nameKey, in.Account); e != nil {
 			return "", e
 		}
-		if duplicate > 0 {
-			return "", ErrNameTaken
-		}
-		_, e = c.ExecContext(ctx, `INSERT INTO ref_management_agency(agency_id,site_id,source_epoch,owner_staff_id,name,name_key,newapi_account,method,rate_bps,revision) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agency_id,site_id,source_epoch) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,newapi_account=excluded.newapi_account,method=excluded.method,rate_bps=excluded.rate_bps,revision=excluded.revision`, id, a.site, a.epoch, owner, in.Name, strings.ToLower(in.Name), in.Account, in.Method, in.RateBPS, revision+1)
+		_, e = c.ExecContext(ctx, `INSERT INTO ref_management_agency(agency_id,site_id,source_epoch,owner_staff_id,name,name_key,newapi_account,method,rate_bps,revision) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agency_id,site_id,source_epoch) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,newapi_account=excluded.newapi_account,method=excluded.method,rate_bps=excluded.rate_bps,revision=excluded.revision`, id, a.site, a.epoch, owner, in.Name, nameKey, in.Account, in.Method, in.RateBPS, revision+1)
 		if e != nil {
 			return "", e
 		}
@@ -247,12 +261,74 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 			return "", e
 		}
 		if in.Login != "" {
-			if _, e = insertPrincipal(ctx, c, id, in.Login, in.OriginalRecord); e != nil {
+			if e = saveAgencyLogin(ctx, c, id, in.Login, in.OriginalRecord); e != nil {
 				return "", e
 			}
 		}
 		return id, nil
 	})
+}
+
+// managementNameFree compares the names themselves, because a stored key may
+// come from an earlier version with a narrower rule. Stopped agencies count.
+func (a *ContractTerms) managementNameFree(ctx context.Context, c *sql.Conn, id, nameKey, account string) error {
+	rows, e := c.QueryContext(ctx, `SELECT COALESCE(m.name,a.name),COALESCE(m.newapi_account,'') FROM ref_agency a LEFT JOIN ref_management_agency m ON m.agency_id=a.id AND m.site_id=? AND m.source_epoch=? WHERE a.id<>?`, a.site, a.epoch, id)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, used string
+		if e = rows.Scan(&name, &used); e != nil {
+			return e
+		}
+		if managementNameKey(name) == nameKey || account != "" && used == account {
+			return ErrNameTaken
+		}
+	}
+	return rows.Err()
+}
+
+// saveAgencyLogin opens the agency's first login, or changes its only one. A new
+// login name or password ends the open Finance sessions; the partner's own
+// password is kept. The caller's agency revision check orders manager edits.
+func saveAgencyLogin(ctx context.Context, c *sql.Conn, agency, login, original string) error {
+	var n int
+	var id string
+	if e := c.QueryRowContext(ctx, "SELECT count(*),COALESCE(min(id),'') FROM ref_principal WHERE agency_id=?", agency).Scan(&n, &id); e != nil {
+		return e
+	}
+	if n == 0 && original != "" {
+		_, e := insertPrincipal(ctx, c, agency, login, original)
+		return e
+	}
+	if n != 1 { // Without a password, or not clear which login is meant.
+		return ErrInvalid
+	}
+	var old string
+	var revision int64
+	if e := c.QueryRowContext(ctx, "SELECT login_norm,credential_revision FROM ref_principal WHERE id=?", id).Scan(&old, &revision); e != nil {
+		return e
+	}
+	if old == login && original == "" {
+		return nil
+	}
+	if e := loginFree(ctx, c, login, id); e != nil {
+		return e
+	}
+	if revision == math.MaxInt64 {
+		return ErrConflict
+	}
+	if _, e := c.ExecContext(ctx, "UPDATE ref_principal SET login_norm=?,credential_revision=credential_revision+1 WHERE id=?", login, id); e != nil {
+		return e
+	}
+	if original != "" {
+		if _, e := c.ExecContext(ctx, "INSERT INTO ref_principal_original VALUES(?,?) ON CONFLICT(principal_id) DO UPDATE SET password_record=excluded.password_record", id, original); e != nil {
+			return e
+		}
+	}
+	_, e := c.ExecContext(ctx, "UPDATE ref_activation SET consumed=1 WHERE principal_id=?", id)
+	return e
 }
 
 // SetManagementAgencyEnabled stops or resumes one agency. Stopping ends every

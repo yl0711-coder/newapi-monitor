@@ -117,6 +117,17 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
  assert.deepEqual({...f.posts().at(-1).body},{id:'',name:'新代理',newapi_account:'',method:'profit',rate_bps:'3000',expected_revision:'0',login:'partner-new',password:secret});assert.equal(f.form.elements.password.value,'');
  f=await fixture({post:()=>({status:409,body:{code:'LOGIN_TAKEN',error:'这个登录账号已被使用，请换一个'}})});f.el('partner-add').emit('click');fill(f,{name:'新代理',login:'partner-new',password:secret,percent:'30'});await submit(f);assert.match(f.text('partner-form-error'),/已被使用/);assert.equal(f.el('partner-editor').hidden,false);
 
+ // Editing changes name, login and rule together; an empty password is kept.
+ f=await fixture();f.button('partner-rows','编辑').emit('click');assert.equal(f.el('partner-login-fields').hidden,false);assert.equal(f.form.elements.login.value,'partner-east');assert.equal(f.form.elements.password.value,'');assert.equal(f.el('partner-password-required').hidden,true);assert.match(f.text('partner-login-hint'),/页面会退出/);
+ fill(f,{login:'x'});await submit(f);assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),/登录账号/);
+ fill(f,{login:'partner-new',password:'short'});await submit(f);assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),/至少 12 位/);
+ fill(f,{name:'改名代理',password:''});await submit(f);assert.deepEqual({...f.posts()[0].body},{id:agency,name:'改名代理',newapi_account:'',method:'profit',rate_bps:'2500',expected_revision:'3',login:'partner-new',password:''});
+ f.el('partner-add').emit('click');assert.equal(f.form.elements.login.value,'');assert.equal(f.el('partner-password-required').hidden,false);assert.match(f.text('partner-login-hint'),/先记下来/);
+ const bare=listOf(base);bare.agencies[0].logins='';f=await fixture({list:bare});f.button('partner-rows','编辑').emit('click');await submit(f);assert.equal(f.posts()[0].body.login,'','an agency without a login can still be edited');
+ const several=listOf(base);several.agencies[0].logins='partner-a、partner-b';f=await fixture({list:several});f.button('partner-rows','编辑').emit('click');assert.equal(f.el('partner-login-fields').hidden,true);await submit(f);assert.equal(f.posts()[0].body.login,'');
+ f=await fixture({post:()=>({status:409,body:{code:'STALE',error:'版本冲突'}})});f.button('partner-rows','编辑').emit('click');await submit(f);assert.match(f.text('partner-form-error'),/刷新后再改/);
+ f=await fixture({post:()=>({status:401,body:{code:'AUTH_REQUIRED',error:'请重新登录'}})});f.button('partner-rows','编辑').emit('click');await submit(f);assert.match(f.text('partner-form-error'),/退出登录.*重新登录/);
+
  // A losing customer has a share of 0, which is a known amount.
  const zero={...base,estimate_fen:'0',customers:1,pending:0};f=await fixture({list:listOf(zero),detail:detailOf(zero,{items:[{group_id:'11',name:'甲公司',revenue_micro:'100000000',cost_micro:'150000000',profit_micro:'-50000000',estimate_fen:'0',cost_status:'confirmed'}]})});assert.equal(f.text('partner-share'),'¥0.00');await f.open();assert.match(f.text('partner-detail-rows'),/甲公司¥100\.00¥150\.00-¥50\.00-50\.00%¥0\.00/);
 

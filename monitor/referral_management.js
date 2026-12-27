@@ -2,7 +2,7 @@
 (() => {
   const el=id=>document.getElementById(id), node=(tag,text='')=>{const n=document.createElement(tag);n.textContent=text;return n;};
   if(!el('tab-referral'))return;
-  let cache=null, loading=null, sequence=0, editor=null, detail=null, detailEarnings=null, groupList=null, passwordFor=null, saving=false, uncertain=false, popup=null, returnFocus=null, active=true;
+  let cache=null, loading=null, sequence=0, editor=null, editsLogin=false, detail=null, detailEarnings=null, groupList=null, passwordFor=null, saving=false, uncertain=false, popup=null, returnFocus=null, active=true;
   const lockedGroups=new Set();
   const groupDrafts=new Map();
   const enabled=()=>document.documentElement.dataset.referralEnabled==='true' && typeof IS_ROOT!=='undefined' && IS_ROOT;
@@ -44,7 +44,7 @@
     const csrf=document.cookie.split('; ').find(v=>v.startsWith('__Host-monitor_referral_csrf='))?.split('=')[1]||'';
     try{response=await fetch(base+path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Referral-CSRF':csrf,'Idempotency-Key':key}:{},body:body?JSON.stringify(body):undefined});value=await response.json();}
     catch{if(body)uncertain=true;throw Error(body?'保存结果暂无法确认，请勿重复提交。操作号：'+key:'读取失败，请稍后刷新');}
-    if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;throw error;}return value;
+    if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((response.status===401?'代理商管理的登录已过期或尚未授权，请点右上角“退出登录”后重新登录':value.code==='STALE'?'内容刚被更新过，请关闭窗口、刷新后再改':value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;throw error;}return value;
   };
   function draw(){
     if(!active||!cache)return;
@@ -133,7 +133,11 @@
   function showEditor(a=null){
     if(!active||saving||uncertain||!enabled()||!cache?.can_manage)return;returnFocus=document.activeElement;editor=a;form.reset();el('partner-form-error').hidden=true;el('partner-editor-title').textContent=a?'编辑代理商':'添加代理商';el('partner-save').textContent=a?'保存修改':'保存代理商';
     form.elements.name.value=a?.name||'';form.elements.method.value=['profit','revenue'].includes(a?.method)?a.method:a?'':'profit';form.elements.percent.value=a?.rate_bps!=null?rate(a.rate_bps).slice(0,-1):'';
-    el('partner-login-fields').hidden=el('partner-login-hint').hidden=!!a||!cache.can_grant;
+    // Several logins (older records) are managed one by one in the details.
+    const single=!a||!a.logins.includes('、');editsLogin=cache.can_grant&&single;
+    el('partner-login-fields').hidden=el('partner-login-hint').hidden=!editsLogin;form.elements.login.value=a&&single?a.logins:'';
+    const hasLogin=!!a?.logins;form.elements.password.placeholder=hasLogin?'留空表示不修改':'至少 12 位';el('partner-password-required').hidden=hasLogin;
+    el('partner-login-hint').textContent=hasLogin?'改登录账号或密码后，代理商已登录的页面会退出，要用新的登录。代理商自己改过的密码仍然有效。':'代理商用它登录 Finance，不能登录 Monitor。代理商可以自己改密码，这里设置的密码仍然有效。密码保存后不再显示，请先记下来。';
     ruleHint();el('partner-editor').hidden=false;setTimeout(()=>form.elements.name.focus(),0);
   }
   function closeEditor(){if(saving)return;el('partner-editor').hidden=true;form.reset();editor=null;returnFocus?.focus();}
@@ -229,7 +233,7 @@
     const error=el('partner-form-error');error.hidden=true;
     if(!['profit','revenue'].includes(f.method.value)){error.textContent='请选择分账方式';error.hidden=false;return;}
     if(!name||! /^(?:0|[1-9]\d?|100)$/.test(percent)){error.textContent='请填写代理商名字；分账比例只能是 0–100 的整数';error.hidden=false;return;}
-    const opens=!editor&&cache?.can_grant,login=opens?f.login.value.trim():'',password=opens?f.password.value:'',problem=opens?credentialProblem(login,password):'';
+    const login=editsLogin?f.login.value.trim():'',password=editsLogin?f.password.value:'',keeps=!!editor?.logins&&!password,problem=editsLogin&&(!editor||editor.logins||login||password)?credentialProblem(login,keeps?null:password):'';
     if(problem){error.textContent=problem;error.hidden=false;return;}
     const own=editor,key=crypto.randomUUID();saving=true;for(const input of form.querySelectorAll('input,select,button'))input.disabled=true;el('partner-editor-close').disabled=true;el('partner-editor-cancel').disabled=true;
     try{const saved=await request('/agencies',{id:own?.id||'',name,newapi_account:own?.newapi_account||'',method:f.method.value,rate_bps:String(Number(percent)*100),expected_revision:own?.revision||'0',login,password},key);if(!active)return;saving=false;closeEditor();await load(true);const created=!own&&cache?.agencies.find(a=>a.id===saved.resource_id);if(created)showDetail(created);}
@@ -238,7 +242,7 @@
   });
   const credentialProblem=(login,password)=>{
     if(!/^[a-z0-9][a-z0-9._-]{2,63}$/i.test(login))return '登录账号要 3–64 位，只能用字母、数字、点、横线和下划线，并以字母或数字开头';
-    const size=new TextEncoder().encode(password).length;return size<12||size>1024?'登录密码至少 12 位':'';
+    if(password===null)return '';const size=new TextEncoder().encode(password).length;return size<12||size>1024?'登录密码至少 12 位':'';
   };
   form.elements.method.addEventListener('change',ruleHint);
   el('partner-add').addEventListener('click',()=>showEditor());el('partner-editor-close').addEventListener('click',closeEditor);el('partner-editor-cancel').addEventListener('click',closeEditor);

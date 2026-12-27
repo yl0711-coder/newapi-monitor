@@ -37,9 +37,9 @@ func referralFailure(c *gin.Context, e error) {
 	case errors.Is(e, store.ErrEarningsUnready):
 		status, code, message = 409, "NOT_READY", "本月对账尚未定稿，或该代理商还没有保存分账方式和比例"
 	case errors.Is(e, store.ErrLoginTaken):
-		status, code, message = 409, "LOGIN_TAKEN", "这个登录账号已被使用，请换一个"
+		status, code, message = 409, "LOGIN_TAKEN", "这个登录账号已被使用（含已停用的），请换一个"
 	case errors.Is(e, store.ErrNameTaken):
-		status, code, message = 409, "NAME_TAKEN", "这个代理商名字已被使用，请换一个"
+		status, code, message = 409, "NAME_TAKEN", "这个代理商名字已被使用（含已停用的），请换一个"
 	case errors.Is(e, store.ErrConflict):
 		status, code, message = 409, "STALE", "版本或幂等请求冲突，请重新核对"
 	case errors.Is(e, store.ErrBusy) || errors.Is(e, ident.ErrBusy):

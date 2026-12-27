@@ -140,6 +140,28 @@ func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
 	if v := agency(); v["logins"] != "partner-east" || v["enabled"] != true {
 		t.Fatal(v)
 	}
+	edit := func(name, login, password, revision, key string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]string{"id": id, "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": revision, "login": login, "password": password})
+		return adminRequest(f, api+"/agencies", string(b), key, one, nil)
+	}
+	if w = create("另一代理", "partner-west", password, "second", one); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = edit("另一 代理", "partner-east", "", "1", "edit-name"); w.Code != 409 || jsonBody(t, w)["code"] != "NAME_TAKEN" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = edit("合作代理", "Partner-West", "", "1", "edit-login"); w.Code != 409 || jsonBody(t, w)["code"] != "LOGIN_TAKEN" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = edit("合作代理", "partner-new", "short", "1", "edit-short"); w.Code != 400 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = edit("合作代理", "partner-new", "", "1", "edit"); w.Code != 201 || agency()["logins"] != "partner-new" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = edit("合作代理", "partner-east", "", "1", "edit-stale"); w.Code != 409 || jsonBody(t, w)["code"] != "STALE" {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	account := func() map[string]any {
 		t.Helper()
 		w := f.request("GET", "/api/referral/v1/agencies/"+id+"/accounts?limit=100", "", one, nil)
@@ -153,10 +175,10 @@ func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
 		t.Fatal(v)
 	}
 	path := api + "/accounts/" + v["id"].(string) + "/password"
-	if w = adminRequest(f, path, `{"password":"synthetic-original-second","clear_own":"false","expected_credential_revision":"1"}`, "password", one, nil); w.Code != 201 {
+	if w = adminRequest(f, path, `{"password":"synthetic-original-second","clear_own":"false","expected_credential_revision":"2"}`, "password", one, nil); w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	for key, body := range map[string]string{"flag": `{"password":"","clear_own":"yes","expected_credential_revision":"2"}`, "none": `{"password":"","clear_own":"false","expected_credential_revision":"2"}`, "short": `{"password":"short","clear_own":"false","expected_credential_revision":"2"}`} {
+	for key, body := range map[string]string{"flag": `{"password":"","clear_own":"yes","expected_credential_revision":"3"}`, "none": `{"password":"","clear_own":"false","expected_credential_revision":"3"}`, "short": `{"password":"short","clear_own":"false","expected_credential_revision":"3"}`} {
 		if w = adminRequest(f, path, body, "bad-"+key, one, nil); w.Code != 400 {
 			t.Fatal(key, w.Code, w.Body.String())
 		}
