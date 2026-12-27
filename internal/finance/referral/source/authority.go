@@ -13,8 +13,9 @@ import (
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
 )
 
-// AuthoritySQL is separately pinned to an approved CURRENT source. Production
-// requires MySQL and its primary flag; SQLite is limited to synthetic fixtures.
+// AuthoritySQL reads staff qualification uncached from an approved source.
+// A read replica is accepted, so a role change or suspension takes effect once
+// it has replicated. SQLite is limited to synthetic fixtures.
 type AuthoritySQL struct {
 	DB                 *sql.DB
 	Site, Epoch, Proof string
@@ -32,13 +33,13 @@ func (a AuthoritySQL) Qualify(ctx context.Context, subject ident.Subject) (ident
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	query := "SELECT id,role,status,auth_version,@@read_only,@@autocommit FROM users WHERE id=? AND deleted_at IS NULL"
+	query := "SELECT id,role,status,auth_version,@@autocommit FROM users WHERE id=? AND deleted_at IS NULL"
 	var reader interface {
 		QueryRowContext(context.Context, string, ...any) *sql.Row
 	} = a.DB
 	var tx *sql.Tx
 	if a.Synthetic {
-		query = "SELECT id,role,status,auth_version,0,1 FROM users WHERE id=? AND deleted_at IS NULL"
+		query = "SELECT id,role,status,auth_version,1 FROM users WHERE id=? AND deleted_at IS NULL"
 	} else {
 		var e error
 		tx, e = a.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelReadCommitted})
@@ -49,12 +50,12 @@ func (a AuthoritySQL) Qualify(ctx context.Context, subject ident.Subject) (ident
 		reader = tx
 	}
 	var id, revision int64
-	var status, readOnly, autocommit int
-	e := reader.QueryRowContext(ctx, query, subject.UserID).Scan(&id, &q.Role, &status, &revision, &readOnly, &autocommit)
+	var status, autocommit int
+	e := reader.QueryRowContext(ctx, query, subject.UserID).Scan(&id, &q.Role, &status, &revision, &autocommit)
 	if errors.Is(e, sql.ErrNoRows) {
 		return q, ident.ErrUnauthenticated
 	}
-	if e != nil || ctx.Err() != nil || id != subject.UserID || revision < 1 || readOnly != 0 || autocommit != 1 {
+	if e != nil || ctx.Err() != nil || id != subject.UserID || revision < 1 || autocommit != 1 {
 		return ident.Qualification{}, ident.ErrAuthorityUnavailable
 	}
 	if tx != nil {

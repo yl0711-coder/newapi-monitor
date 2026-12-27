@@ -70,3 +70,21 @@ func TestEnabledDoesNotInstallOrFallback(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestStaffSourceDefaultsToMonitorReplica(t *testing.T) {
+	const replica, separate = "reader:synthetic@tcp(replica:3306)/fixture?parseTime=true&readTimeout=20s&timeout=8s&tls=true&writeTimeout=20s", "other:synthetic@tcp(source:3306)/fixture?tls=true"
+	for _, c := range []struct{ name, site, authority, want string }{
+		{"replica reused", "main", "", replica}, {"separate source wins", "main", separate, separate}, {"staff not configured", "", "", ""},
+	} {
+		env := map[string]string{"MONITOR_REFERRAL_ENABLED": "true", "NEWAPI_LOG_DSN": replica, "MONITOR_REFERRAL_SOURCE_SITE": c.site, "MONITOR_REFERRAL_AUTHORITY_DSN": c.authority}
+		got, e := ConfigFromEnv(func(k string) string { return env[k] })
+		if e != nil || got.AuthorityDSN != c.want {
+			t.Fatal(c.name, "wrong staff source", e)
+		}
+	}
+	a, e := source.OpenAuthority(replica, "main", "e1", "fixture")
+	if e != nil {
+		t.Fatal("Monitor connection settings rejected", e)
+	}
+	_ = a.DB.Close()
+}

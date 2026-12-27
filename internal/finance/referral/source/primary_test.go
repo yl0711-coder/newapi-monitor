@@ -17,13 +17,13 @@ import (
 var primaryDriverID atomic.Int64
 
 type primaryDriver struct {
-	readOnly, autocommit int64
-	queries              *atomic.Int64
+	autocommit int64
+	queries    *atomic.Int64
 }
 type primaryConn struct{ driver primaryDriver }
 type primaryRows struct {
-	done                 bool
-	readOnly, autocommit int64
+	done       bool
+	autocommit int64
 }
 type primaryTx struct{}
 
@@ -40,14 +40,14 @@ func (primaryConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx,
 func (primaryTx) Commit() error   { return nil }
 func (primaryTx) Rollback() error { return nil }
 func (c primaryConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if !strings.Contains(query, "@@read_only,@@autocommit") || len(args) != 1 || args[0].Value != int64(101) {
+	if strings.Contains(query, "@@read_only") || !strings.Contains(query, "@@autocommit") || len(args) != 1 || args[0].Value != int64(101) {
 		return nil, errors.New("unexpected source query")
 	}
 	c.driver.queries.Add(1)
-	return &primaryRows{readOnly: c.driver.readOnly, autocommit: c.driver.autocommit}, nil
+	return &primaryRows{autocommit: c.driver.autocommit}, nil
 }
 func (*primaryRows) Columns() []string {
-	return []string{"id", "role", "status", "auth_version", "read_only", "autocommit"}
+	return []string{"id", "role", "status", "auth_version", "autocommit"}
 }
 func (*primaryRows) Close() error { return nil }
 func (r *primaryRows) Next(values []driver.Value) error {
@@ -55,19 +55,16 @@ func (r *primaryRows) Next(values []driver.Value) error {
 		return io.EOF
 	}
 	r.done = true
-	copy(values, []driver.Value{int64(101), int64(100), int64(1), int64(7), r.readOnly, r.autocommit})
+	copy(values, []driver.Value{int64(101), int64(100), int64(1), int64(7), r.autocommit})
 	return nil
 }
 
-func TestAuthorityProductionQueryRejectsReplicaFlag(t *testing.T) {
-	for _, kind := range []string{"primary", "replica", "non-autocommit"} {
+func TestAuthorityProductionQueryAcceptsReplicaAndRequiresAutocommit(t *testing.T) {
+	for _, kind := range []string{"replica", "non-autocommit"} {
 		t.Run(kind, func(t *testing.T) {
 			name := fmt.Sprintf("referral-primary-fixture-%d", primaryDriverID.Add(1))
 			var queries atomic.Int64
 			d := primaryDriver{autocommit: 1, queries: &queries}
-			if kind == "replica" {
-				d.readOnly = 1
-			}
 			if kind == "non-autocommit" {
 				d.autocommit = 0
 			}
@@ -82,11 +79,11 @@ func TestAuthorityProductionQueryRejectsReplicaFlag(t *testing.T) {
 			if queries.Load() != 1 {
 				t.Fatal("source flags were not actually queried")
 			}
-			if kind == "primary" && e != nil {
+			if kind == "replica" && e != nil {
 				t.Fatal(e)
 			}
-			if kind != "primary" && !errors.Is(e, ident.ErrAuthorityUnavailable) {
-				t.Fatal("stale source admitted as current authority", e)
+			if kind != "replica" && !errors.Is(e, ident.ErrAuthorityUnavailable) {
+				t.Fatal("non-autocommit session admitted as authority", e)
 			}
 		})
 	}

@@ -52,7 +52,7 @@ func (importConn) BeginTx(_ context.Context, o driver.TxOptions) (driver.Tx, err
 func (importTx) Commit() error   { return nil }
 func (importTx) Rollback() error { return nil }
 func (c importConn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	if !strings.Contains(q, "@@read_only,@@autocommit") || len(args) != 1 {
+	if !strings.Contains(q, "@@autocommit") || len(args) != 1 {
 		return nil, errors.New("unexpected query")
 	}
 	id, ok := args[0].Value.(int64)
@@ -62,7 +62,7 @@ func (c importConn) QueryContext(_ context.Context, q string, args []driver.Name
 	return &importRows{id: id, version: c.version.Load()}, nil
 }
 func (*importRows) Columns() []string {
-	return []string{"id", "role", "status", "auth_version", "read_only", "autocommit"}
+	return []string{"id", "role", "status", "auth_version", "autocommit"}
 }
 func (*importRows) Close() error { return nil }
 func (r *importRows) Next(v []driver.Value) error {
@@ -70,7 +70,7 @@ func (r *importRows) Next(v []driver.Value) error {
 		return io.EOF
 	}
 	r.done = true
-	copy(v, []driver.Value{r.id, int64(100), int64(1), r.version, int64(0), int64(1)})
+	copy(v, []driver.Value{r.id, int64(100), int64(1), r.version, int64(1)})
 	return nil
 }
 func hashImport(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }

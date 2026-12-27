@@ -70,11 +70,17 @@ func ConfigFromEnv(get func(string) string) (Config, error) {
 		default:
 			return Config{}, store.ErrInvalid
 		}
+		// Staff are checked on the replica Monitor already reads unless a separate
+		// source is named, so its credential is not configured twice.
+		authority := get("MONITOR_REFERRAL_AUTHORITY_DSN")
+		if authority == "" && get("MONITOR_REFERRAL_SOURCE_SITE") != "" {
+			authority = get("NEWAPI_LOG_DSN")
+		}
 		return Config{Enabled: true, AutomaticEarnings: automatic, CloseOrigin: get("MONITOR_REFERRAL_RECON_URL"), CloseArchive: get("MONITOR_REFERRAL_RECON_ARCHIVE"), Store: store.Options{
 			Directory:   get("MONITOR_REFERRAL_DIRECTORY"),
 			Environment: get("MONITOR_REFERRAL_ENVIRONMENT"),
 			DatabaseID:  get("MONITOR_REFERRAL_DATABASE_ID"),
-		}, AuthorityDSN: get("MONITOR_REFERRAL_AUTHORITY_DSN"), SourceSite: get("MONITOR_REFERRAL_SOURCE_SITE"),
+		}, AuthorityDSN: authority, SourceSite: get("MONITOR_REFERRAL_SOURCE_SITE"),
 			SourceEpoch: get("MONITOR_REFERRAL_SOURCE_EPOCH"), AuthorityProof: get("MONITOR_REFERRAL_AUTHORITY_PROOF"), PortalSocket: socket, DirectoryEpoch: get("MONITOR_REFERRAL_DIRECTORY_EPOCH"), ImportCatalogPath: get("MONITOR_REFERRAL_IMPORT_CATALOG"), ImportCatalogSHA256: get("MONITOR_REFERRAL_IMPORT_CATALOG_SHA256")}, nil
 	default:
 		return Config{}, store.ErrInvalid
