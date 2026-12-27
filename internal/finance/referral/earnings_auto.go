@@ -279,7 +279,7 @@ func (r *Runtime) earningsCustomers(ctx context.Context, plan store.EarningsPlan
 	return out, nil
 }
 func (r *Runtime) generateEarnings(ctx context.Context, w store.EarningsWork) error {
-	plan, e := r.contracts.EarningsPlan(ctx, w.AgencyID)
+	plan, e := r.contracts.FirstEarningsPlan(ctx, w.AgencyID, w.Month)
 	if e != nil {
 		return e
 	}

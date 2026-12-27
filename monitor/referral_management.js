@@ -175,7 +175,7 @@
   async function link(gid,target){
     const own=detail,note=el('partner-link-note');if(!own||saving||uncertain||lockedGroups.has(gid))return;
     lockedGroups.add(gid);lockDetail(true);note.textContent='正在保存…';
-    try{await request('/associations',{group_id:gid,agency_id:target,expected_revision:binding(gid).revision},crypto.randomUUID());groupDrafts.delete(gid);if(target)el('partner-link-search').value='';lockDetail(false);if(active){await load(true);if(detail?.id===own.id)note.textContent=target?'已关联':'已移除';}}
+    try{await request('/associations',{group_id:gid,agency_id:target,expected_revision:binding(gid).revision},crypto.randomUUID());groupDrafts.delete(gid);if(target)el('partner-link-search').value='';lockDetail(false);if(active){await load(true);if(detail?.id===own.id)note.textContent=target?'已关联，没定稿的月份会整月计入这位代理商':'已移除';}}
     catch(e){lockDetail(false);if(active&&detail?.id===own.id)note.textContent=e.message;}
     finally{lockedGroups.delete(gid);}
   }
@@ -226,6 +226,7 @@
   }
   async function earningsAction(action){
     const own=detail,v=detailEarnings;if(!own||!v||saving||uncertain)return;
+    if(action==='recalculate'&&!(Number(v.version)>0)&&!window.confirm('按当前比例 '+rate(own.rate_bps)+' 和现在关联的 '+customers(own.id).length+' 家客户，生成“'+own.name+'” '+v.month+' 的金额？生成后 Finance 会直接显示。'))return;
     if(action==='recalculate'&&Number(v.version)>0&&!window.confirm('用当前的比例、客户关联和客户名重新计算 '+v.month+'？'+(v.state==='paused'?'本月仍保持暂停显示':'Finance 会直接显示新结果')+'，旧版本保留。'))return;
     lockDetail(true);el('partner-earnings-note').textContent='正在处理…';
     try{await request('/agencies/'+own.id+'/earnings/'+action,action==='recalculate'?{month:v.month,expected_version:v.version}:{month:v.month},crypto.randomUUID());lockDetail(false);if(active)await load(true);}
@@ -241,7 +242,7 @@
     const login=editsLogin?f.login.value.trim():'',password=editsLogin?f.password.value:'',keeps=!!editor?.logins&&!password,problem=editsLogin&&(!editor||editor.logins||login||password)?credentialProblem(login,keeps?null:password):'';
     if(problem){error.textContent=problem;error.hidden=false;return;}
     const own=editor,key=crypto.randomUUID();saving=true;for(const input of form.querySelectorAll('input,select,button'))input.disabled=true;el('partner-editor-close').disabled=true;el('partner-editor-cancel').disabled=true;
-    try{const saved=await request('/agencies',{id:own?.id||'',name,newapi_account:own?.newapi_account||'',method:f.method.value,rate_bps:String(Number(percent)*100),expected_revision:own?.revision||'0',login,password},key);if(!active)return;saving=false;closeEditor();await load(true);const created=!own&&cache?.agencies.find(a=>a.id===saved.resource_id);if(created)showDetail(created);}
+    try{const saved=await request('/agencies',{id:own?.id||'',name,newapi_account:own?.newapi_account||'',method:f.method.value,rate_bps:String(Number(percent)*100),expected_revision:own?.revision||'0',login,expected_login_state:own?.login_state||'',password},key);if(!active)return;saving=false;closeEditor();await load(true);const created=!own&&cache?.agencies.find(a=>a.id===saved.resource_id);if(created)showDetail(created);}
     catch(e){if(active){error.textContent=e.message;error.hidden=false;}}
     finally{saving=false;if(active){for(const input of form.querySelectorAll('input,select,button'))input.disabled=uncertain;el('partner-editor-close').disabled=false;el('partner-editor-cancel').disabled=false;draw();}}
   });

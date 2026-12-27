@@ -49,7 +49,7 @@ func (m *Monitor) registerReferralManagement(r *gin.Engine) {
 			if v.RateBPS != nil {
 				rate = strconv.FormatInt(*v.RateBPS, 10)
 			}
-			agencies = append(agencies, gin.H{"id": v.ID, "name": v.Name, "enabled": v.Enabled, "logins": v.Logins, "newapi_account": v.Account, "method": v.Method, "rate_bps": rate, "revision": strconv.FormatInt(v.Revision, 10), "agency_revision": strconv.FormatInt(v.AgencyRevision, 10), "earnings": earningsSummary(out.Earnings[v.ID])})
+			agencies = append(agencies, gin.H{"id": v.ID, "name": v.Name, "enabled": v.Enabled, "logins": v.Logins, "login_state": v.LoginState, "newapi_account": v.Account, "method": v.Method, "rate_bps": rate, "revision": strconv.FormatInt(v.Revision, 10), "agency_revision": strconv.FormatInt(v.AgencyRevision, 10), "earnings": earningsSummary(out.Earnings[v.ID])})
 		}
 		for _, v := range out.Catalog.Groups {
 			groups = append(groups, gin.H{"group_id": strconv.FormatInt(v.GroupID, 10), "directory_epoch": v.DirectoryEpoch, "agency_id": v.AgencyID, "revision": strconv.FormatInt(v.Revision, 10)})
@@ -71,7 +71,7 @@ func (m *Monitor) registerReferralManagement(r *gin.Engine) {
 			referralFailure(c, e)
 			return
 		}
-		v, e := referralObject(c, "id", "name", "newapi_account", "method", "rate_bps", "expected_revision", "login", "password")
+		v, e := referralObject(c, "id", "name", "newapi_account", "method", "rate_bps", "expected_revision", "login", "expected_login_state", "password")
 		if e != nil {
 			referralFailure(c, e)
 			return
@@ -86,7 +86,7 @@ func (m *Monitor) registerReferralManagement(r *gin.Engine) {
 			referralFailure(c, e)
 			return
 		}
-		out, e := a.runtime.SaveManagementAgency(c.Request.Context(), strictReferralCookie(c, referralStaffCookie), strictReferralCookie(c, sessionCookie), c.GetHeader("X-Referral-CSRF"), store.ManagementAgencySave{Key: key, AgencyID: v["id"], Name: v["name"], Account: v["newapi_account"], Method: v["method"], RateBPS: rate, ExpectedRevision: revision, Login: v["login"]}, v["password"])
+		out, e := a.runtime.SaveManagementAgency(c.Request.Context(), strictReferralCookie(c, referralStaffCookie), strictReferralCookie(c, sessionCookie), c.GetHeader("X-Referral-CSRF"), store.ManagementAgencySave{Key: key, AgencyID: v["id"], Name: v["name"], Account: v["newapi_account"], Method: v["method"], RateBPS: rate, ExpectedRevision: revision, Login: v["login"], ExpectedLoginState: v["expected_login_state"]}, v["password"])
 		if e != nil {
 			referralFailure(c, e)
 			return

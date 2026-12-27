@@ -27,7 +27,7 @@ var ErrEarningsOverlap = errors.New("customer already counted for another agency
 // no saved commission rule. It is not a zero amount.
 var ErrEarningsUnready = errors.New("monthly earnings prerequisites are not ready")
 
-const earningsActor = "monitor.earnings"
+const earningsActor, earningsAdopt = "monitor.earnings", "earnings.adopt"
 
 type rowsQueryer interface {
 	queryer
@@ -39,9 +39,9 @@ type EarningsGroup struct {
 	GroupID, Revision, RecordedAt int64
 }
 
-// EarningsPlan is the current rule and customer association from Monitor's
-// management page, read only when a month is generated for the first time or
-// when a manager explicitly recalculates it.
+// EarningsPlan is one rule with its customers from Monitor's management page:
+// the current ones when a manager recalculates a month, or the ones in force
+// when the close was adopted for the automatic first result.
 type EarningsPlan struct {
 	AgencyID, Method  string
 	RateBPS, Revision int64
@@ -162,11 +162,14 @@ func (a *ContractTerms) AdoptImportedClose(ctx context.Context, month string, se
 	}
 	return true, a.adopt(ctx, month, seq, batch)
 }
+func (a *ContractTerms) adoptionKey(month string, seq int64) (id, key string) {
+	id = "close/" + month + "/" + strconv.FormatInt(seq, 10)
+	return id, digest(a.site + "\x00" + a.epoch + "\x00" + id)
+}
 func (a *ContractTerms) adopt(ctx context.Context, month string, seq int64, batch string) error {
 	check := func(c *sql.Conn) error { _, e := a.earningsPermit(ctx, c, month); return e }
-	id := "close/" + month + "/" + strconv.FormatInt(seq, 10)
-	key := digest(a.site + "\x00" + a.epoch + "\x00" + id)
-	_, e := a.s.executeChecked(ctx, Command{earningsActor, "earnings.adopt", key, digest(batch), "对账定稿自动采用"}, false, check, func(c *sql.Conn) (string, error) {
+	id, key := a.adoptionKey(month, seq)
+	_, e := a.s.executeChecked(ctx, Command{earningsActor, earningsAdopt, key, digest(batch), "对账定稿自动采用"}, false, check, func(c *sql.Conn) (string, error) {
 		_, e := c.ExecContext(ctx, "INSERT INTO ref_earnings_close VALUES(?,?,?,?,?,?)", a.site, a.epoch, month, seq, batch, a.s.now().Unix())
 		return id, e
 	})
@@ -325,23 +328,19 @@ func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, er
 		if e != nil {
 			return e
 		}
-		type missing struct {
-			agency, month string
-			adopted       int64
-		}
-		todo := []missing{}
-		rows, e = tx.QueryContext(ctx, `SELECT m.agency_id,c.month,min(c.adopted_at) FROM ref_earnings_close c JOIN ref_management_agency m ON m.site_id=c.site_id AND m.source_epoch=c.source_epoch JOIN ref_agency a ON a.id=m.agency_id AND a.enabled=1
+		todo := []EarningsWork{}
+		rows, e = tx.QueryContext(ctx, `SELECT DISTINCT m.agency_id,c.month FROM ref_earnings_close c JOIN ref_management_agency m ON m.site_id=c.site_id AND m.source_epoch=c.source_epoch JOIN ref_agency a ON a.id=m.agency_id AND a.enabled=1
  WHERE c.site_id=? AND c.source_epoch=? AND NOT EXISTS(SELECT 1 FROM ref_earnings_head h WHERE h.site_id=c.site_id AND h.source_epoch=c.source_epoch AND h.month=c.month AND h.agency_id=m.agency_id)
- GROUP BY m.agency_id,c.month HAVING min(c.adopted_at)>COALESCE((SELECT max(x.occurred_at) FROM ref_audit x WHERE x.resource=m.agency_id AND x.action='management.agency.enable'),0) ORDER BY c.month,m.agency_id`, a.site, a.epoch)
+ ORDER BY c.month,m.agency_id`, a.site, a.epoch)
 		if e != nil {
 			return e
 		}
 		for rows.Next() {
-			var m missing
-			if e = rows.Scan(&m.agency, &m.month, &m.adopted); e != nil {
+			w := EarningsWork{First: true}
+			if e = rows.Scan(&w.AgencyID, &w.Month); e != nil {
 				break
 			}
-			todo = append(todo, m)
+			todo = append(todo, w)
 		}
 		if e == nil {
 			e = rows.Err()
@@ -350,59 +349,112 @@ func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, er
 		if e != nil {
 			return e
 		}
-		plans := map[string]EarningsPlan{}
-		for _, m := range todo {
-			plan, ok := plans[m.agency]
-			if !ok {
-				if plan, e = a.earningsPlan(ctx, tx, m.agency); e != nil && !errors.Is(e, ErrEarningsUnready) {
-					return e
-				}
-				plans[m.agency] = plan
+		for _, w := range todo {
+			if _, e = a.firstPlan(ctx, tx, w.AgencyID, w.Month); errors.Is(e, ErrEarningsUnready) {
+				continue
 			}
-			start, valid := earningsMonth(m.month)
-			if !valid {
-				return ErrSchema
+			if e != nil {
+				return e
 			}
-			if slices.ContainsFunc(plan.Groups, func(g EarningsGroup) bool { return linkedInTime(g, start, m.adopted) }) {
-				out = append(out, EarningsWork{m.agency, m.month, true})
-			}
+			out = append(out, w)
 		}
 		return nil
 	})
 	return out, e
 }
 
-// linkedInTime tells whether a customer belongs to the automatic first result:
-// attached before the close was adopted and within one month after the period.
-func linkedInTime(g EarningsGroup, start time.Time, adopted int64) bool {
-	return g.RecordedAt <= adopted && g.RecordedAt < start.AddDate(0, 2, 0).Unix()
+// adoption returns when the first close of a month was adopted: its position in
+// the audit log and its time. Every change to a rule, a customer link or an
+// agency's state is written with its own audit row, so that position orders
+// them exactly, even within one second.
+func (a *ContractTerms) adoption(ctx context.Context, q queryer, month string) (order, at int64, e error) {
+	var seq int64
+	e = q.QueryRowContext(ctx, "SELECT sequence,adopted_at FROM ref_earnings_close WHERE site_id=? AND source_epoch=? AND month=? ORDER BY sequence LIMIT 1", a.site, a.epoch, month).Scan(&seq, &at)
+	if errors.Is(e, sql.ErrNoRows) {
+		return 0, 0, ErrEarningsUnready
+	}
+	if e == nil {
+		_, key := a.adoptionKey(month, seq)
+		e = q.QueryRowContext(ctx, "SELECT audit_seq FROM ref_dedup WHERE actor=? AND action=? AND key=?", earningsActor, earningsAdopt, key).Scan(&order)
+	}
+	return order, at, e
 }
 
-// inTimeCustomers drops customers attached after the close was adopted. They
-// can sit beside earlier ones when the first generation had to be retried.
-func (a *ContractTerms) inTimeCustomers(ctx context.Context, q queryer, month string, plan EarningsPlan, customers []EarningsCustomer) ([]EarningsCustomer, error) {
+// FirstEarningsPlan is what the automatic first result uses.
+func (a *ContractTerms) FirstEarningsPlan(ctx context.Context, agency, month string) (EarningsPlan, error) {
+	var out EarningsPlan
+	e := a.s.Read(ctx, func(tx *sql.Tx) error { var e error; out, e = a.firstPlan(ctx, tx, agency, month); return e })
+	return out, e
+}
+
+// firstPlan restores the rule and customers in force when the close was
+// adopted, so later edits never reach a finalized month by themselves. It is
+// ErrEarningsUnready when nothing may be generated automatically: the agency is
+// stopped, was stopped at that moment, had no rule yet, or had no customer
+// attached within one month after the period.
+func (a *ContractTerms) firstPlan(ctx context.Context, q rowsQueryer, agency, month string) (EarningsPlan, error) {
+	out := EarningsPlan{AgencyID: agency}
 	start, ok := earningsMonth(month)
 	if !ok {
-		return nil, ErrInvalid
+		return out, ErrInvalid
 	}
-	var adopted int64
-	if e := q.QueryRowContext(ctx, "SELECT COALESCE(min(adopted_at),0) FROM ref_earnings_close WHERE site_id=? AND source_epoch=? AND month=?", a.site, a.epoch, month).Scan(&adopted); e != nil {
-		return nil, e
+	order, adopted, e := a.adoption(ctx, q, month)
+	if e != nil {
+		return out, e
 	}
-	out := []EarningsCustomer{}
-	for _, v := range customers {
-		late := slices.ContainsFunc(plan.Groups, func(g EarningsGroup) bool {
-			return g.GroupID == v.GroupID && g.DirectoryEpoch == v.DirectoryEpoch && !linkedInTime(g, start, adopted)
-		})
-		if !late {
-			out = append(out, v)
+	var allowed bool
+	e = q.QueryRowContext(ctx, `SELECT a.enabled AND ?>COALESCE((SELECT max(x.seq) FROM ref_audit x WHERE x.resource=a.id AND x.action=?),0),
+ (SELECT count(*) FROM ref_audit x WHERE x.resource=a.id AND x.action=? AND x.seq<?) FROM ref_agency a WHERE a.id=?`, order, agencyEnable, agencySave, order, agency).Scan(&allowed, &out.Revision)
+	if errors.Is(e, sql.ErrNoRows) || e == nil && (!allowed || out.Revision == 0) {
+		return out, ErrEarningsUnready
+	}
+	if e != nil {
+		return out, e
+	}
+	// Each save raises the revision by one and keeps what it was based on.
+	e = q.QueryRowContext(ctx, `SELECT json_extract(payload,'$.Method'),json_extract(payload,'$.RateBPS') FROM ref_management_change WHERE site_id=? AND source_epoch=? AND kind='agency' AND resource=? AND json_extract(payload,'$.ExpectedRevision')=?`, a.site, a.epoch, agency, out.Revision-1).Scan(&out.Method, &out.RateBPS)
+	if errors.Is(e, sql.ErrNoRows) {
+		return out, ErrEarningsUnready
+	}
+	if e != nil {
+		return out, e
+	}
+	// The second half is the earlier contract screens, as in earningsPlan.
+	rows, e := q.QueryContext(ctx, `WITH past AS (SELECT ch.resource,ch.payload,ch.recorded_at,max(x.seq) FROM ref_management_change ch JOIN ref_audit x ON x.resource=ch.id AND x.action=? WHERE ch.site_id=? AND ch.source_epoch=? AND ch.kind='association' AND x.seq<? GROUP BY ch.resource)
+ SELECT json_extract(payload,'$.DirectoryEpoch'),json_extract(payload,'$.GroupID'),json_extract(payload,'$.ExpectedRevision')+1,recorded_at FROM past WHERE json_extract(payload,'$.AgencyID')=?
+ UNION ALL SELECT o.directory_epoch,o.source_group_id,0,CAST(strftime('%s',i.from_at+28800,'unixepoch','+1 month') AS INTEGER)-28800 FROM ref_timeline_key k JOIN ref_timeline_head h ON h.scope_id=k.id JOIN ref_timeline_interval i ON i.revision_id=h.revision_id JOIN ref_org o ON o.id=k.org_id
+ WHERE k.kind='assignment' AND k.site_id=? AND k.source_epoch=? AND i.agency_id=? AND i.from_at<=? AND i.until_at>?
+ AND NOT EXISTS(SELECT 1 FROM past WHERE past.resource=o.directory_epoch||':'||o.source_group_id)
+ ORDER BY 1,2 LIMIT 2001`, associationSave, a.site, a.epoch, order, agency, a.site, a.epoch, agency, adopted, adopted)
+	if e != nil {
+		return out, e
+	}
+	defer rows.Close()
+	late := start.AddDate(0, 2, 0).Unix()
+	for rows.Next() {
+		var g EarningsGroup
+		if e = rows.Scan(&g.DirectoryEpoch, &g.GroupID, &g.Revision, &g.RecordedAt); e != nil {
+			return out, e
 		}
+		if g.RecordedAt < late && (g.Revision > 0 || g.RecordedAt <= adopted) {
+			out.Groups = append(out.Groups, g)
+		}
+	}
+	if e = rows.Err(); e != nil {
+		return out, e
+	}
+	if len(out.Groups) > 2000 {
+		return out, ErrSourceLimit
+	}
+	if len(out.Groups) == 0 {
+		return out, ErrEarningsUnready
 	}
 	return out, nil
 }
 
-// GenerateEarnings creates the first result automatically. The plan must still
-// be current inside the write, so a rate edited meanwhile is never mixed in.
+// GenerateEarnings creates the first result automatically. The write checks
+// again that this month may still be generated and that the plan is unchanged,
+// so work picked up before an agency was stopped is refused.
 func (a *ContractTerms) GenerateEarnings(ctx context.Context, month string, plan EarningsPlan, customers []EarningsCustomer) error {
 	raw, _ := json.Marshal([]any{month, plan, customers})
 	id, e := newID()
@@ -417,11 +469,11 @@ func (a *ContractTerms) GenerateEarnings(ctx context.Context, month string, plan
 		if head.edition != "" {
 			return "", ErrConflict
 		}
-		inTime, e := a.inTimeCustomers(ctx, c, month, plan, customers)
+		due, e := a.firstPlan(ctx, c, plan.AgencyID, month)
 		if e != nil {
 			return "", e
 		}
-		return a.generate(ctx, c, month, "first", earningsActor, plan, inTime, head)
+		return a.generate(ctx, c, month, "first", earningsActor, due, plan, customers, head)
 	})
 	return e
 }
@@ -450,11 +502,15 @@ func (a *ContractTerms) RecalculateEarnings(ctx context.Context, token string, p
 		if _, e = a.earningsPermit(ctx, c, month); e != nil {
 			return "", e
 		}
+		current, e := a.earningsPlan(ctx, c, plan.AgencyID)
+		if e != nil {
+			return "", e
+		}
 		kind := "recalculated"
 		if head.edition == "" {
 			kind = "first"
 		}
-		return a.generate(ctx, c, month, kind, p.Principal(), plan, customers, head)
+		return a.generate(ctx, c, month, kind, p.Principal(), current, plan, customers, head)
 	})
 }
 func (a *ContractTerms) earningsAccess(ctx context.Context, q queryer, token string, p ident.Proof, need ident.Capability, agency string) error {
@@ -505,11 +561,7 @@ func (a *ContractTerms) earningsHead(ctx context.Context, q queryer, agency, mon
 	}
 	return h, e
 }
-func (a *ContractTerms) generate(ctx context.Context, c *sql.Conn, month, kind, actor string, plan EarningsPlan, customers []EarningsCustomer, head earningsHead) (string, error) {
-	current, e := a.earningsPlan(ctx, c, plan.AgencyID)
-	if e != nil {
-		return "", e
-	}
+func (a *ContractTerms) generate(ctx context.Context, c *sql.Conn, month, kind, actor string, current, plan EarningsPlan, customers []EarningsCustomer, head earningsHead) (string, error) {
 	if !reflect.DeepEqual(current, plan) {
 		return "", ErrConflict
 	}

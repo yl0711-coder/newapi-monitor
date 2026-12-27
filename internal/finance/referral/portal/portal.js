@@ -12,8 +12,9 @@
   let total=0n,pending=0;for(const item of items){if(item.estimate_fen===undefined)pending++;else total+=BigInt(item.estimate_fen);}
   const abs=total<0n?-total:total;
   el('earnings-total').textContent=!items.length?'—':pending===items.length?'待确认':(total<0n?'-¥':'¥')+(abs/100n).toLocaleString('en-US')+'.'+String(abs%100n).padStart(2,'0');
-  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending&&pending===items.length?' · '+pending+' 家客户待确认':pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无数据':'')+(items.some(item=>item.basis==='current-calculation')?' · 本月未定稿，金额会变化，以定稿为准':'');
-  el('earnings-customer-count').textContent=items.length+' 家客户';el('earnings-summary').hidden=false;
+  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending&&pending===items.length?' · '+pending+' 家客户待确认':pending?' · '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无数据':'')+(items.some(item=>item.basis==='current-calculation')?' · 金额会变化，以定稿为准':'');
+  el('earnings-label').textContent='可分金额合计'+(!items.length?'':items.some(item=>item.basis==='current-calculation')?' · 未定稿':' · 对账已定稿');
+  el('earnings-customer-count').textContent=pending&&pending<items.length?'共 '+items.length+' 家，计入 '+(items.length-pending)+' 家':items.length+' 家客户';el('earnings-summary').hidden=false;
  }
  function controls(){
   for(const id of ['month','more','logout','retry'])if(el(id))el(id).disabled=busy||!active;
@@ -23,12 +24,16 @@
  async function send(path,data){
   const read=()=>document.cookie.split('; ').find(x=>x.startsWith('__Host-finance-csrf='))?.split('=')[1]||'';
   // The page token expires while a sign-in page stays open; the page renews it.
-  let csrf=read();if(data&&!csrf){await fetch('/',{credentials:'same-origin',cache:'no-store'});csrf=read();}
-  const response=await fetch('/api/partner/v1'+path,{method:data?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{},body:data?JSON.stringify(data):undefined});
-  const value=await response.json();if(!response.ok)throw Object.assign(Error(messages[value.code]||'服务暂不可用'),{status:response.status,code:value.code});return value;
+  let csrf=read();if(data&&!csrf){try{await fetch('/',{credentials:'same-origin',cache:'no-store'});}catch{throw Error(messages.UNAVAILABLE);}csrf=read();}
+  let response,value;
+  try{response=await fetch('/api/partner/v1'+path,{method:data?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{},body:data?JSON.stringify(data):undefined});value=await response.json();}
+  catch{throw Error(data?'没有收到服务的回复，请刷新页面后再试':messages.UNAVAILABLE);}
+  if(!response.ok)throw Object.assign(Error(messages[value.code]||'服务暂不可用'),{status:response.status,code:value.code});return value;
  }
  function fail(e){wipe();purpose='';state.textContent=e.message;if(e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;el('month').replaceChildren();}}
- const unavailable=text=>{(el('unavailable-note')||el('unavailable')).textContent=text;el('unavailable').hidden=false;el('business').hidden=true;};
+ // Without a loaded month the page offers a retry. An outage says nothing about
+ // the sign-in, so the login form appears only when the server asks for it.
+ const unavailable=(text,outage=false)=>{el('signed-in').hidden=false;el('signed-out').hidden=true;if(el('unavailable-title'))el('unavailable-title').textContent=outage?'暂时读取不到数据':'暂无账务数据';(el('unavailable-note')||el('unavailable')).textContent=text;el('unavailable').hidden=false;el('business').hidden=true;};
  function money(value,scale=1000000n){
   if(typeof value!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(value)||value==='-0')throw Error('金额待核对');
   const n=BigInt(value);if(n<-9223372036854775808n||n>9223372036854775807n)throw Error('金额待核对');
@@ -122,10 +127,10 @@
  // Refreshing also reads the month list again: a month can appear, or stop being
  // available, while the page is open. The selected month is kept when possible.
  async function refresh(wanted=''){
-  const current=++generation;let authenticated=false;purpose='';wipe();el('unavailable').hidden=true;
+  const current=++generation;purpose='';wipe();el('unavailable').hidden=true;
   try{
-   await send('/me');if(!active||current!==generation)return;authenticated=true;
-   el('signed-in').hidden=false;el('signed-out').hidden=true;state.textContent='已登录';el('month').replaceChildren();
+   await send('/me');if(!active||current!==generation)return;
+   el('signed-in').hidden=false;el('signed-out').hidden=true;if(el('account-bar'))el('account-bar').hidden=false;state.textContent='已登录';el('month').replaceChildren();
    let result;try{result=await send('/me/months');}catch(e){if(e.status===404){unavailable('暂无可查看的账务数据，请稍后再查。');return;}throw e;}
    if(!active||current!==generation)return;
    for(const month of [...result.months].sort().reverse()){const option=document.createElement('option');option.value=month;option.textContent=month;el('month').append(option);}
@@ -137,7 +142,7 @@
     if(gone&&active&&page)state.textContent=wanted+' 暂时不能查看，已显示最新月份。';
    }
    else state.textContent='选择月份，查看客户与收益。';
-  }catch(e){if(active&&current===generation){fail(e);if(!authenticated||e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;}else unavailable('数据服务暂不可用，请稍后重试。');}}
+  }catch(e){if(active&&current===generation){fail(e);if(e.status!==401&&e.status!==403)unavailable('服务暂时没有响应，不影响您的账号和数据，请稍后点“重新查询”。',true);}}
  }
  for(const name of forms){
   const form=el(name);

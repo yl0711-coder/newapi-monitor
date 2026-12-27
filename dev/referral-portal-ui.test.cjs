@@ -13,10 +13,10 @@ class Node{
 }
 const code=fs.readFileSync(path.join(__dirname,'../internal/finance/referral/portal/portal.js'),'utf8');
 const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();},ok=data=>({ok:true,json:async()=>data});
-async function fixture(handler,months=['2026-11'],earningsOnly=false,cookie='__Host-finance-csrf=csrf'){
+async function fixture(handler,months=['2026-11'],earningsOnly=false,cookie='__Host-finance-csrf=csrf',me=()=>ok({authenticated:true})){
  const nodes=new Map(),events={},calls=[];
  const el=id=>{if(!nodes.has(id))nodes.set(id,new Node());return nodes.get(id);};
- const fetch=async(url,opt)=>{calls.push({url,opt});if(url.endsWith('/me'))return ok({authenticated:true});if(url.endsWith('/me/months'))return ok({months:typeof months==='function'?months():months});return handler(url,opt);};
+ const fetch=async(url,opt)=>{calls.push({url,opt});if(url.endsWith('/me'))return me();if(url.endsWith('/me/months'))return ok({months:typeof months==='function'?months():months});return handler(url,opt);};
  vm.runInNewContext(code,{document:{body:{dataset:{earningsOnly:String(earningsOnly)}},cookie,getElementById:el,createElement:()=>new Node()},window:{addEventListener:(k,f)=>events[k]=f},location:{replace(){},reload(){}},URLSearchParams,FormData:class{[Symbol.iterator](){return[][Symbol.iterator]();}},fetch});
  await flush();return{el,events,calls};
 }
@@ -77,7 +77,7 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
  }
  const empty=await fixture(()=>ok({...base,items:[]}));click(empty,'earnings');await flush();assert.equal(businessCalls(empty).length,1);assert.equal(empty.el('customers').children.length,0);assert.match(empty.el('state').textContent,/暂无可查看的数据/);
  const none=await fixture(()=>{throw Error('unexpected query');},[]);for(const p of ['roster','usage','earnings']){assert.equal(none.el('show-'+p).disabled,true);click(none,p);}await flush();assert.equal(businessCalls(none).length,0);
- const net=await fixture(()=>{throw Error('网络中断');});click(net);await flush();assert.equal(net.el('customers').children.length,0);assert.match(net.el('state').textContent,/网络中断/);
+ const net=await fixture(()=>{throw Error('网络中断');});click(net);await flush();assert.equal(net.el('customers').children.length,0);assert.match(net.el('state').textContent,/服务暂不可用/);
  for(const status of [401,403]){const x=await fixture(()=>({ok:false,status,json:async()=>({code:status===401?'AUTH_REQUIRED':'DENIED'})}));click(x);await flush();assert.equal(x.el('signed-in').hidden,true);assert.equal(x.el('month').children.length,0);}
  for(const kind of ['roster','usage','earnings']){const extra=await fixture(()=>ok({...base,items:[{...item,estimate_fen:'8000',estimate_status:'estimate_not_payable'}]}));click(extra,kind);await flush();assert.equal(extra.el('customers').children.length,0,'mixed purpose payload rejected');}
  const dailyItem={...item,usage_micro:undefined,basis:'current-calculation',as_of:'1798100000',daily_cost_basis:'after_company_adjustments',days:[{day:'2026-11-01',revenue_micro:'1100000',cost_micro:null,revenue_status:'known',cost_status:'pending'},{day:'2026-11-02',revenue_micro:'2500000',cost_micro:'750002',revenue_status:'known',cost_status:'allocated'}]};
@@ -98,8 +98,8 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
   assert.equal(broken.el('customers').children.length,0,'incomplete/corrupt view must not show partial earnings');assert.equal(broken.el('earnings-summary').hidden,true);assert.equal(broken.el('earnings-total').textContent,'—');
  }
  const pendingTotal=await fixture(()=>ok({...base,items:[monthlyItem,{...pendingItem,ref:'e'.repeat(32)}]}),['2026-11'],true);
- assert.equal(pendingTotal.el('earnings-total').textContent,'¥80.00');assert.match(pendingTotal.el('earnings-total-note').textContent,/另有 1 家客户待确认，未计入合计/);
- const openItem={...monthlyItem,basis:'current-calculation',as_of:'1798284544',month:'2026-12',from:'2026-12-01',until:'2027-01-01'},running=await fixture(()=>ok({...base,month:'2026-12',items:[openItem]}),['2026-12'],true);assert.equal(running.el('earnings-total').textContent,'¥80.00');assert.match(running.el('earnings-total-note').textContent,/未定稿，金额会变化/);assert.match(find(card(running),'customer-status').textContent,/未定稿/);assert.match(find(card(running),'as-of').textContent,/更新于 2026\/12\/26/);assert.doesNotMatch(auto.el('earnings-total-note').textContent,/未定稿/);
+ assert.equal(pendingTotal.el('earnings-total').textContent,'¥80.00');assert.match(pendingTotal.el('earnings-total-note').textContent,/ 1 家客户待确认，未计入合计/);assert.equal(pendingTotal.el('earnings-customer-count').textContent,'共 2 家，计入 1 家');assert.equal(pendingTotal.el('earnings-label').textContent,'可分金额合计 · 对账已定稿');
+ const openItem={...monthlyItem,basis:'current-calculation',as_of:'1798284544',month:'2026-12',from:'2026-12-01',until:'2027-01-01'},running=await fixture(()=>ok({...base,month:'2026-12',items:[openItem]}),['2026-12'],true);assert.equal(running.el('earnings-total').textContent,'¥80.00');assert.match(running.el('earnings-total-note').textContent,/金额会变化，以定稿为准/);assert.match(find(card(running),'customer-status').textContent,/未定稿/);assert.match(find(card(running),'as-of').textContent,/更新于 2026\/12\/26/);assert.equal(running.el('earnings-label').textContent,'可分金额合计 · 未定稿');assert.doesNotMatch(auto.el('earnings-total-note').textContent,/未定稿/);
  const allPending=await fixture(()=>ok({...base,items:[pendingItem]}),['2026-11'],true);assert.equal(allPending.el('earnings-total').textContent,'待确认');
  const emptyTotal=await fixture(()=>ok({...base,items:[]}),['2026-11'],true);assert.equal(emptyTotal.el('earnings-total').textContent,'—');assert.match(emptyTotal.el('earnings-total-note').textContent,/暂无数据/);
  const maxFen={...item,usage_micro:undefined,estimate_fen:'9223372036854775807',estimate_status:'estimate_not_payable'};
@@ -117,6 +117,16 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
   months=['2026-12'];await refresh();assert.match(asked(),/month=2026-12/);assert.match(f.el('state').textContent,/2026-11 暂时不能查看，已显示最新月份/);
   months=[];await refresh();assert.equal(f.el('unavailable').hidden,false);assert.equal(f.el('business').hidden,true);
   months=['2026-12'];f.el('retry').emit('click');await flush();assert.equal(f.el('unavailable').hidden,true);assert.equal(f.el('business').hidden,false);assert.match(asked(),/month=2026-12/);}
+ // An outage hides the amounts and offers a retry; only a refused session asks
+ // for a new sign-in. The same holds when the page is opened during an outage.
+ for(const down of [()=>({ok:false,status:503,json:async()=>({code:'UNAVAILABLE'})}),()=>({ok:false,status:502,json:async()=>{throw Error('html');}}),()=>{throw Error('network');}])for(const opened of [true,false]){
+  const up=()=>ok({authenticated:true});let reply=opened?up:down;
+  const f=await fixture(()=>ok({...base,items:[monthlyItem]}),['2026-11'],true,undefined,()=>reply());
+  if(opened){assert.equal(f.el('earnings-total').textContent,'¥80.00');reply=down;click(f,'earnings');await flush();}
+  assert.equal(f.el('signed-out').hidden,true);assert.equal(f.el('signed-in').hidden,false);assert.equal(f.el('unavailable').hidden,false);assert.equal(f.el('retry').disabled,false);assert.equal(f.el('business').hidden,true);
+  assert.equal(f.el('earnings-total').textContent,'—');assert.equal(f.el('customers').children.length,0);assert.match(f.el('unavailable-title').textContent,/暂时读取不到/);assert.match(f.el('state').textContent,/服务暂不可用/);
+  reply=up;f.el('retry').emit('click');await flush();assert.equal(f.el('earnings-total').textContent,'¥80.00');assert.equal(f.el('unavailable').hidden,true);assert.equal(f.el('account-bar').hidden,false);
+  reply=()=>({ok:false,status:401,json:async()=>({code:'AUTH_REQUIRED'})});click(f,'earnings');await flush();assert.equal(f.el('signed-out').hidden,false);assert.equal(f.el('signed-in').hidden,true);assert.equal(f.el('customers').children.length,0);}
  // A wrong current password keeps the page signed in and says so.
  for(const [code,status,stays]of [['PASSWORD_WRONG',400,true],['AUTH_REQUIRED',401,false]]){
   const f=await fixture(url=>url.endsWith('/auth/password')?{ok:false,status,json:async()=>({code})}:ok({month:'2026-11',view:'a'.repeat(64),next_cursor:'',items:[]}),['2026-11'],true);

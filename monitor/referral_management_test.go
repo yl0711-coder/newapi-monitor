@@ -16,7 +16,7 @@ func TestReferralManagementEmbeddedCreateOptionalAccountAndSingleAssociation(t *
 	if root.Code != 200 || !strings.Contains(root.Body.String(), `id="tab-referral"`) || !strings.Contains(root.Body.String(), `data-tab="referral"`) || strings.Contains(root.Body.String(), `class="tab" href="/referral"`) {
 		t.Fatal("management is not embedded in Monitor", root.Code)
 	}
-	body := `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","password":""}`
+	body := `{"id":"","name":"合作代理","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","expected_login_state":"","password":""}`
 	w := adminRequest(f, "/api/referral/v1/management/agencies", body, "create-profile", one, nil)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
@@ -73,13 +73,13 @@ func TestReferralManagementWritePermissionsAndStrictFields(t *testing.T) {
 	if w.Code != 200 || jsonBody(t, w)["can_manage"] != false {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	body := `{"id":"","name":"no-right","newapi_account":"","method":"revenue","rate_bps":"800","expected_revision":"0","login":"","password":""}`
+	body := `{"id":"","name":"no-right","newapi_account":"","method":"revenue","rate_bps":"800","expected_revision":"0","login":"","expected_login_state":"","password":""}`
 	w = adminRequest(f, "/api/referral/v1/management/agencies", body, "cannot-create", one, nil)
 	if w.Code != 403 {
 		t.Fatal("read-only created agency", w.Code)
 	}
 	full, _, writer, _ := organizationHTTP(t)
-	for _, bad := range []string{`{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":2500,"expected_revision":"0","login":"","password":""}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","password":"","role":"root"}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2550","expected_revision":"0","login":"","password":""}`} {
+	for _, bad := range []string{`{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":2500,"expected_revision":"0","login":"","expected_login_state":"","password":""}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2500","expected_revision":"0","login":"","expected_login_state":"","password":"","role":"root"}`, `{"id":"","name":"A","newapi_account":"","method":"profit","rate_bps":"2550","expected_revision":"0","login":"","expected_login_state":"","password":""}`} {
 		w = adminRequest(full, "/api/referral/v1/management/agencies", bad, "bad-payload", writer, nil)
 		if w.Code != 400 {
 			t.Fatal("invalid payload accepted", w.Code, w.Body.String())
@@ -105,7 +105,7 @@ func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
 	one, two := f.login(t, "one", nil), f.login(t, "two", nil)
 	const api = "/api/referral/v1/management"
 	create := func(name, login, password, key string, cookies map[string]*http.Cookie) *httptest.ResponseRecorder {
-		b, _ := json.Marshal(map[string]string{"id": "", "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": "0", "login": login, "password": password})
+		b, _ := json.Marshal(map[string]string{"id": "", "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": "0", "login": login, "expected_login_state": "", "password": password})
 		return adminRequest(f, api+"/agencies", string(b), key, cookies, nil)
 	}
 	const password = "synthetic-original-password"
@@ -140,8 +140,9 @@ func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
 	if v := agency(); v["logins"] != "partner-east" || v["enabled"] != true {
 		t.Fatal(v)
 	}
+	state := agency()["login_state"].(string)
 	edit := func(name, login, password, revision, key string) *httptest.ResponseRecorder {
-		b, _ := json.Marshal(map[string]string{"id": id, "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": revision, "login": login, "password": password})
+		b, _ := json.Marshal(map[string]string{"id": id, "name": name, "newapi_account": "", "method": "profit", "rate_bps": "2500", "expected_revision": revision, "login": login, "expected_login_state": state, "password": password})
 		return adminRequest(f, api+"/agencies", string(b), key, one, nil)
 	}
 	if w = create("另一代理", "partner-west", password, "second", one); w.Code != 201 {

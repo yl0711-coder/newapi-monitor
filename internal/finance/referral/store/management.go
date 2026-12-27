@@ -22,6 +22,7 @@ import (
 type ManagementAgency struct {
 	ID, Name, Account, Method string
 	Logins                    string // Finance logins, only for staff who may manage them.
+	LoginState                string // Changes with every login or password change; same readers.
 	Enabled                   bool
 	RateBPS                   *int64
 	Revision, AgencyRevision  int64
@@ -41,8 +42,10 @@ type ManagementAgencySave struct {
 	RateBPS, ExpectedRevision            int64
 	// Login opens the Finance account together with a new agency. When editing it
 	// renames the only account; OriginalRecord then optionally replaces its password.
-	Login          string `json:",omitempty"`
-	OriginalRecord string `json:"-"`
+	// ExpectedLoginState is the LoginState the form was opened with.
+	Login              string `json:",omitempty"`
+	ExpectedLoginState string `json:",omitempty"`
+	OriginalRecord     string `json:"-"`
 }
 type ManagementAgencyEnable struct {
 	Key, AgencyID  string
@@ -117,19 +120,21 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 		}
 		out.CanManage, out.CanGrant = row.Capabilities&ident.Manage != 0, row.Capabilities&ident.Grant != 0
 		rows, e := tx.QueryContext(ctx, `SELECT a.id,COALESCE(m.name,a.name),COALESCE(m.newapi_account,''),COALESCE(m.method,''),m.rate_bps,COALESCE(m.revision,0),a.revision,a.enabled,
- CASE WHEN ? THEN COALESCE((SELECT group_concat(login_norm,'、') FROM (SELECT login_norm FROM ref_principal WHERE agency_id=a.id ORDER BY id)),'') ELSE '' END
+ CASE WHEN ? THEN COALESCE((SELECT group_concat(login_norm,'、') FROM (SELECT login_norm FROM ref_principal WHERE agency_id=a.id ORDER BY id)),'') ELSE '' END,
+ CASE WHEN ? THEN `+loginStateSQL+` ELSE '' END
  FROM ref_agency a LEFT JOIN ref_management_agency m ON m.agency_id=a.id AND m.site_id=? AND m.source_epoch=?
  WHERE (m.owner_staff_id=? OR EXISTS(SELECT 1 FROM ref_scope_agency s WHERE s.scope_ref=? AND s.agency_id=a.id))
- ORDER BY a.enabled DESC,COALESCE(m.name,a.name),a.id LIMIT 501`, out.CanGrant, a.site, a.epoch, row.PrincipalID, row.ScopeRef)
+ ORDER BY a.enabled DESC,COALESCE(m.name,a.name),a.id LIMIT 501`, out.CanGrant, out.CanGrant, a.site, a.epoch, row.PrincipalID, row.ScopeRef)
 		if e != nil {
 			return e
 		}
 		for rows.Next() {
 			var v ManagementAgency
 			var b sql.NullInt64
-			if e = rows.Scan(&v.ID, &v.Name, &v.Account, &v.Method, &b, &v.Revision, &v.AgencyRevision, &v.Enabled, &v.Logins); e != nil {
+			if e = rows.Scan(&v.ID, &v.Name, &v.Account, &v.Method, &b, &v.Revision, &v.AgencyRevision, &v.Enabled, &v.Logins, &v.LoginState); e != nil {
 				break
 			}
+			v.LoginState = loginState(v.LoginState)
 			if b.Valid {
 				v.RateBPS = &b.Int64
 			}
@@ -214,7 +219,7 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		}
 		in.Login, need = login, ident.Manage|ident.Grant
 	}
-	return a.s.executeChecked(ctx, adminCommand(p, "management.agency", in.Key, "Monitor代理商配置", in), false, func(c *sql.Conn) error {
+	return a.s.executeChecked(ctx, adminCommand(p, agencySave, in.Key, "Monitor代理商配置", in), false, func(c *sql.Conn) error {
 		row, e := a.managementStaff(ctx, c, token, p, need)
 		if e != nil {
 			return e
@@ -246,6 +251,15 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		}
 		if revision != in.ExpectedRevision {
 			return "", ErrConflict
+		}
+		if in.Login != "" { // Another manager may have opened or changed the login meanwhile.
+			var state string
+			if e = c.QueryRowContext(ctx, "SELECT "+loginStateSQL+" FROM ref_agency a WHERE a.id=?", id).Scan(&state); e != nil {
+				return "", e
+			}
+			if loginState(state) != in.ExpectedLoginState {
+				return "", ErrConflict
+			}
 		}
 		if owner == "" {
 			owner = p.Principal()
@@ -289,9 +303,19 @@ func (a *ContractTerms) managementNameFree(ctx context.Context, c *sql.Conn, id,
 	return rows.Err()
 }
 
+// Every login of agency a, with the revision that each change of it raises.
+const loginStateSQL = "COALESCE((SELECT group_concat(id||':'||credential_revision,',') FROM (SELECT id,credential_revision FROM ref_principal WHERE agency_id=a.id ORDER BY id)),'')"
+
+func loginState(accounts string) string {
+	if accounts == "" {
+		return ""
+	}
+	return digest(accounts)
+}
+
 // saveAgencyLogin opens the agency's first login, or changes its only one. A new
 // login name or password ends the open Finance sessions; the partner's own
-// password is kept. The caller's agency revision check orders manager edits.
+// password is kept. The caller has checked that no login changed meanwhile.
 func saveAgencyLogin(ctx context.Context, c *sql.Conn, agency, login, original string) error {
 	var n int
 	var id string
@@ -359,7 +383,10 @@ func (a *ContractTerms) SetManagementAgencyEnabled(ctx context.Context, token st
 	})
 }
 
-const agencyEnable, agencyDisable = "management.agency.enable", "management.agency.disable"
+const (
+	agencySave, associationSave = "management.agency", "management.association"
+	agencyEnable, agencyDisable = "management.agency.enable", "management.agency.disable"
+)
 
 func (a *ContractTerms) managementChange(ctx context.Context, c *sql.Conn, p ident.Proof, kind, resource string, v any) error {
 	id, e := newID()
@@ -377,7 +404,7 @@ func (a *ContractTerms) SaveManagementAssociation(ctx context.Context, token str
 	if in.GroupID <= 0 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 || !managementText(in.DirectoryEpoch, 80, false) || !validDigest(in.SnapshotDigest) || in.AgencyID != "" && !validID(in.AgencyID) {
 		return Outcome{}, ErrInvalid
 	}
-	return a.s.executeChecked(ctx, adminCommand(p, "management.association", in.Key, "Monitor客户关联代理商", in), false, func(c *sql.Conn) error {
+	return a.s.executeChecked(ctx, adminCommand(p, associationSave, in.Key, "Monitor客户关联代理商", in), false, func(c *sql.Conn) error {
 		row, e := a.managementStaff(ctx, c, token, p, ident.Manage)
 		if e != nil {
 			return e

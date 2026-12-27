@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,20 @@ func (f *partnerFixture) record(t *testing.T, password string) string {
 func (f *partnerFixture) save(t *testing.T, key, name, login string) (Outcome, error) {
 	t.Helper()
 	return f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, Name: name, Method: "profit", RateBPS: 2500, Login: login, OriginalRecord: f.record(t, originalPassword)})
+}
+func (f *partnerFixture) loginState(t *testing.T, agency string) string {
+	t.Helper()
+	list, e := f.contracts.ManagementCatalog(bg, f.tokens[101].Token, f.proof(t, 101, ident.Read))
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range list.Agencies {
+		if v.ID == agency {
+			return v.LoginState
+		}
+	}
+	t.Fatal("agency is not listed")
+	return ""
 }
 func (f *partnerFixture) account(t *testing.T) AccountSummary {
 	t.Helper()
@@ -210,7 +225,7 @@ func TestStoppedAgencyKeepsHistoryAndGetsNothingNew(t *testing.T) {
 	f.link(t, f.agencyID, 11, 0)
 	old, late := previousMonth(2), previousMonth(1)
 	f.close(t, old, 1, knownRows)
-	if e := f.generate(t, f.agencyID, old, customerOf(11, "甲公司")); e != nil {
+	if _, e := f.recalculate(t, 101, f.agencyID, old, "old", 0, customerOf(11, "甲公司")); e != nil {
 		t.Fatal(e)
 	}
 	session := f.login(t, originalPassword, true)
@@ -236,7 +251,6 @@ func TestStoppedAgencyKeepsHistoryAndGetsNothingNew(t *testing.T) {
 	if e != nil || len(c.Groups) != 1 || c.Groups[0].AgencyID != f.agencyID {
 		t.Fatal("customer link lost", c.Groups, e)
 	}
-	time.Sleep(1100 * time.Millisecond) // Audit times have whole seconds.
 	if e = f.enable(t, "start", true); e != nil {
 		t.Fatal(e)
 	}
@@ -320,7 +334,7 @@ func TestAgencyEditRenamesLoginWithoutDuplicates(t *testing.T) {
 	revision := int64(1)
 	edit := func(key, name, login, password string) error {
 		t.Helper()
-		in := ManagementAgencySave{Key: key, AgencyID: f.agencyID, Name: name, Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login}
+		in := ManagementAgencySave{Key: key, AgencyID: f.agencyID, Name: name, Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login, ExpectedLoginState: f.loginState(t, f.agencyID)}
 		if password != "" {
 			in.OriginalRecord = f.record(t, password)
 		}
@@ -398,7 +412,7 @@ func TestAgencyEditOpensFirstLoginAndRefusesUnclearOnes(t *testing.T) {
 	f := partnerFixtureFor(t)
 	out := managementSave(t, f.contractFixture, ManagementAgencySave{Key: "plain", Name: strings.Repeat("长", 128), Method: "profit", RateBPS: 2500})
 	edit := func(key, record string, revision int64, login string) error {
-		_, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, AgencyID: out.Resource, Name: "代理丁", Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login, OriginalRecord: record})
+		_, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, AgencyID: out.Resource, Name: "代理丁", Method: "profit", RateBPS: 2500, ExpectedRevision: revision, Login: login, ExpectedLoginState: f.loginState(t, out.Resource), OriginalRecord: record})
 		return e
 	}
 	if e := edit("no-password", "", 1, "partner-first"); !errors.Is(e, ErrInvalid) {
@@ -411,7 +425,7 @@ func TestAgencyEditOpensFirstLoginAndRefusesUnclearOnes(t *testing.T) {
 	if _, e := f.accounts.Login(bg, "partner-first", originalPassword); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := f.accounts.Create(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountCreate{Key: "extra", Reason: "second", AgencyID: out.Resource, Login: "partner-extra", ExpectedAgencyRevision: 1, OriginalRecord: record}); e != nil {
+	if _, e := f.accounts.Create(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountCreate{Key: "extra", Reason: "second", AgencyID: out.Resource, Login: "partner-extra", ExpectedAgencyRevision: 1, RecipientProof: "电话核对"}); e != nil {
 		t.Fatal(e)
 	}
 	if e := edit("unclear", "", 2, "partner-other"); !errors.Is(e, ErrInvalid) {
@@ -438,5 +452,87 @@ func TestCloseAdoptedInTheSecondOfResumingStaysManual(t *testing.T) {
 	}
 	if work, e := f.contracts.EarningsPending(bg); e != nil || len(work) != 0 {
 		t.Fatal("a close from the stopped period was generated", work, e)
+	}
+}
+
+// A form that was open before someone else opened or changed the login must not
+// take that login over. The list shows only managers with the account right.
+func TestStaleFormNeverChangesTheLogin(t *testing.T) {
+	f := partnerFixtureFor(t)
+	record := f.record(t, "synthetic-draft-password")
+	save := func(key, agency, state string) error {
+		_, e := f.contracts.SaveManagementAgency(bg, f.tokens[101].Token, f.proof(t, 101, ident.Manage|ident.Grant), ManagementAgencySave{Key: key, AgencyID: agency, Name: "改名", Method: "revenue", RateBPS: 100, ExpectedRevision: 1, Login: "draft-user", ExpectedLoginState: state, OriginalRecord: record})
+		return e
+	}
+	// The same first login, opened by two managers.
+	plain := managementSave(t, f.contractFixture, ManagementAgencySave{Key: "plain", Name: "代理乙", Method: "profit", RateBPS: 2500}).Resource
+	before := f.loginState(t, plain)
+	open := func(key, login string) error {
+		_, e := f.accounts.Create(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountCreate{Key: key, Reason: "开通", AgencyID: plain, Login: login, ExpectedAgencyRevision: 1, OriginalRecord: f.record(t, originalPassword)})
+		return e
+	}
+	if e := open("open", "actual-user"); e != nil {
+		t.Fatal(e)
+	}
+	if e := open("open-again", "second-user"); !errors.Is(e, ErrConflict) {
+		t.Fatal("a second first login was opened", e)
+	}
+	if e := save("stale-open", plain, before); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	if _, e := f.accounts.Login(bg, "actual-user", originalPassword); e != nil {
+		t.Fatal("stale form changed the login", e)
+	}
+	// A password changed in the details, or by the partner.
+	before = f.loginState(t, f.agencyID)
+	account := f.account(t)
+	if _, e := f.accounts.SetPassword(bg, f.tokens[101].Token, f.proof(t, 101, ident.Grant), AccountPassword{Key: "reset", Reason: "修改", PrincipalID: account.ID, ExpectedCredentialRevision: account.CredentialRevision, OriginalRecord: f.record(t, ownPassword)}); e != nil {
+		t.Fatal(e)
+	}
+	if e := save("stale-password", f.agencyID, before); !errors.Is(e, ErrConflict) {
+		t.Fatal(e)
+	}
+	f.login(t, ownPassword, true)
+	list, e := f.contracts.ManagementCatalog(bg, f.tokens[101].Token, f.proof(t, 101, ident.Read))
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range list.Agencies {
+		if v.Name == "改名" || v.Method == "revenue" {
+			t.Fatal("refused form saved its other fields", v)
+		}
+	}
+	if e = save("fresh", f.agencyID, f.loginState(t, f.agencyID)); e != nil {
+		t.Fatal(e)
+	}
+}
+
+// Work that was picked up before the agency was stopped and resumed is refused
+// by the write itself, not only left out of the next list.
+func TestQueuedFirstResultIsRefusedAfterStop(t *testing.T) {
+	f, m := partnerFixtureFor(t), previousMonth(1)
+	f.link(t, f.agencyID, 11, 0)
+	f.close(t, m, 1, knownRows)
+	work, e := f.contracts.EarningsPending(bg)
+	if e != nil || len(work) != 1 {
+		t.Fatal(work, e)
+	}
+	plan, e := f.contracts.FirstEarningsPlan(bg, f.agencyID, m)
+	if e != nil {
+		t.Fatal(e)
+	}
+	queued := func() error {
+		return f.contracts.GenerateEarnings(bg, m, plan, []EarningsCustomer{customerOf(11, "A")})
+	}
+	for _, on := range []bool{false, true} {
+		if e = f.enable(t, strconv.FormatBool(on), on); e != nil {
+			t.Fatal(e)
+		}
+		if e = queued(); !errors.Is(e, ErrEarningsUnready) {
+			t.Fatal(on, e)
+		}
+	}
+	if v := f.detail(t, f.agencyID, m); v.State != "not_generated" {
+		t.Fatal(v.State)
 	}
 }

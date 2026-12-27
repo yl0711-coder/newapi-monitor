@@ -78,9 +78,9 @@ func (f *earningsFixture) link(t *testing.T, agency string, group, revision int6
 }
 func (f *earningsFixture) generate(t *testing.T, agency, month string, customers ...EarningsCustomer) error {
 	t.Helper()
-	plan, e := f.contracts.EarningsPlan(bg, agency)
+	plan, e := f.contracts.FirstEarningsPlan(bg, agency, month)
 	if e != nil {
-		t.Fatal(e)
+		return e
 	}
 	return f.contracts.GenerateEarnings(bg, month, plan, customers)
 }
@@ -177,7 +177,7 @@ func TestEarningsMoneyUnknownLossAndIdleCustomer(t *testing.T) {
 	}
 	other := f.agency(t, "two", "revenue", 800)
 	f.link(t, other, 12, 1) // Moved after the month was already counted.
-	if e := f.generate(t, other, month, customerOf(12, "乙")); !errors.Is(e, ErrEarningsOverlap) {
+	if _, e := f.recalculate(t, 101, other, month, "overlap", 0, customerOf(12, "乙")); !errors.Is(e, ErrEarningsOverlap) {
 		t.Fatal("one customer counted for two agencies", e)
 	}
 	if count(t, f.s, "ref_earnings_head") != 1 || count(t, f.s, "ref_earnings_edition") != 1 {
@@ -202,8 +202,8 @@ func TestEarningsRevenueShareWithoutCostAndNetRefund(t *testing.T) {
 // Both count, as in Recon's totals; the undecided share is never a number.
 func TestSubscriptionCustomerMatchesReconAndShareWaits(t *testing.T) {
 	f, month := earningsFixtureFor(t, "synthetic"), previousMonth(1)
-	f.close(t, month, 1, knownRows+planRows+companyRows)
 	agency := f.agency(t, "one", "profit", 2500, 15, 11)
+	f.close(t, month, 1, knownRows+planRows+companyRows)
 	if e := f.generate(t, agency, month, customerOf(15, "套餐"), customerOf(11, "普通")); e != nil {
 		t.Fatal(e)
 	}
@@ -487,23 +487,47 @@ func TestColleagueCanTakeOverUnlinkedCustomer(t *testing.T) {
 	}
 }
 
-// The first generation can be retried after the close was adopted. Customers
-// attached in between are not added silently; a manager can still add them.
-func TestFirstResultLeavesOutCustomersLinkedAfterClose(t *testing.T) {
+// Edits made after the close was adopted, even within the same second, do not
+// reach the automatic first result; edits made just before it do. A manager can
+// still apply the current settings by recalculating.
+func TestFirstResultUsesSettingsFromAdoption(t *testing.T) {
 	f, m := earningsFixtureFor(t, "synthetic"), previousMonth(1)
-	a := f.agency(t, "early", "profit", 2500, 11)
-	f.close(t, m, 1, knownRows+strings.ReplaceAll(unknownRows, "0.000000,unknown,usage,no_rates", "50.000000,agreed_allocation,usage,"))
-	f.contracts.now = func() time.Time { return time.Now().Add(time.Minute) }
-	f.link(t, a, 12, 0)
-	f.contracts.now = time.Now
-	p, e := f.contracts.EarningsPlan(bg, a)
-	if e != nil || len(p.Groups) != 2 {
-		t.Fatal(p, e)
+	now := time.Now()
+	f.s.now = func() time.Time { return now }
+	f.contracts.now = f.s.now
+	a, b := f.agency(t, "early", "profit", 2500, 11), f.agency(t, "other", "profit", 1000)
+	edit := func(key string, rate, revision int64) {
+		managementSave(t, f.contractFixture, ManagementAgencySave{Key: key, AgencyID: a, Name: "代理early", Method: "profit", RateBPS: rate, ExpectedRevision: revision})
 	}
-	if e = f.contracts.GenerateEarnings(bg, m, p, []EarningsCustomer{customerOf(11, "Org"), customerOf(12, "Late")}); e != nil {
+	edit("just-before", 2000, 1)
+	f.close(t, m, 1, knownRows+lossRows+strings.ReplaceAll(unknownRows, "0.000000,unknown,usage,no_rates", "50.000000,agreed_allocation,usage,"))
+	edit("just-after", 9000, 2)
+	f.link(t, a, 12, 0) // Late customer.
+	f.link(t, b, 11, 1) // Moved away before the first result was written.
+	work, e := f.contracts.EarningsPending(bg)
+	if e != nil || len(work) != 1 || work[0].AgencyID != a || !work[0].First {
+		t.Fatal(work, e)
+	}
+	plan, e := f.contracts.FirstEarningsPlan(bg, a, m)
+	if e != nil || len(plan.Groups) != 1 || plan.Groups[0].GroupID != 11 || plan.RateBPS != 2000 {
+		t.Fatal(plan, e)
+	}
+	if e = f.contracts.GenerateEarnings(bg, m, plan, []EarningsCustomer{customerOf(11, "Org"), customerOf(12, "Late")}); !errors.Is(e, ErrInvalid) {
+		t.Fatal("late customer accepted", e)
+	}
+	if e = f.contracts.GenerateEarnings(bg, m, plan, []EarningsCustomer{customerOf(11, "Org")}); e != nil {
 		t.Fatal(e)
 	}
-	if v := f.detail(t, a, m); v.Customers != 1 || v.Items[0].GroupID != 11 {
-		t.Fatal("late customer counted", v)
+	if v := f.detail(t, a, m); v.Customers != 1 || v.EstimateFen != "3600" || v.RateBPS != 2000 {
+		t.Fatal(v)
+	}
+	if work, e = f.contracts.EarningsPending(bg); e != nil || len(work) != 0 {
+		t.Fatal("the new agency silently received a finalized month", work, e)
+	}
+	if _, e = f.recalculate(t, 101, a, m, "manual", 1, customerOf(12, "Late")); e != nil {
+		t.Fatal(e)
+	}
+	if v := f.detail(t, a, m); v.Customers != 1 || v.Items[0].GroupID != 12 || v.RateBPS != 9000 {
+		t.Fatal(v)
 	}
 }

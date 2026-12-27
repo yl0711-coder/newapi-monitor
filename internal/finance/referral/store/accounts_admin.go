@@ -167,6 +167,15 @@ func (a *AgentAccounts) Create(ctx context.Context, staffToken string, proof ide
 		if rev != in.ExpectedAgencyRevision {
 			return "", ErrConflict
 		}
+		if in.OriginalRecord != "" { // The page offers this only for an agency's first login.
+			var n int
+			if e = c.QueryRowContext(ctx, "SELECT count(*) FROM ref_principal WHERE agency_id=?", in.AgencyID).Scan(&n); e != nil {
+				return "", e
+			}
+			if n != 0 {
+				return "", ErrConflict
+			}
+		}
 		id, e := insertPrincipal(ctx, c, in.AgencyID, login, in.OriginalRecord)
 		if e != nil || in.OriginalRecord != "" {
 			return id, e
