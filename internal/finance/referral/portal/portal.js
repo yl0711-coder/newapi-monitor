@@ -2,7 +2,7 @@
 (() => {
  const el=id=>document.getElementById(id),state=el('state');
  const earningsOnly=document.body?.dataset?.earningsOnly==='true';
- const messages={AUTH_REQUIRED:'请登录',DENIED:'授权已变化，请重新登录',NOT_FOUND:'当前版本已失效或不可访问，请重新选择月份',INVALID:'请检查输入',RETRY_LATER:'尝试过于频繁，请稍后重试',OUTCOME_UNKNOWN:'操作结果待确认，请勿重复提交；请联系管理员核查',UNAVAILABLE:'服务暂不可用，请稍后重试'};
+ const messages={AUTH_REQUIRED:'请登录',DENIED:'授权已变化，请重新登录',PASSWORD_WRONG:'当前密码不正确，请重新输入。您仍在登录状态，密码没有修改。',NOT_FOUND:'当前版本已失效或不可访问，请重新选择月份',INVALID:'请检查输入',RETRY_LATER:'尝试过于频繁，请稍后重试',OUTCOME_UNKNOWN:'操作结果待确认，请勿重复提交；请联系管理员核查',UNAVAILABLE:'服务暂不可用，请稍后重试'};
  let active=true,busy=false,generation=0,page=null,purpose='';
  const forms=earningsOnly?['login','password']:['login','activate','password'];
  const purposes=earningsOnly?['earnings']:['roster','usage','earnings','daily'];
@@ -12,25 +12,28 @@
   let total=0n,pending=0;for(const item of items){if(item.estimate_fen===undefined)pending++;else total+=BigInt(item.estimate_fen);}
   const abs=total<0n?-total:total;
   el('earnings-total').textContent=!items.length?'—':pending===items.length?'待确认':(total<0n?'-¥':'¥')+(abs/100n).toLocaleString('en-US')+'.'+String(abs%100n).padStart(2,'0');
-  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无数据':'')+(items.some(item=>item.basis==='current-calculation')?' · 本月未定稿，金额会变化，以定稿为准':'');
+  el('earnings-total-note').textContent=el('month').value+' · 人民币'+(pending&&pending===items.length?' · '+pending+' 家客户待确认':pending?' · 另有 '+pending+' 家客户待确认，未计入合计':!items.length?' · 暂无数据':'')+(items.some(item=>item.basis==='current-calculation')?' · 本月未定稿，金额会变化，以定稿为准':'');
   el('earnings-customer-count').textContent=items.length+' 家客户';el('earnings-summary').hidden=false;
  }
  function controls(){
-  for(const id of ['month','more','logout'])el(id).disabled=busy||!active;
+  for(const id of ['month','more','logout','retry'])if(el(id))el(id).disabled=busy||!active;
   for(const kind of purposes){const button=el('show-'+kind);button.disabled=busy||!active||!el('month').value;button.setAttribute('aria-pressed',String(purpose===kind));}
   for(const name of forms)el(name).querySelector('button').disabled=busy||!active;
  }
  async function send(path,data){
-  const csrf=document.cookie.split('; ').find(x=>x.startsWith('__Host-finance-csrf='))?.split('=')[1]||'';
+  const read=()=>document.cookie.split('; ').find(x=>x.startsWith('__Host-finance-csrf='))?.split('=')[1]||'';
+  // The page token expires while a sign-in page stays open; the page renews it.
+  let csrf=read();if(data&&!csrf){await fetch('/',{credentials:'same-origin',cache:'no-store'});csrf=read();}
   const response=await fetch('/api/partner/v1'+path,{method:data?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{},body:data?JSON.stringify(data):undefined});
-  const value=await response.json();if(!response.ok)throw Object.assign(Error(messages[value.code]||'服务暂不可用'),{status:response.status});return value;
+  const value=await response.json();if(!response.ok)throw Object.assign(Error(messages[value.code]||'服务暂不可用'),{status:response.status,code:value.code});return value;
  }
  function fail(e){wipe();purpose='';state.textContent=e.message;if(e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;el('month').replaceChildren();}}
+ const unavailable=text=>{(el('unavailable-note')||el('unavailable')).textContent=text;el('unavailable').hidden=false;el('business').hidden=true;};
  function money(value,scale=1000000n){
   if(typeof value!=='string'||!/^(-?(0|[1-9][0-9]*))$/.test(value)||value==='-0')throw Error('金额待核对');
   const n=BigInt(value);if(n<-9223372036854775808n||n>9223372036854775807n)throw Error('金额待核对');
   const abs=n<0n?-n:n,cents=(abs*100n+scale/2n)/scale;
-  return (n<0n&&cents!==0n?'-¥':'¥')+(cents/100n)+'.'+(cents%100n).toString().padStart(2,'0');
+  return (n<0n&&cents!==0n?'-¥':'¥')+(cents/100n).toLocaleString('en-US')+'.'+(cents%100n).toString().padStart(2,'0');
  }
  // The summary states amounts only. A null cost means "not confirmed yet".
  function monthly(item,card){
@@ -110,34 +113,41 @@
      data=await send('/me/earnings?'+new URLSearchParams({month:selected,limit:'100',view,cursor:data.next_cursor}));
      if(!active||current!==generation)return;
     }
-    page=data;render(items,'earnings');earningsSummary(items);el('more').hidden=true;state.textContent=items.length?'已更新。':'暂无可查看的数据。';return;
+    page=data;render(items,'earnings');earningsSummary(items);el('more').hidden=true;state.textContent=items.length?'数据已加载。':'暂无可查看的数据。';return;
    }
    page=data;render(data.items,kind);el('more').hidden=!data.next_cursor;
    state.textContent=data.items.length?'客户信息已加载。':'暂无可查看的数据。';
   }catch(e){if(active&&current===generation)fail(e);}finally{if(current===generation){busy=false;controls();}}
  }
- async function refresh(){
-  const current=++generation;let authenticated=false;purpose='';wipe();
+ // Refreshing also reads the month list again: a month can appear, or stop being
+ // available, while the page is open. The selected month is kept when possible.
+ async function refresh(wanted=''){
+  const current=++generation;let authenticated=false;purpose='';wipe();el('unavailable').hidden=true;
   try{
    await send('/me');if(!active||current!==generation)return;authenticated=true;
    el('signed-in').hidden=false;el('signed-out').hidden=true;state.textContent='已登录';el('month').replaceChildren();
-   let result;try{result=await send('/me/months');}catch(e){if(e.status===404){el('unavailable').hidden=false;el('business').hidden=true;return;}throw e;}
+   let result;try{result=await send('/me/months');}catch(e){if(e.status===404){unavailable('暂无可查看的账务数据，请稍后再查。');return;}throw e;}
    if(!active||current!==generation)return;
    for(const month of [...result.months].sort().reverse()){const option=document.createElement('option');option.value=month;option.textContent=month;el('month').append(option);}
-   el('business').hidden=!result.months.length;el('unavailable').hidden=result.months.length>0;
-   if(!result.months.length)el('unavailable').textContent='暂无可查看的账务数据。';
-   else if(earningsOnly){busy=false;await load(false,'earnings');}
+   el('business').hidden=!result.months.length;
+   if(!result.months.length)unavailable('暂无可查看的账务数据，请稍后再查。');
+   else if(earningsOnly){
+    const gone=wanted&&!result.months.includes(wanted);if(wanted&&!gone)el('month').value=wanted;
+    busy=false;await load(false,'earnings');
+    if(gone&&active&&page)state.textContent=wanted+' 暂时不能查看，已显示最新月份。';
+   }
    else state.textContent='选择月份，查看客户与收益。';
-  }catch(e){if(active&&current===generation){fail(e);if(!authenticated||e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;}else{el('business').hidden=true;el('unavailable').hidden=false;el('unavailable').textContent='数据服务暂不可用，请稍后重试。';}}}
+  }catch(e){if(active&&current===generation){fail(e);if(!authenticated||e.status===401||e.status===403){el('signed-in').hidden=true;el('signed-out').hidden=false;}else unavailable('数据服务暂不可用，请稍后重试。');}}
  }
  for(const name of forms){
   const form=el(name);
   form.addEventListener('submit',async event=>{
    event.preventDefault();if(busy||!active)return;
-   busy=true;generation++;wipe();controls();
+   const note=name==='password'&&el('password-note');if(note)note.textContent='';
+   busy=true;generation++;if(!note)wipe();controls();
    const data=Object.fromEntries(new FormData(form));form.reset();
    try{await send('/auth/'+name,data);if(!active)return;if(name==='login'){await refresh();}else if(name==='activate'){state.textContent='激活完成，请登录';}else{location.replace('/');}}
-   catch(e){if(active)fail(e);}finally{busy=false;controls();}
+   catch(e){if(active){if(note&&['PASSWORD_WRONG','INVALID','RETRY_LATER'].includes(e.code))note.textContent=e.message;else{fail(e);if(name==='login'&&e.code==='AUTH_REQUIRED')state.textContent='账号或密码不正确，请重新输入。';}}}finally{busy=false;controls();}
   });
  }
  el('logout').addEventListener('click',async()=>{
@@ -145,7 +155,9 @@
   try{await send('/auth/logout',{});if(active)location.replace('/');}catch(e){if(active)fail(e);}finally{busy=false;controls();}
  });
  el('month').addEventListener('change',()=>{generation++;busy=false;purpose='';wipe();if(earningsOnly){void load(false,'earnings');}else{controls();state.textContent='月份已变化，请选择要查询的内容。';}});
- for(const kind of purposes)el('show-'+kind).addEventListener('click',()=>load(false,kind));
+ const reload=()=>{if(busy||!active)return;busy=true;controls();void refresh(el('month').value).finally(()=>{busy=false;controls();});};
+ for(const kind of purposes)el('show-'+kind).addEventListener('click',()=>earningsOnly?reload():load(false,kind));
+ el('retry')?.addEventListener('click',reload);
  el('more').addEventListener('click',()=>load(true));
  window.addEventListener('pagehide',()=>{active=false;generation++;wipe();el('month').replaceChildren();el('signed-in').hidden=true;for(const name of forms)el(name).reset();controls();});
  window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});

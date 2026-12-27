@@ -21,7 +21,7 @@ const agency='a'.repeat(32),base={state:'shown',version:'1',close_sequence:'2',l
 const listOf=(earnings,extra={})=>({currency:'CNY',agencies:[{id:agency,name:'华东代理',enabled:true,logins:'partner-east',newapi_account:'',method:'profit',rate_bps:'2500',revision:'3',agency_revision:'4',earnings}],groups:[],customers:[{group_id:'11',directory_epoch:'d',agency_id:agency,name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000'}],directory_epoch:'d',can_manage:true,can_grant:true,automatic:{enabled:true,checked_at:'1798100000',problem:''},...extra});
 const detailOf=(earnings,extra={})=>({...earnings,problem:'',events:[{action:'earnings.recalculate',reason:'按当前比例和客户关联重新计算',at:'1798100000'}],items:[{group_id:'11',name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000',estimate_fen:'5000',cost_status:'confirmed'},{group_id:'12',name:'乙公司',revenue_micro:'200000000',cost_micro:null,profit_micro:null,estimate_fen:null,cost_status:'pending'}],...extra});
 const linked=listOf(base);linked.agencies.push({...linked.agencies[0],id:'c'.repeat(32),name:'另一代理',logins:''});linked.groups=[{group_id:'11',directory_epoch:'d',agency_id:agency,revision:'6'},{group_id:'18',directory_epoch:'d',agency_id:'c'.repeat(32),revision:'1'}];
-async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post=()=>({status:201,body:{resource_id:'x'}}),confirm=true}={}){
+async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),accounts=[],post=()=>({status:201,body:{resource_id:'x'}}),confirm=true}={}){
  const nodes=new Map(),calls=[],body=new Node('body');
  for(const id of html.matchAll(/ id="([^"]+)"([^>]*)/g)){const n=new Node();n.hidden=/ hidden/.test(id[2]);nodes.set(id[1],n);}
  const form=nodes.get('partner-form');form.elements={};for(const n of ['name','login','password','method','percent'])form.elements[n]=new Node('input');form.reset=()=>{for(const n of Object.values(form.elements))n.value='';};
@@ -33,6 +33,7 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
   if(opt.method==='POST')return reply(post(url,sent));
   if(url.includes('/earnings?'))return reply({status:200,body:{...(typeof detail==='function'?detail():detail),month}});
   if(url==='/usage/groups')return reply({status:200,body:{groups:[{id:11,name:'甲公司'},{id:17,name:'示例客户'},{id:18,name:'别家客户'}]}});
+  if(url.includes('/accounts?')&&accountsReply)return accountsReply(url,reply);
   if(url.includes('/accounts?'))return reply({status:200,body:{items:accounts}});
   return reply({status:200,body:{...(typeof list==='function'?list():list),month}});};
  const window={addEventListener(){},confirm:()=>confirm,monitorNavigate(){}};let uuid=0;
@@ -135,5 +136,27 @@ async function fixture({list=listOf(base),detail=detailOf(base),accounts=[],post
  const old=listOf(base);old.agencies[0].method='paid';f=await fixture({list:old});f.button('partner-rows','编辑').emit('click');assert.equal(f.form.elements.method.value,'');
  f.form.querySelectorAll=()=>[];await f.form.emit('submit');await flush();assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),/请选择分账方式/);
  f.form.elements.method.value='profit';await f.form.emit('submit');await flush();assert.equal(f.posts()[0].body.method,'profit');assert.equal(f.posts()[0].body.rate_bps,'2500');
+ // Opening another partner never leaves the previous partner's account buttons.
+ {const other='c'.repeat(32),two=listOf(base);two.agencies.push({...two.agencies[0],id:other,name:'另一代理',logins:'partner-west'});
+  const row={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,original_password:true,own_password:false,credential_revision:'2',last_login_at:'0'};let fail;
+  f=await fixture({list:two,accountsReply:(url,reply)=>url.includes(other)?new Promise(r=>fail=()=>r(reply({status:503,body:{error:'暂不可用'}}))):reply({status:200,body:{items:[row]}})});
+  await f.open();assert(f.button('partner-account-rows','停用账号'));f.el('partner-detail-done').emit('click');
+  f.el('partner-rows').walk().filter(n=>n.tag==='button'&&n.textContent==='详情')[1].emit('click');
+  assert.equal(f.text('partner-detail-title'),'另一代理');assert.equal(f.text('partner-account-rows'),'');await flush();assert.equal(f.text('partner-account-rows'),'');
+  fail();await flush();assert.equal(f.text('partner-account-rows'),'');assert.match(f.text('partner-account-note'),/登录账号读取失败/);assert.equal(f.posts().length,0);
+  f=await fixture({accounts:[row],confirm:false});await f.open();f.button('partner-account-rows','停用账号').emit('click');await flush();assert.equal(f.posts().length,0);}
+
+ // A generated month keeps its own rule and customers; a moved customer counts once.
+ {const other='c'.repeat(32),frozen={...base,customers:1,pending:0,revenue_micro:'100000000',cost_micro:'60000000',profit_micro:'40000000',estimate_fen:'1000'},moved=listOf(frozen);
+  moved.agencies[0]={...moved.agencies[0],method:'revenue',rate_bps:'100'};moved.agencies.push({...moved.agencies[0],id:other,name:'另一代理',earnings:{state:'not_generated',version:'0',customers:0,pending:0}});
+  moved.customers=[{group_id:'11',directory_epoch:'d',agency_id:other,name:'甲公司',revenue_micro:'100000000',cost_micro:'60000000',profit_micro:'40000000',counted_elsewhere:true}];
+  f=await fixture({list:moved,detail:{...detailOf(moved.agencies[1].earnings),items:[],version:'0',latest_sequence:'2'}});
+  assert.equal(f.text('partner-income'),'¥100.00');assert.match(f.text('partner-rows'),/收入分账 1%本月按 毛利分账 25%0 家本月计 1 家¥100\.00/);
+  f.el('partner-rows').walk().filter(n=>n.tag==='button'&&n.textContent==='详情')[1].emit('click');await flush();assert.match(f.text('partner-detail-rows'),/甲公司（本月已计入其他代理商）—————/);}
+
+ // A deleted group is named as such and can be removed.
+ {const gone=listOf(base,{customers:[]});gone.groups=[{group_id:'11',directory_epoch:'d',agency_id:agency,revision:'6'}];
+  f=await fixture({list:gone});await f.open();assert.match(f.text('partner-link-rows'),/分组 #11（分组已删除）移除/);f.button('partner-link-rows','移除').emit('click');await flush();
+  assert.deepEqual({...f.posts()[0].body},{group_id:'11',agency_id:'',expected_revision:'6'});}
  console.log(JSON.stringify({ok:true}));
 })().catch(e=>{console.error(e);process.exitCode=1;});

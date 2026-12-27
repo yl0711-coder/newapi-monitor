@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"errors"
+	"fmt"
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
 	"math"
 	"time"
@@ -215,6 +216,10 @@ func sessionCredential(ctx context.Context, q queryer, token, csrf string) (iden
 	return row, nil
 }
 
+// ErrWrongPassword means that only the typed current password was wrong. The
+// session stays valid, unlike other unauthenticated results.
+var ErrWrongPassword = fmt.Errorf("%w: current password", ident.ErrUnauthenticated)
+
 // ChangePassword sets the partner's own password. The original one set in
 // Monitor is not touched and keeps working.
 func (a *AgentAccounts) ChangePassword(ctx context.Context, token, csrf, oldPassword, newPassword string) error {
@@ -238,7 +243,9 @@ func (a *AgentAccounts) ChangePassword(ctx context.Context, token, csrf, oldPass
 	if e != nil {
 		return e
 	}
-	if _, e = a.matchPassword(ctx, before, oldPassword); e != nil {
+	if _, e = a.matchPassword(ctx, before, oldPassword); errors.Is(e, ident.ErrUnauthenticated) {
+		return ErrWrongPassword
+	} else if e != nil {
 		return e
 	}
 	record, e := a.hash(ctx, newPassword)

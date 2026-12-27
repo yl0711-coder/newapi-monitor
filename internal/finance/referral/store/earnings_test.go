@@ -486,3 +486,24 @@ func TestColleagueCanTakeOverUnlinkedCustomer(t *testing.T) {
 		t.Fatal("outsider sees the customer", got.Groups, e)
 	}
 }
+
+// The first generation can be retried after the close was adopted. Customers
+// attached in between are not added silently; a manager can still add them.
+func TestFirstResultLeavesOutCustomersLinkedAfterClose(t *testing.T) {
+	f, m := earningsFixtureFor(t, "synthetic"), previousMonth(1)
+	a := f.agency(t, "early", "profit", 2500, 11)
+	f.close(t, m, 1, knownRows+strings.ReplaceAll(unknownRows, "0.000000,unknown,usage,no_rates", "50.000000,agreed_allocation,usage,"))
+	f.contracts.now = func() time.Time { return time.Now().Add(time.Minute) }
+	f.link(t, a, 12, 0)
+	f.contracts.now = time.Now
+	p, e := f.contracts.EarningsPlan(bg, a)
+	if e != nil || len(p.Groups) != 2 {
+		t.Fatal(p, e)
+	}
+	if e = f.contracts.GenerateEarnings(bg, m, p, []EarningsCustomer{customerOf(11, "Org"), customerOf(12, "Late")}); e != nil {
+		t.Fatal(e)
+	}
+	if v := f.detail(t, a, m); v.Customers != 1 || v.Items[0].GroupID != 11 {
+		t.Fatal("late customer counted", v)
+	}
+}

@@ -25,6 +25,8 @@ func portalError(e error) error {
 	switch {
 	case e == nil:
 		return nil
+	case errors.Is(e, store.ErrWrongPassword):
+		return portal.ErrWrongPassword
 	case errors.Is(e, ident.ErrUnauthenticated):
 		return portal.ErrUnauthenticated
 	case errors.Is(e, ident.ErrForbidden):

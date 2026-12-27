@@ -245,3 +245,34 @@ func TestLoginLimitsCountFailuresPerRealAddress(t *testing.T) {
 		t.Fatal("distributed guessing is unbounded")
 	}
 }
+
+// A mistyped current password must not look like a sign-out: the session stays,
+// while a refused session is cleared so that the browser can sign in again.
+func TestWebPasswordMistakeKeepsSession(t *testing.T) {
+	session := func(r *http.Request) { r.AddCookie(&http.Cookie{Name: SessionCookie, Value: sampleToken}) }
+	body := `{"old_password":"old","new_password":"new"}`
+	h, f := webFixture(t)
+	f.err = ErrWrongPassword
+	w := webRequest(h, "POST", Prefix+"/auth/password", body, session)
+	if w.Code != 400 || len(w.Result().Cookies()) != 0 || !strings.Contains(w.Body.String(), "PASSWORD_WRONG") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	for _, e := range []error{ErrUnauthenticated, ErrForbidden} {
+		h, f = webFixture(t)
+		f.err = e
+		w = webRequest(h, "POST", Prefix+"/auth/password", body, session)
+		cookies := w.Result().Cookies()
+		if len(cookies) != 3 || cookies[0].Name != SessionCookie || cookies[0].MaxAge != -1 || !token(cookies[2].Value) {
+			t.Fatal("refused session traps the browser", w.Code, cookies)
+		}
+	}
+	// Guessing the current password still counts against the limit.
+	h, f = webFixture(t)
+	f.err = ErrWrongPassword
+	for i := 0; i < 20; i++ {
+		webRequest(h, "POST", Prefix+"/auth/password", body, session)
+	}
+	if w = webRequest(h, "POST", Prefix+"/auth/password", body, session); w.Code != 429 {
+		t.Fatal("password guessing is unlimited", w.Code)
+	}
+}

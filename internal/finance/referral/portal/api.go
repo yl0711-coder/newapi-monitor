@@ -19,6 +19,7 @@ var (
 	ErrInvalid         = errors.New("invalid portal request")
 	ErrUnauthenticated = errors.New("portal authentication required")
 	ErrForbidden       = errors.New("portal action denied")
+	ErrWrongPassword   = errors.New("portal current password rejected")
 	ErrBusy            = errors.New("portal rate limit")
 	ErrUnavailable     = errors.New("portal core unavailable")
 	ErrUncertain       = errors.New("portal operation outcome unknown")
@@ -147,6 +148,8 @@ func statusError(e error) (int, string) {
 		return http.StatusBadRequest, "INVALID"
 	case errors.Is(e, ErrUnauthenticated):
 		return http.StatusUnauthorized, "AUTH_REQUIRED"
+	case errors.Is(e, ErrWrongPassword):
+		return http.StatusBadRequest, "PASSWORD_WRONG"
 	case errors.Is(e, ErrForbidden):
 		return http.StatusForbidden, "DENIED"
 	case errors.Is(e, ErrNotFound):

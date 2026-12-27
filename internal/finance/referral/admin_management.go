@@ -17,6 +17,7 @@ type ManagementCustomer struct {
 	AgencyID, DirectoryEpoch, Name       string
 	Revision                             int64
 	RevenueMicro, CostMicro, ProfitMicro *int64
+	CountedElsewhere                     bool // The month is already in another agency's result.
 }
 type ManagementReport struct {
 	Catalog        store.ManagementCatalog
@@ -70,6 +71,15 @@ func (r *Runtime) SetManagementAgencyEnabled(ctx context.Context, token, monitor
 	return out, hideAccountObject(e)
 }
 func (r *Runtime) managementSnapshot(ctx context.Context, group int64) (source.DirectorySnapshot, string, error) {
+	s, d, e := r.anySnapshot(ctx, group)
+	if e == nil && s.Deleted {
+		return source.DirectorySnapshot{}, "", store.ErrNotFound
+	}
+	return s, d, e
+}
+
+// anySnapshot also returns the marker of a deleted customer group.
+func (r *Runtime) anySnapshot(ctx context.Context, group int64) (source.DirectorySnapshot, string, error) {
 	if r.directory == nil {
 		return source.DirectorySnapshot{}, "", ident.ErrBackendUnavailable
 	}
@@ -81,9 +91,6 @@ func (r *Runtime) managementSnapshot(ctx context.Context, group int64) (source.D
 	if e != nil || s.GroupID != group || s.SiteID != r.site || s.SourceEpoch != r.epoch || (r.directoryEpoch != "" && s.DirectoryEpoch != r.directoryEpoch) {
 		return source.DirectorySnapshot{}, "", ident.ErrBackendUnavailable
 	}
-	if s.Deleted {
-		return source.DirectorySnapshot{}, "", store.ErrNotFound
-	}
 	return s, d, nil
 }
 func (r *Runtime) SaveManagementAssociation(ctx context.Context, token, monitor, csrf string, in store.ManagementAssociationSave) (store.Outcome, error) {
@@ -91,7 +98,11 @@ func (r *Runtime) SaveManagementAssociation(ctx context.Context, token, monitor,
 	if e != nil {
 		return store.Outcome{}, e
 	}
-	s, d, e := r.managementSnapshot(ctx, in.GroupID)
+	// A deleted group can still be removed from its agency, never attached.
+	s, d, e := r.anySnapshot(ctx, in.GroupID)
+	if e == nil && s.Deleted && in.AgencyID != "" {
+		e = store.ErrNotFound
+	}
 	if e != nil {
 		return store.Outcome{}, e
 	}
@@ -272,8 +283,12 @@ func (r *Runtime) ManagementReport(ctx context.Context, token, monitor, month st
 	if p, e = r.CheckStaff(ctx, token, monitor, ident.Read); e != nil {
 		return ManagementReport{}, e
 	}
-	if out.Earnings, e = r.contracts.EarningsOverview(ctx, token, p, month, agencies); e != nil {
+	var counted store.EarningsCounted
+	if out.Earnings, counted, e = r.contracts.EarningsOverview(ctx, token, p, month, agencies); e != nil {
 		return ManagementReport{}, hideAccountObject(e)
+	}
+	for i, v := range out.Customers {
+		out.Customers[i].CountedElsewhere = counted.Elsewhere(v.DirectoryEpoch, v.GroupID, v.AgencyID)
 	}
 	out.Status = r.EarningsStatus()
 	return out, nil

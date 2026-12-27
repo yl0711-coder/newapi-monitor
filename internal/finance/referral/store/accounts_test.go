@@ -296,7 +296,7 @@ func TestAccountPasswordChangeAndLogout(t *testing.T) {
 	if e := f.accounts.ChangePassword(bg, old.Token, strings.Repeat("0", 64), fixturePassword, fixtureNewPassword); !errors.Is(e, ident.ErrForbidden) {
 		t.Fatal("csrf bypass", e)
 	}
-	if e := f.accounts.ChangePassword(bg, old.Token, old.CSRF, "incorrect-password", fixtureNewPassword); !errors.Is(e, ident.ErrUnauthenticated) {
+	if e := f.accounts.ChangePassword(bg, old.Token, old.CSRF, "incorrect-password", fixtureNewPassword); !errors.Is(e, ErrWrongPassword) {
 		t.Fatal(e)
 	}
 	if e := f.accounts.ChangePassword(bg, old.Token, old.CSRF, fixturePassword, fixtureNewPassword); e != nil {

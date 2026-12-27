@@ -370,7 +370,15 @@ func (s *web) command(w http.ResponseWriter, r *http.Request, path string) {
 			clearCookies(w)
 		}
 	}
-	if !errors.Is(e, ErrUnauthenticated) && !errors.Is(e, ErrInvalid) && !errors.Is(e, ErrForbidden) {
+	// The session itself was refused: let this browser sign in again. A wrong
+	// current password is a different error and keeps the session.
+	if (path == "/auth/password" || path == "/auth/logout") && (errors.Is(e, ErrUnauthenticated) || errors.Is(e, ErrForbidden)) {
+		if err := resetBrowserSession(w); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	if !errors.Is(e, ErrUnauthenticated) && !errors.Is(e, ErrWrongPassword) && !errors.Is(e, ErrInvalid) && !errors.Is(e, ErrForbidden) {
 		for _, key := range reserved {
 			s.rate.refund(key)
 		}

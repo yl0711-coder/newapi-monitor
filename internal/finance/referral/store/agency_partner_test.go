@@ -422,3 +422,21 @@ func TestAgencyEditOpensFirstLoginAndRefusesUnclearOnes(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestCloseAdoptedInTheSecondOfResumingStaysManual(t *testing.T) {
+	f := partnerFixtureFor(t)
+	f.link(t, f.agencyID, 11, 0)
+	now := time.Now()
+	f.s.now = func() time.Time { return now }
+	f.contracts.now = f.s.now
+	if e := f.enable(t, "pause", false); e != nil {
+		t.Fatal(e)
+	}
+	f.close(t, previousMonth(1), 1, knownRows)
+	if e := f.enable(t, "restore", true); e != nil {
+		t.Fatal(e)
+	}
+	if work, e := f.contracts.EarningsPending(bg); e != nil || len(work) != 0 {
+		t.Fatal("a close from the stopped period was generated", work, e)
+	}
+}

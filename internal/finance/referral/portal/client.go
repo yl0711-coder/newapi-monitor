@@ -77,6 +77,8 @@ func (c *Client) call(ctx context.Context, method, path, session, csrf string, i
 		switch {
 		case response.StatusCode == 400 && f.Code == "INVALID":
 			return ErrInvalid
+		case response.StatusCode == 400 && f.Code == "PASSWORD_WRONG":
+			return ErrWrongPassword
 		case response.StatusCode == 401 && f.Code == "AUTH_REQUIRED":
 			return ErrUnauthenticated
 		case response.StatusCode == 403 && f.Code == "DENIED":

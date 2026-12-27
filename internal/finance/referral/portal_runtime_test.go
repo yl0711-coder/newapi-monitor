@@ -114,6 +114,10 @@ func TestPersistentAgentAdapterLifecycleAndHTTPRevalidation(t *testing.T) {
 	if w.Code != 403 {
 		t.Fatal("wrong CSRF", w.Code)
 	}
+	w = callAgentHTTP(h, "/auth/password", fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, "synthetic-mistyped", newPassword), s.Token, s.CSRF)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "PASSWORD_WRONG") {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	w = callAgentHTTP(h, "/auth/password", fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, old, newPassword), s.Token, s.CSRF)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())

@@ -34,7 +34,8 @@
   // A generated or running month has its own customers and amounts. Only
   // without one do the figures come from the customers linked right now.
   const hasEarnings=v=>!!v&&['shown','paused','provisional'].includes(v.state);
-  const figures=a=>{if(hasEarnings(a.earnings))return a.earnings;const rows=customers(a.id);return rows.length?{revenue_micro:sum(rows),cost_micro:sum(rows,'cost_micro'),profit_micro:sum(rows,'profit_micro')}:{revenue_micro:'0',cost_micro:'0',profit_micro:'0'};};
+  // A customer already inside another agency's result is never added twice.
+  const figures=a=>{if(hasEarnings(a.earnings))return a.earnings;const rows=customers(a.id).filter(c=>!c.counted_elsewhere);return rows.length?{revenue_micro:sum(rows),cost_micro:sum(rows,'cost_micro'),profit_micro:sum(rows,'profit_micro')}:{revenue_micro:'0',cost_micro:'0',profit_micro:'0'};};
   // No revenue means nothing was read yet; revenue without cost waits for the bill.
   const amount=(v,key)=>v[key]==null?(v.revenue_micro==null?'待更新':'待确认'):money(v[key]);
   const groupName=id=>cache?.customers.find(c=>c.group_id===id)?.name||groupList?.find(g=>String(g.id)===id)?.name||'分组 #'+id;
@@ -60,9 +61,12 @@
     el('partner-list-count').textContent=' · '+items.length+' 位';
     const tbody=el('partner-rows');tbody.replaceChildren();
     for(const a of items){const tr=node('tr'),name=node('td'),identity=node('div'),avatar=node('span',[...a.name][0]||'代');identity.className='partner-name-cell';avatar.className='partner-avatar';identity.append(avatar,node('b',a.name));if(!a.enabled){const tag=node('span','已停用');tag.className='partner-state-tag';identity.append(tag);tr.className='partner-stopped';}name.append(identity);tr.append(name,node('td',a.logins||(cache.can_grant?'未开通':'—')));
-      const m=node('td'),tag=node('span',method(a.method)+' '+rate(a.rate_bps));tag.className='partner-method-tag';m.append(tag);tr.append(m);
-      const v=figures(a);
-      for(const text of [String(customers(a.id).length)+' 家',amount(v,'revenue_micro'),amount(v,'cost_micro'),amount(v,'profit_micro'),margin(v.profit_micro,v.revenue_micro),earningsText(a.earnings)]){const td=node('td'),cut=text.indexOf('（');td.textContent=cut<0?text:text.slice(0,cut);if(cut>=0){const small=node('small',text.slice(cut));small.className='partner-cell-note';td.append(small);}td.className='right num';tr.append(td);}
+      const m=node('td'),tag=node('span',method(a.method)+' '+rate(a.rate_bps));tag.className='partner-method-tag';m.append(tag);
+      // Generated months keep the rule and customers they were calculated with.
+      const v=figures(a),fixed=['shown','paused'].includes(a.earnings?.state),note=(td,text)=>{const small=node('small',text);small.className='partner-cell-note';td.append(small);};
+      if(fixed&&(v.method!==a.method||v.rate_bps!==a.rate_bps))note(m,'本月按 '+method(v.method)+' '+rate(v.rate_bps));
+      tr.append(m);
+      for(const text of [String(customers(a.id).length)+' 家',amount(v,'revenue_micro'),amount(v,'cost_micro'),amount(v,'profit_micro'),margin(v.profit_micro,v.revenue_micro),earningsText(a.earnings)]){const td=node('td'),cut=text.indexOf('（');td.textContent=cut<0?text:text.slice(0,cut);if(cut>=0)note(td,text.slice(cut));td.className='right num';tr.append(td);if(fixed&&tr.children.length===4&&v.customers!==customers(a.id).length)note(td,'本月计 '+v.customers+' 家');}
       const ops=node('td'),box=node('div');box.className='partner-row-actions';box.append(actionButton('详情',()=>showDetail(a)));if(cache.can_manage)box.append(actionButton('编辑',()=>showEditor(a)));ops.append(box);tr.append(ops);tbody.append(tr);
     }
     if(!items.length){const tr=node('tr'),td=node('td',q?'没有匹配的代理商':'还没有代理商，点击右上方“添加代理商”开始');td.colSpan=10;td.className='partner-empty';tr.append(td);tbody.append(tr);}
@@ -121,6 +125,7 @@
     input.addEventListener('keydown',e=>{if(['ArrowDown','ArrowUp','Enter','Escape'].includes(e.key)){e.preventDefault();if(e.key==='Escape'){closePopup();return;}if(!popup||popup.input!==input)open();if(e.key==='Enter')popup?.accept();else popup?.move(e.key==='ArrowDown'?1:-1);}else if(e.key==='Tab')closePopup();});
     save.addEventListener('click',async()=>{
       if(!active||save.disabled||selected===undefined||lockedGroups.has(gid)||uncertain)return;
+      if(old.agency_id&&!window.confirm((selected?'把“'+groupName(gid)+'”从“'+display(old.agency_id)+'”转给“'+display(selected)+'”？没定稿的月份会整月归新代理商':'不再关联“'+groupName(gid)+'”？没定稿的月份会立即去掉这个客户')+'，已生成的月份不变。'))return;
       const target=selected,key=crypto.randomUUID();let refreshed=false;lockedGroups.add(gid);closePopup();update();notice.textContent='正在保存…';
       try{await request('/associations',{group_id:gid,agency_id:target,expected_revision:old.revision},key);if(!active)return;groupDrafts.delete(gid);notice.textContent='已保存';refreshed=!!await load(true);}
       catch(e){if(active){notice.textContent=e.message;if(uncertain)message(e.message);}}
@@ -142,7 +147,7 @@
   }
   function closeEditor(){if(saving)return;el('partner-editor').hidden=true;form.reset();editor=null;returnFocus?.focus();}
   function showDetail(a){
-    const reopened=el('partner-detail').hidden||detail?.id!==a.id;detail=a;if(reopened){returnFocus=document.activeElement;clearSecret();groupList=null;el('partner-account-note').textContent='';el('partner-link-note').textContent='';el('partner-link-search').value='';el('partner-link-results').replaceChildren();}const rows=customers(a.id);el('partner-detail-title').textContent=a.name;el('partner-detail-subtitle').textContent=(a.enabled?'':'已停用 · ')+method(a.method)+' '+rate(a.rate_bps)+(a.logins?' · 登录账号 '+a.logins:'');
+    const reopened=el('partner-detail').hidden||detail?.id!==a.id;detail=a;if(reopened){returnFocus=document.activeElement;clearSecret();el('partner-account-rows').replaceChildren();groupList=null;el('partner-account-note').textContent='';el('partner-link-note').textContent='';el('partner-link-search').value='';el('partner-link-results').replaceChildren();}const rows=customers(a.id);el('partner-detail-title').textContent=a.name;el('partner-detail-subtitle').textContent=(a.enabled?'':'已停用 · ')+method(a.method)+' '+rate(a.rate_bps)+(a.logins?' · 登录账号 '+a.logins:'');
     const summary=el('partner-detail-summary');summary.replaceChildren();for(const[label,text]of [['收入',amount(figures(a),'revenue_micro')],['成本',amount(figures(a),'cost_micro')],['毛利',amount(figures(a),'profit_micro')],['毛利率',margin(figures(a).profit_micro,figures(a).revenue_micro)],['可分金额',earningsText(a.earnings)],['统计月份',cache.month]]){const v=node('div'),cut=text.indexOf('（');v.append(node('span',label),node('strong',cut<0?text:text.slice(0,cut)));if(cut>=0)v.append(node('small',text.slice(cut+1,-1)));summary.append(v);}
     drawEarnings(rows,null);drawLinks();const stop=el('partner-enabled');stop.hidden=!cache.can_manage;stop.textContent=a.enabled?'停用代理商':'启用代理商';stop.disabled=saving||uncertain;el('partner-detail').hidden=false;if(reopened)el('partner-detail-close').focus();void loadDetail(a);
   }
@@ -150,7 +155,7 @@
   function drawLinks(){
     const own=detail,box=el('partner-link-rows'),can=cache.can_manage;box.replaceChildren();
     const linked=cache.groups.filter(g=>g.agency_id===own.id&&g.directory_epoch===cache.directory_epoch);
-    for(const g of linked){const row=node('span',groupName(g.group_id));row.className='partner-link';if(can)row.append(actionButton('移除',()=>{if(window.confirm('不再关联“'+groupName(g.group_id)+'”？没定稿的月份会立即去掉这个客户，已生成的月份不变。'))void link(g.group_id,'');}));box.append(row);}
+    for(const g of linked){const deleted=!cache.customers.some(c=>c.group_id===g.group_id),row=node('span',groupName(g.group_id)+(deleted?'（分组已删除）':''));row.className='partner-link';if(can)row.append(actionButton('移除',()=>{if(window.confirm('不再关联“'+groupName(g.group_id)+'”？没定稿的月份会立即去掉这个客户，已生成的月份不变。'))void link(g.group_id,'');}));box.append(row);}
     if(!linked.length)box.append(node('span','还没有关联客户'));
     el('partner-link-add').hidden=!can||!own.enabled;drawResults();
   }
@@ -176,14 +181,14 @@
   }
   function drawEarnings(rows,v){
     const body=el('partner-detail-rows');body.replaceChildren();const open=v?.state==='provisional',items=v&&(open||Number(v.version)>0)?v.items:rows;
-    for(const row of items){const tr=node('tr');tr.append(node('td',row.name));const shown=!!v&&(open||Number(v.version)>0);for(const [label,text]of [['收入',money(row.revenue_micro)],['成本',row.cost_micro==null?(shown?'待确认':'—'):money(row.cost_micro)],['毛利',row.profit_micro==null?(shown?'待确认':'—'):money(row.profit_micro)],['毛利率',margin(row.profit_micro,row.revenue_micro)],['可分金额',row.estimate_fen==null?(shown?'待确认':'—'):fen(row.estimate_fen)]]){const td=node('td',text);td.className='right num';td.dataset.label=label;tr.append(td);}body.append(tr);}
+    for(const row of items){const tr=node('tr');tr.append(node('td',row.name+(row.counted_elsewhere?'（本月已计入其他代理商）':'')));const shown=!!v&&(open||Number(v.version)>0);for(const [label,text]of row.counted_elsewhere?['收入','成本','毛利','毛利率','可分金额'].map(v=>[v,'—']):[['收入',money(row.revenue_micro)],['成本',row.cost_micro==null?(shown?'待确认':'—'):money(row.cost_micro)],['毛利',row.profit_micro==null?(shown?'待确认':'—'):money(row.profit_micro)],['毛利率',margin(row.profit_micro,row.revenue_micro)],['可分金额',row.estimate_fen==null?(shown?'待确认':'—'):fen(row.estimate_fen)]]){const td=node('td',text);td.className='right num';td.dataset.label=label;tr.append(td);}body.append(tr);}
     if(!items.length){const tr=node('tr'),td=node('td','暂未关联客户，请在下面搜索分组名添加');td.colSpan=6;td.className='partner-empty';tr.append(td);body.append(tr);}
     if(items.length>1){const total=v&&hasEarnings(v)?v:figures(detail),tr=node('tr');tr.className='partner-total-row';tr.append(node('td','合计'));for(const[label,text]of [['收入',amount(total,'revenue_micro')],['成本',amount(total,'cost_micro')],['毛利',amount(total,'profit_micro')],['毛利率',margin(total.profit_micro,total.revenue_micro)],['可分金额',hasEarnings(v)?(v.pending===v.customers?'待确认':fen(v.estimate_fen)):'—']]){const td=node('td',text);td.className='right num';td.dataset.label=label;tr.append(td);}body.append(tr);}
     const generated=!!v&&Number(v.version)>0,redo=el('partner-recalculate'),pause=el('partner-pause');
     redo.hidden=!v||!cache.can_manage||!detail.enabled||v.latest_sequence==='0';redo.textContent=generated?'重新计算本月':'生成本月金额';redo.disabled=pause.disabled=saving||uncertain;
     pause.hidden=!generated||!cache.can_manage;pause.textContent=v?.state==='paused'?'恢复显示':'暂停显示';
     el('partner-events').hidden=!v?.events?.length;const list=el('partner-event-rows');list.replaceChildren();for(const e of v?.events||[])list.append(node('li',stamp(e.at)+' · '+e.reason));
-    el('partner-earnings-note').textContent=!v?'正在读取本月金额…':open?'本月还没定稿，Finance 正在显示截至 '+stamp(v.recorded_at)+' 的金额，会自动更新；定稿后自动换成正式金额。按 '+method(v.method)+' '+rate(v.rate_bps)+' 计算。'+(v.pending?'有 '+v.pending+' 家待确认，未计入合计。':'')+(v.problem?automaticText[v.problem]||automaticText.RETRYING:''):!generated&&!detail.enabled?'代理商已停用，不再产生新的分成；以前的月份保留。':!generated?(v.latest_sequence==='0'?'本月还没定稿，也还没有可显示的金额；有数据后会自动出现。':'对账已定稿，但本月还没有给这位代理商生成金额。'+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'后来才关联的旧月份不会自动生成，需要时点“生成本月金额”。')):(v.state==='paused'?'Finance 已暂停显示本月。':'Finance 正在显示本月。')+'按 '+method(v.method)+' '+rate(v.rate_bps)+' 计算，第 '+v.version+' 版，对账定稿第 '+v.close_sequence+' 版。'+(v.pending?'有 '+v.pending+' 家待确认，未计入合计（成本还没确认，或客户有订阅收入）。':'')+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'');
+    el('partner-earnings-note').textContent=!v?'正在读取本月金额…':open?'本月还没定稿，Finance 正在显示截至 '+stamp(v.recorded_at)+' 的金额，会自动更新；定稿后自动换成正式金额。按 '+method(v.method)+' '+rate(v.rate_bps)+' 计算。'+(v.pending?'有 '+v.pending+' 家待确认，未计入合计。':'')+(v.problem?automaticText[v.problem]||automaticText.RETRYING:''):!generated&&!detail.enabled?'代理商已停用，不再产生新的分成；以前的月份保留。':!generated?(v.latest_sequence==='0'?'本月还没定稿，也还没有可显示的金额；有数据后会自动出现。':'对账已定稿，但本月还没有给这位代理商生成金额。'+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'后来才关联的旧月份不会自动生成，需要时点“生成本月金额”。')):(v.state==='paused'?'Finance 已暂停显示本月。':'Finance 正在显示本月。')+'按 '+method(v.method)+' '+rate(v.rate_bps)+' 计算，第 '+v.version+' 版，对账定稿第 '+v.close_sequence+' 版。'+(v.pending?'有 '+v.pending+' 家待确认，未计入合计（成本还没确认、客户有订阅收入，或本月是净退款）。':'')+(v.problem?automaticText[v.problem]||automaticText.RETRYING:'');
   }
   async function loadDetail(a){
     const selected=cache.month,current=()=>active&&detail===a&&cache?.month===selected;detailEarnings=null;
@@ -195,9 +200,9 @@
         info.append(node('span',account.login+' · '+(!account.enabled?'已停用':account.activated?'正常':'还没有密码')),facts);row.append(info);
         ops.append(actionButton('修改初始密码',()=>{passwordFor=account;el('partner-account-form').hidden=false;el('partner-account-login').value=account.login;el('partner-account-login').disabled=true;el('partner-account-password-label').textContent='新的初始密码';el('partner-account-save').textContent='保存密码';el('partner-account-password').focus();}));
         if(account.own_password&&account.original_password)ops.append(actionButton('清除代理商自改密码',()=>{if(window.confirm('清除“'+account.login+'”自己改的密码？之后只能用初始密码登录。'))void accountAction('/accounts/'+account.id+'/password',{password:'',clear_own:'true',expected_credential_revision:account.credential_revision});}));
-        ops.append(actionButton(account.enabled?'停用账号':'启用账号',()=>accountAction('/accounts/'+account.id+'/'+(account.enabled?'disable':'enable'),{reason:account.enabled?'停用 Finance 账号':'启用 Finance 账号',expected_credential_revision:account.credential_revision},'/api/referral/v1')));row.append(ops);box.append(row);}
+        ops.append(actionButton(account.enabled?'停用账号':'启用账号',()=>(!account.enabled||window.confirm('停用“'+a.name+'”的登录账号“'+account.login+'”？会立即退出，之后可以重新启用。'))&&void accountAction('/accounts/'+account.id+'/'+(account.enabled?'disable':'enable'),{reason:account.enabled?'停用 Finance 账号':'启用 Finance 账号',expected_credential_revision:account.credential_revision},'/api/referral/v1')));row.append(ops);box.append(row);}
       if(!v.items.length){box.append(node('p','还没有账号'));if(a.enabled){el('partner-account-form').hidden=false;el('partner-account-login').disabled=saving;el('partner-account-password-label').textContent='初始密码';el('partner-account-save').textContent='开通账号';}}
-    }catch(e){if(current())el('partner-account-note').textContent=e.message;}
+    }catch(e){if(current()){el('partner-account-rows').replaceChildren();el('partner-account-note').textContent='登录账号读取失败：'+e.message;}}
   }
   const lockDetail=v=>{saving=v;for(const b of el('partner-detail').querySelectorAll('button'))if(!['partner-detail-close','partner-detail-done'].includes(b.id))b.disabled=v||uncertain;for(const id of ['partner-link-search','partner-account-login','partner-account-password'])el(id).disabled=v||uncertain;};
   async function accountAction(path,body,base='/api/referral/v1/management'){
@@ -221,7 +226,7 @@
   }
   async function earningsAction(action){
     const own=detail,v=detailEarnings;if(!own||!v||saving||uncertain)return;
-    if(action==='recalculate'&&Number(v.version)>0&&!window.confirm('用当前的比例、客户关联和客户名重新计算 '+v.month+'？Finance 会直接显示新结果，旧版本保留。'))return;
+    if(action==='recalculate'&&Number(v.version)>0&&!window.confirm('用当前的比例、客户关联和客户名重新计算 '+v.month+'？'+(v.state==='paused'?'本月仍保持暂停显示':'Finance 会直接显示新结果')+'，旧版本保留。'))return;
     lockDetail(true);el('partner-earnings-note').textContent='正在处理…';
     try{await request('/agencies/'+own.id+'/earnings/'+action,action==='recalculate'?{month:v.month,expected_version:v.version}:{month:v.month},crypto.randomUUID());lockDetail(false);if(active)await load(true);}
     catch(e){lockDetail(false);if(active&&detail===own){drawEarnings(customers(own.id),v);el('partner-earnings-note').textContent=e.message;}}

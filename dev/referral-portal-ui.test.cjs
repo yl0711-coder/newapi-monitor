@@ -13,11 +13,11 @@ class Node{
 }
 const code=fs.readFileSync(path.join(__dirname,'../internal/finance/referral/portal/portal.js'),'utf8');
 const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();},ok=data=>({ok:true,json:async()=>data});
-async function fixture(handler,months=['2026-11'],earningsOnly=false){
+async function fixture(handler,months=['2026-11'],earningsOnly=false,cookie='__Host-finance-csrf=csrf'){
  const nodes=new Map(),events={},calls=[];
  const el=id=>{if(!nodes.has(id))nodes.set(id,new Node());return nodes.get(id);};
- const fetch=async(url,opt)=>{calls.push({url,opt});if(url.endsWith('/me'))return ok({authenticated:true});if(url.endsWith('/me/months'))return ok({months});return handler(url,opt);};
- vm.runInNewContext(code,{document:{body:{dataset:{earningsOnly:String(earningsOnly)}},cookie:'__Host-finance-csrf=csrf',getElementById:el,createElement:()=>new Node()},window:{addEventListener:(k,f)=>events[k]=f},location:{replace(){},reload(){}},URLSearchParams,FormData:class{[Symbol.iterator](){return[][Symbol.iterator]();}},fetch});
+ const fetch=async(url,opt)=>{calls.push({url,opt});if(url.endsWith('/me'))return ok({authenticated:true});if(url.endsWith('/me/months'))return ok({months:typeof months==='function'?months():months});return handler(url,opt);};
+ vm.runInNewContext(code,{document:{body:{dataset:{earningsOnly:String(earningsOnly)}},cookie,getElementById:el,createElement:()=>new Node()},window:{addEventListener:(k,f)=>events[k]=f},location:{replace(){},reload(){}},URLSearchParams,FormData:class{[Symbol.iterator](){return[][Symbol.iterator]();}},fetch});
  await flush();return{el,events,calls};
 }
 const find=(n,c)=>n.className===c?n:n.children.map(x=>find(x,c)).find(Boolean);
@@ -48,8 +48,8 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
 
  let finish;const late=await fixture(()=>new Promise(resolve=>finish=resolve));click(late);await flush();late.el('month').value='2026-12';late.el('month').emit('change');finish(ok(base));await flush();assert.equal(late.el('customers').children.length,0);
  let denied=false;const revoked=await fixture(()=>denied?{ok:false,status:404,json:async()=>({code:'NOT_FOUND'})}:ok(base));click(revoked);await flush();denied=true;click(revoked);await flush();assert.equal(revoked.el('customers').children.length,0);
- const precise=await fixture(()=>ok({...base,items:[{...item,usage_micro:'9223372036854775807'}]}));click(precise);await flush();assert.equal(amount(precise),'¥9223372036854.78 人民币');
- for(const [micro,shown]of [['0','¥0.00'],['1','¥0.00'],['4999','¥0.00'],['5000','¥0.01'],['14999','¥0.01'],['15000','¥0.02'],['999999','¥1.00'],['1999999','¥2.00'],['-4999','¥0.00'],['-5000','-¥0.01'],['-15000','-¥0.02'],['-999999','-¥1.00'],['-9223372036854775808','-¥9223372036854.78']]){
+ const precise=await fixture(()=>ok({...base,items:[{...item,usage_micro:'9223372036854775807'}]}));click(precise);await flush();assert.equal(amount(precise),'¥9,223,372,036,854.78 人民币');
+ for(const [micro,shown]of [['0','¥0.00'],['1','¥0.00'],['4999','¥0.00'],['5000','¥0.01'],['14999','¥0.01'],['15000','¥0.02'],['999999','¥1.00'],['1999999','¥2.00'],['-4999','¥0.00'],['-5000','-¥0.01'],['-15000','-¥0.02'],['-999999','-¥1.00'],['-9223372036854775808','-¥9,223,372,036,854.78']]){
   const source={...item,usage_micro:micro},before=JSON.stringify(source),rounded=await fixture(()=>ok({...base,items:[source]}));click(rounded);await flush();assert.equal(amount(rounded),shown+' 人民币');assert.equal(JSON.stringify(source),before,'display rounding must not mutate source amount');
  }
  for(const micro of ['-0','1e6','01','9223372036854775808']){const bad=await fixture(()=>ok({...base,items:[{...item,usage_micro:micro}]}));click(bad);await flush();assert.equal(bad.el('customers').children.length,0,'invalid amount must not be normalized into a display value');}
@@ -108,6 +108,24 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
  let resolveOld;const switching=await fixture(url=>new URLSearchParams(url.split('?')[1]).get('month')==='2026-12'?new Promise(resolve=>resolveOld=resolve):ok({...base,items:[monthlyItem]}),['2026-11','2026-12'],true);
  switching.el('month').value='2026-11';switching.el('month').emit('change');await flush();assert.equal(switching.el('earnings-total').textContent,'¥80.00');resolveOld(ok({...base,month:'2026-12',items:[]}));await flush();assert.equal(switching.el('earnings-total').textContent,'¥80.00','old month response replaced new total');
  auto.events.pagehide();assert.equal(auto.el('earnings-summary').hidden,true);assert.equal(auto.el('earnings-total').textContent,'—');
+ // Refreshing reads the month list again and keeps the chosen month when it can.
+ {let months=['2026-11','2026-12'];
+  const f=await fixture(url=>{const month=new URL('https://x'+url).searchParams.get('month');return ok({month,view:'a'.repeat(64),next_cursor:'',items:[]});},()=>months,true);
+  const refresh=async()=>{f.el('show-earnings').emit('click');await flush();},asked=()=>f.calls.at(-1).url;
+  assert.match(asked(),/month=2026-12/);f.el('month').value='2026-11';f.el('month').emit('change');await flush();
+  await refresh();assert.equal(f.calls.filter(c=>c.url.endsWith('/months')).length,2);assert.match(asked(),/month=2026-11/);
+  months=['2026-12'];await refresh();assert.match(asked(),/month=2026-12/);assert.match(f.el('state').textContent,/2026-11 暂时不能查看，已显示最新月份/);
+  months=[];await refresh();assert.equal(f.el('unavailable').hidden,false);assert.equal(f.el('business').hidden,true);
+  months=['2026-12'];f.el('retry').emit('click');await flush();assert.equal(f.el('unavailable').hidden,true);assert.equal(f.el('business').hidden,false);assert.match(asked(),/month=2026-12/);}
+ // A wrong current password keeps the page signed in and says so.
+ for(const [code,status,stays]of [['PASSWORD_WRONG',400,true],['AUTH_REQUIRED',401,false]]){
+  const f=await fixture(url=>url.endsWith('/auth/password')?{ok:false,status,json:async()=>({code})}:ok({month:'2026-11',view:'a'.repeat(64),next_cursor:'',items:[]}),['2026-11'],true);
+  f.el('password').emit('submit');await flush();assert.equal(f.el('signed-in').hidden,!stays);
+  if(stays)assert.match(f.el('password-note').textContent,/当前密码不正确.*仍在登录状态/);}
+ // A refused sign-in says what to correct.
+ {const f=await fixture(()=>({ok:false,status:401,json:async()=>({code:'AUTH_REQUIRED'})}),['2026-11'],true);f.el('login').emit('submit');await flush();assert.match(f.el('state').textContent,/账号或密码不正确/);}
+ // An expired page token is renewed before signing in.
+ {const f=await fixture(()=>ok({}),['2026-11'],true,'');f.el('login').emit('submit');await flush();const at=f.calls.findIndex(c=>c.url.endsWith('/auth/login'));assert.equal(f.calls[at-1].url,'/');}
  console.log(JSON.stringify({ok:true,scenarios:['legacy explicit purpose reads unchanged','monthly earnings-only auto load and month switch','full authorized pinned-view total across pages','sum exact displayed fen with BigInt','pending and empty never false zero','page failure/mixed version/duplicate/repeated cursor clears total','late month reply and page exit clear','two-decimal display and original financial validation','original isolation, withdrawal, field and daily regressions']}));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 const december={...item,month:'2026-12',basis:'current-calculation',from:'2026-12-01',until:'2027-01-01',usage_micro:'650000000',as_of:'1798100000'};

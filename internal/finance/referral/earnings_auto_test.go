@@ -583,3 +583,61 @@ func TestOpenMonthShowsRunningAmountsUntilClose(t *testing.T) {
 		t.Fatal("ended association still shown", w.Body.String())
 	}
 }
+
+func TestDeletedGroupCanBeUnlinkedButNotLinked(t *testing.T) {
+	f := autoFixtureFor(t)
+	f.dir.set(11, "甲公司", 1)
+	agency := f.agency(t, "代理一", "profit", 2500, 11)
+	one := f.partner(t, agency, "partner-one")
+	f.recon.open[f.month] = autoRows
+	if e := f.updateEarnings(t.Context(), time.Now()); e != nil {
+		t.Fatal(e)
+	}
+	path := "/me/earnings?limit=100&month=" + f.month
+	delete(f.dir.groups, 11)
+	delete(f.dir.groups, 12)
+	save := func(key, agency string, group, revision int64) error {
+		_, e := f.SaveManagementAssociation(t.Context(), f.token, f.monitor, f.csrf, store.ManagementAssociationSave{Key: key, AgencyID: agency, GroupID: group, ExpectedRevision: revision})
+		return e
+	}
+	if e := save("link-deleted", agency, 12, 0); !errors.Is(e, store.ErrNotFound) {
+		t.Fatal("deleted group linked", e)
+	}
+	if w := one(path); !strings.Contains(w.Body.String(), "300000000") {
+		t.Fatal(w.Body.String())
+	}
+	if e := save("unlink-deleted", "", 11, 1); e != nil {
+		t.Fatal("deleted group stays linked forever", e)
+	}
+	if w := one(path); strings.Contains(w.Body.String(), "300000000") {
+		t.Fatal(w.Body.String())
+	}
+}
+
+func TestTransferredCustomerIsNotCountedTwice(t *testing.T) {
+	f := autoFixtureFor(t)
+	f.dir.set(11, "甲公司", 1)
+	f.dir.set(12, "乙公司", 2)
+	first := f.agency(t, "代理一", "profit", 2500, 11)
+	second := f.agency(t, "代理二", "profit", 2500, 12)
+	f.recon.add(f.month, autoRows)
+	if e := f.updateEarnings(t.Context(), time.Now()); e != nil {
+		t.Fatal(e)
+	}
+	third := f.agency(t, "代理三", "profit", 2500)
+	if _, e := f.SaveManagementAssociation(t.Context(), f.token, f.monitor, f.csrf, store.ManagementAssociationSave{Key: "move", AgencyID: third, GroupID: 11, ExpectedRevision: 1}); e != nil {
+		t.Fatal(e)
+	}
+	report, e := f.ManagementReport(t.Context(), f.token, f.monitor, f.month)
+	if e != nil || len(report.Customers) != 2 {
+		t.Fatal(report, e)
+	}
+	for _, c := range report.Customers {
+		if c.CountedElsewhere != (c.GroupID == 11) || c.GroupID == 12 && c.AgencyID != second {
+			t.Fatal("transferred customer not marked", c)
+		}
+	}
+	if *report.Earnings[first].RevenueMicro != "300000000" || report.Earnings[third].State != "not_generated" {
+		t.Fatal(report.Earnings)
+	}
+}

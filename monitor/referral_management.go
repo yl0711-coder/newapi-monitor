@@ -55,7 +55,7 @@ func (m *Monitor) registerReferralManagement(r *gin.Engine) {
 			groups = append(groups, gin.H{"group_id": strconv.FormatInt(v.GroupID, 10), "directory_epoch": v.DirectoryEpoch, "agency_id": v.AgencyID, "revision": strconv.FormatInt(v.Revision, 10)})
 		}
 		for _, v := range out.Customers {
-			customers = append(customers, gin.H{"group_id": strconv.FormatInt(v.GroupID, 10), "directory_epoch": v.DirectoryEpoch, "agency_id": v.AgencyID, "name": v.Name, "revenue_micro": consumptionMicro(v.RevenueMicro), "cost_micro": consumptionMicro(v.CostMicro), "profit_micro": consumptionMicro(v.ProfitMicro)})
+			customers = append(customers, gin.H{"group_id": strconv.FormatInt(v.GroupID, 10), "directory_epoch": v.DirectoryEpoch, "agency_id": v.AgencyID, "name": v.Name, "revenue_micro": consumptionMicro(v.RevenueMicro), "cost_micro": consumptionMicro(v.CostMicro), "profit_micro": consumptionMicro(v.ProfitMicro), "counted_elsewhere": v.CountedElsewhere})
 		}
 		c.JSON(200, gin.H{"month": month, "currency": "CNY", "agencies": agencies, "groups": groups, "customers": customers, "directory_epoch": out.DirectoryEpoch, "can_manage": out.Catalog.CanManage, "can_grant": out.Catalog.CanGrant,
 			"automatic": gin.H{"enabled": out.Status.Enabled, "checked_at": strconv.FormatInt(out.Status.CheckedAt, 10), "problem": out.Status.Problem}})

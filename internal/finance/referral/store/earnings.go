@@ -332,7 +332,7 @@ func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, er
 		todo := []missing{}
 		rows, e = tx.QueryContext(ctx, `SELECT m.agency_id,c.month,min(c.adopted_at) FROM ref_earnings_close c JOIN ref_management_agency m ON m.site_id=c.site_id AND m.source_epoch=c.source_epoch JOIN ref_agency a ON a.id=m.agency_id AND a.enabled=1
  WHERE c.site_id=? AND c.source_epoch=? AND NOT EXISTS(SELECT 1 FROM ref_earnings_head h WHERE h.site_id=c.site_id AND h.source_epoch=c.source_epoch AND h.month=c.month AND h.agency_id=m.agency_id)
- GROUP BY m.agency_id,c.month HAVING min(c.adopted_at)>=COALESCE((SELECT max(x.occurred_at) FROM ref_audit x WHERE x.resource=m.agency_id AND x.action='management.agency.enable'),0) ORDER BY c.month,m.agency_id`, a.site, a.epoch)
+ GROUP BY m.agency_id,c.month HAVING min(c.adopted_at)>COALESCE((SELECT max(x.occurred_at) FROM ref_audit x WHERE x.resource=m.agency_id AND x.action='management.agency.enable'),0) ORDER BY c.month,m.agency_id`, a.site, a.epoch)
 		if e != nil {
 			return e
 		}
@@ -363,14 +363,42 @@ func (a *ContractTerms) EarningsPending(ctx context.Context) ([]EarningsWork, er
 			if !valid {
 				return ErrSchema
 			}
-			latest := start.AddDate(0, 2, 0).Unix()
-			if slices.ContainsFunc(plan.Groups, func(g EarningsGroup) bool { return g.RecordedAt <= m.adopted && g.RecordedAt < latest }) {
+			if slices.ContainsFunc(plan.Groups, func(g EarningsGroup) bool { return linkedInTime(g, start, m.adopted) }) {
 				out = append(out, EarningsWork{m.agency, m.month, true})
 			}
 		}
 		return nil
 	})
 	return out, e
+}
+
+// linkedInTime tells whether a customer belongs to the automatic first result:
+// attached before the close was adopted and within one month after the period.
+func linkedInTime(g EarningsGroup, start time.Time, adopted int64) bool {
+	return g.RecordedAt <= adopted && g.RecordedAt < start.AddDate(0, 2, 0).Unix()
+}
+
+// inTimeCustomers drops customers attached after the close was adopted. They
+// can sit beside earlier ones when the first generation had to be retried.
+func (a *ContractTerms) inTimeCustomers(ctx context.Context, q queryer, month string, plan EarningsPlan, customers []EarningsCustomer) ([]EarningsCustomer, error) {
+	start, ok := earningsMonth(month)
+	if !ok {
+		return nil, ErrInvalid
+	}
+	var adopted int64
+	if e := q.QueryRowContext(ctx, "SELECT COALESCE(min(adopted_at),0) FROM ref_earnings_close WHERE site_id=? AND source_epoch=? AND month=?", a.site, a.epoch, month).Scan(&adopted); e != nil {
+		return nil, e
+	}
+	out := []EarningsCustomer{}
+	for _, v := range customers {
+		late := slices.ContainsFunc(plan.Groups, func(g EarningsGroup) bool {
+			return g.GroupID == v.GroupID && g.DirectoryEpoch == v.DirectoryEpoch && !linkedInTime(g, start, adopted)
+		})
+		if !late {
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
 // GenerateEarnings creates the first result automatically. The plan must still
@@ -389,7 +417,11 @@ func (a *ContractTerms) GenerateEarnings(ctx context.Context, month string, plan
 		if head.edition != "" {
 			return "", ErrConflict
 		}
-		return a.generate(ctx, c, month, "first", earningsActor, plan, customers, head)
+		inTime, e := a.inTimeCustomers(ctx, c, month, plan, customers)
+		if e != nil {
+			return "", e
+		}
+		return a.generate(ctx, c, month, "first", earningsActor, plan, inTime, head)
 	})
 	return e
 }
@@ -759,12 +791,45 @@ func (m *EarningsMonth) total() {
 	}
 }
 
-// EarningsOverview returns one row per agency the manager may operate.
-func (a *ContractTerms) EarningsOverview(ctx context.Context, token string, p ident.Proof, month string, agencies []string) (map[string]EarningsMonth, error) {
+// EarningsCounted names the agency whose generated result holds a customer.
+type EarningsCounted map[string]string
+
+func countedKey(directoryEpoch string, group int64) string {
+	return directoryEpoch + "\x00" + strconv.FormatInt(group, 10)
+}
+
+// Elsewhere tells whether the month's customer is already part of another
+// agency's generated result, so the list must not add its amounts again.
+func (c EarningsCounted) Elsewhere(directoryEpoch string, group int64, agency string) bool {
+	owner := c[countedKey(directoryEpoch, group)]
+	return owner != "" && owner != agency
+}
+func (a *ContractTerms) earningsCounted(ctx context.Context, q rowsQueryer, month string) (EarningsCounted, error) {
+	rows, e := q.QueryContext(ctx, "SELECT i.directory_epoch,i.group_id,h.agency_id FROM ref_earnings_head h JOIN ref_earnings_item i ON i.edition_id=h.edition_id WHERE h.site_id=? AND h.source_epoch=? AND h.month=?", a.site, a.epoch, month)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := EarningsCounted{}
+	for rows.Next() {
+		var epoch, agency string
+		var group int64
+		if e = rows.Scan(&epoch, &group, &agency); e != nil {
+			return nil, e
+		}
+		out[countedKey(epoch, group)] = agency
+	}
+	return out, rows.Err()
+}
+
+// EarningsOverview returns one row per agency the manager may operate, and
+// which customers the month's generated results already hold.
+func (a *ContractTerms) EarningsOverview(ctx context.Context, token string, p ident.Proof, month string, agencies []string) (map[string]EarningsMonth, EarningsCounted, error) {
 	if _, ok := earningsMonth(month); !ok {
-		return nil, ErrInvalid
+		return nil, nil, ErrInvalid
 	}
 	out := map[string]EarningsMonth{}
+	var counted EarningsCounted
 	e := a.s.Read(ctx, func(tx *sql.Tx) error {
 		for _, agency := range agencies {
 			if e := a.earningsAccess(ctx, tx, token, p, ident.Read, agency); e != nil {
@@ -777,9 +842,11 @@ func (a *ContractTerms) EarningsOverview(ctx context.Context, token string, p id
 			v.Items = nil
 			out[agency] = v
 		}
-		return nil
+		var e error
+		counted, e = a.earningsCounted(ctx, tx, month)
+		return e
 	})
-	return out, e
+	return out, counted, e
 }
 
 // EarningsDetail includes the frozen rule, amounts and operation history.
