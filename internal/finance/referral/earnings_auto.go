@@ -318,6 +318,24 @@ func (r *Runtime) EarningsDetail(ctx context.Context, token, monitor, agency, mo
 	}
 	return out, r.earningsProblemFor(agency, month), nil
 }
+
+// ManagementMonths lists every month of every agency this manager can see.
+func (r *Runtime) ManagementMonths(ctx context.Context, token, monitor string) ([]string, map[string][]store.EarningsMonth, error) {
+	catalog, e := r.ManagementCatalog(ctx, token, monitor)
+	if e != nil {
+		return nil, nil, e
+	}
+	agencies := []string{}
+	for _, agency := range catalog.Agencies {
+		agencies = append(agencies, agency.ID)
+	}
+	p, e := r.CheckStaff(ctx, token, monitor, ident.Read)
+	if e != nil {
+		return nil, nil, e
+	}
+	months, out, e := r.contracts.EarningsMonths(ctx, token, p, agencies)
+	return months, out, hideAccountObject(e)
+}
 func (r *Runtime) RecalculateEarnings(ctx context.Context, token, monitor, csrf, key, agency, month string, version int64) (store.Outcome, error) {
 	if _, e := r.commandProof(ctx, token, monitor, csrf, ident.Manage); e != nil {
 		return store.Outcome{}, e

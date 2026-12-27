@@ -184,6 +184,31 @@ func (m *Monitor) registerReferralManagementAccounts(g *gin.RouterGroup) {
 
 func (m *Monitor) registerReferralEarnings(g *gin.RouterGroup) {
 	a := m.referralAuth
+	g.GET("/months", func(c *gin.Context) {
+		if !a.adminTransport(c, false) {
+			return
+		}
+		if c.Request.URL.RawQuery != "" || c.Request.URL.ForceQuery {
+			referralFailure(c, store.ErrInvalid)
+			return
+		}
+		months, out, e := a.runtime.ManagementMonths(c.Request.Context(), strictReferralCookie(c, referralStaffCookie), strictReferralCookie(c, sessionCookie))
+		if e != nil {
+			referralFailure(c, e)
+			return
+		}
+		agencies := gin.H{}
+		for id, list := range out {
+			rows := []gin.H{}
+			for _, v := range list {
+				row := earningsSummary(v)
+				row["month"] = v.Month
+				rows = append(rows, row)
+			}
+			agencies[id] = rows
+		}
+		c.JSON(200, gin.H{"currency": "CNY", "months": months, "agencies": agencies})
+	})
 	g.GET("/agencies/:id/earnings", func(c *gin.Context) {
 		if !a.adminTransport(c, false) {
 			return

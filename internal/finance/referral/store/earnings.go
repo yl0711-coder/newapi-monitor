@@ -901,6 +901,67 @@ func (a *ContractTerms) EarningsOverview(ctx context.Context, token string, p id
 	return out, counted, e
 }
 
+// MaxEarningsMonths bounds one listing of all months; older ones drop off.
+const MaxEarningsMonths = 120
+
+// earningsHistory lists every month from the first one with a close or a result
+// up to the current one, newest first. A month without amounts stays in the
+// list, so a period can name what it is missing.
+func (a *ContractTerms) earningsHistory(ctx context.Context, q queryer) ([]string, error) {
+	var first sql.NullString
+	if e := q.QueryRowContext(ctx, "SELECT min(month) FROM (SELECT month FROM ref_earnings_close WHERE site_id=? AND source_epoch=? UNION ALL SELECT month FROM ref_earnings_head WHERE site_id=? AND source_epoch=?)", a.site, a.epoch, a.site, a.epoch).Scan(&first); e != nil {
+		return nil, e
+	}
+	now := a.now().In(time.FixedZone("CST", 8*3600))
+	current := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	from := current.Format("2006-01")
+	if first.Valid && first.String < from {
+		from = first.String
+	}
+	if open := a.openMonths(); len(open) > 0 && open[0] < from {
+		from = open[0]
+	}
+	out := []string{}
+	for i := 0; i < MaxEarningsMonths; i++ {
+		month := current.AddDate(0, -i, 0).Format("2006-01")
+		if month < from {
+			break
+		}
+		out = append(out, month)
+	}
+	return out, nil
+}
+
+// EarningsMonths returns every month of the given agencies from one snapshot,
+// for quarter, year and running totals. Both lists are newest first.
+func (a *ContractTerms) EarningsMonths(ctx context.Context, token string, p ident.Proof, agencies []string) (months []string, out map[string][]EarningsMonth, err error) {
+	out = map[string][]EarningsMonth{}
+	err = a.s.Read(ctx, func(tx *sql.Tx) error {
+		if _, e := a.managementStaff(ctx, tx, token, p, ident.Read); e != nil {
+			return e
+		}
+		var e error
+		if months, e = a.earningsHistory(ctx, tx); e != nil {
+			return e
+		}
+		for _, agency := range agencies {
+			if e = a.earningsAccess(ctx, tx, token, p, ident.Read, agency); e != nil {
+				return e
+			}
+			for _, month := range months {
+				v, e := a.earningsView(ctx, tx, agency, month)
+				if e != nil {
+					return e
+				}
+				v.Items = nil
+				out[agency] = append(out[agency], v)
+			}
+		}
+		return nil
+	})
+	return
+}
+
 // EarningsDetail includes the frozen rule, amounts and operation history.
 func (a *ContractTerms) EarningsDetail(ctx context.Context, token string, p ident.Proof, agency, month string) (EarningsMonth, error) {
 	var out EarningsMonth

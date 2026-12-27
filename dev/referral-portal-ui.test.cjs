@@ -136,6 +136,19 @@ const base={month:'2026-11',view:'b'.repeat(64),next_cursor:'',items:[item],cove
  {const f=await fixture(()=>({ok:false,status:401,json:async()=>({code:'AUTH_REQUIRED'})}),['2026-11'],true);f.el('login').emit('submit');await flush();assert.match(f.el('state').textContent,/账号或密码不正确/);}
  // An expired page token is renewed before signing in.
  {const f=await fixture(()=>ok({}),['2026-11'],true,'');f.el('login').emit('submit');await flush();const at=f.calls.findIndex(c=>c.url.endsWith('/auth/login'));assert.equal(f.calls[at-1].url,'/');}
+ // Quarter, year and running totals on the formal page.
+ const tm=(month,v={})=>({month,basis:'fixed-close',as_of:'',revenue_micro:'500000000',cost_micro:'100000000',profit_micro:'400000000',estimate_fen:'10000',customers:2,pending:0,...v});
+ const flat=n=>(n.textContent||'')+n.children.map(flat).join('');
+ let totals=[tm('2027-01',{basis:'current-calculation',as_of:'1798900000',estimate_fen:'333'}),tm('2026-12',{estimate_fen:'777'}),tm('2026-10',{estimate_fen:'1',pending:1})];
+ const pv=await fixture(async url=>url.endsWith('/me/totals')?ok({months:totals}):ok({month:new URLSearchParams(url.split('?')[1]).get('month'),view:'a'.repeat(64),next_cursor:'',items:[]}),['2027-01','2026-12','2026-10'],true);
+ const pick=async(id,v)=>{pv.el(id).value=v;pv.el(id).emit('change');await flush();};
+ await pick('unit','all');assert.equal(pv.el('month-field').hidden,true);assert.equal(pv.el('period-field').hidden,true);assert.equal(pv.el('earnings-total').textContent,'¥11.11');assert.match(pv.el('earnings-label').textContent,/含未定稿月份/);
+ assert.match(pv.el('earnings-total-note').textContent,/累计（2026-10 至 2027-01）.*已定稿 ¥7\.78 \+ 未定稿 ¥3\.33.*2026-10 有客户待确认，未计入合计.*2026-11 暂无数据，未计入合计/);assert.equal(pv.el('customers').children.length,4);assert.match(flat(pv.el('customers').children[0]),/合计可分金额 ¥11\.11.*收入¥1,500\.00成本¥300\.00毛利¥1,200\.00毛利率80\.00%/);
+ await pick('unit','quarter');assert.equal(pv.el('period').value,'2027-Q1');assert.equal(pv.el('earnings-total').textContent,'¥3.33');await pick('period','2026-Q4');assert.equal(pv.el('earnings-total').textContent,'¥7.78');assert.equal(pv.el('earnings-customer-count').textContent,'2 个月');
+ pv.el('show-earnings').emit('click');await flush();assert.equal(pv.el('period').value,'2026-Q4','refreshing keeps the period');assert.equal(pv.el('earnings-total').textContent,'¥7.78');
+ const link=pv.el('customers').children[1].children.at(-1);assert.equal(link.textContent,'查看客户明细');link.emit('click');await flush();assert.equal(pv.el('unit').value,'month');assert.equal(pv.el('month').value,'2026-12');assert.match(pv.calls.at(-1).url,/earnings\?month=2026-12/);
+ for(const bad of [{profit_micro:'1'},{estimate_fen:'-1'},{pending:3},{month:'2026-13'}]){totals=[tm('2026-12',bad)];await pick('unit','year');assert.equal(pv.el('earnings-summary').hidden,true);assert.match(pv.el('state').textContent,/待核对|不平/);}
+ totals=[tm('2026-12',{pending:2,cost_micro:null,profit_micro:null,estimate_fen:'0'})];await pick('unit','all');assert.equal(pv.el('earnings-total').textContent,'待确认');
  console.log(JSON.stringify({ok:true,scenarios:['legacy explicit purpose reads unchanged','monthly earnings-only auto load and month switch','full authorized pinned-view total across pages','sum exact displayed fen with BigInt','pending and empty never false zero','page failure/mixed version/duplicate/repeated cursor clears total','late month reply and page exit clear','two-decimal display and original financial validation','original isolation, withdrawal, field and daily regressions']}));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 const december={...item,month:'2026-12',basis:'current-calculation',from:'2026-12-01',until:'2027-01-01',usage_micro:'650000000',as_of:'1798100000'};

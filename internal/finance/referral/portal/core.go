@@ -156,6 +156,8 @@ func coreBusiness(w http.ResponseWriter, r *http.Request, auth Auth, path string
 	var out any
 	if path == "/me/months" {
 		out, e = business.Months(r.Context(), bearer(r))
+	} else if path == "/me/totals" {
+		out, e = business.Totals(r.Context(), bearer(r))
 	} else {
 		out, e = business.Customers(r.Context(), bearer(r), businessPurpose(path), q)
 	}

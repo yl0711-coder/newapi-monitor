@@ -14,6 +14,9 @@ type businessFixture struct {
 	callsBusiness int
 }
 
+func (*businessFixture) Totals(context.Context, string) (Totals, error) {
+	return Totals{Months: []MonthTotal{}}, nil
+}
 func (f *businessFixture) Months(_ context.Context, s string) (Months, error) {
 	if f.err != nil {
 		return Months{}, f.err

@@ -4,6 +4,7 @@ package referral
 
 import (
 	"context"
+	"math/big"
 	"slices"
 	"strconv"
 	"sync"
@@ -118,6 +119,91 @@ func (a *agentBusiness) months(ctx context.Context, session string) (portal.Mont
 		out.Months = out.Months[:portal.MaxMonths]
 	}
 	return out, nil
+}
+
+func (a *agentAuth) Totals(ctx context.Context, session string) (portal.Totals, error) {
+	if a.business == nil {
+		return portal.Totals{}, portal.ErrNotFound
+	}
+	return a.business.totals(ctx, session)
+}
+
+// totals adds up exactly the customers that the page of each month shows.
+func (a *agentBusiness) totals(ctx context.Context, session string) (portal.Totals, error) {
+	months, e := a.months(ctx, session)
+	if e != nil {
+		return portal.Totals{}, e
+	}
+	out := portal.Totals{Months: []portal.MonthTotal{}}
+	for _, month := range months.Months {
+		p, e := a.auth.AuthorizeAgent(ctx, session)
+		if e != nil {
+			return portal.Totals{}, portalError(e)
+		}
+		set, e := a.published(ctx, session, p, month, "estimate", nil)
+		if e != nil {
+			return portal.Totals{}, portalError(e)
+		}
+		if len(set.Items) == 0 {
+			continue // Other approved purposes carry no monthly amounts.
+		}
+		v, ok := monthTotal(month, set.Items)
+		if !ok {
+			return portal.Totals{}, portal.ErrUnavailable
+		}
+		out.Months = append(out.Months, v)
+	}
+	if _, e = a.auth.AuthorizeAgent(ctx, session); e != nil {
+		return portal.Totals{}, portalError(e)
+	}
+	return out, nil
+}
+
+// monthTotal leaves an amount empty as soon as one customer's is unconfirmed.
+func monthTotal(month string, items []store.PublicCustomer) (portal.MonthTotal, bool) {
+	out := portal.MonthTotal{Month: month, Basis: items[0].Basis, AsOf: items[0].AsOf, Customers: len(items)}
+	valid := true
+	add := func(total *big.Int, known *bool, s *string) {
+		if s == nil {
+			*known = false
+			return
+		}
+		n, ok := new(big.Int).SetString(*s, 10)
+		if !ok {
+			valid = false
+			return
+		}
+		total.Add(total, n)
+	}
+	revenue, cost, profit, share := new(big.Int), new(big.Int), new(big.Int), new(big.Int)
+	hasRevenue, hasCost, hasProfit := true, true, true
+	for _, item := range items {
+		if item.Basis != out.Basis || item.AsOf != out.AsOf {
+			return out, false
+		}
+		m := item.Monthly
+		if m == nil {
+			hasRevenue, hasCost, hasProfit = false, false, false
+		} else {
+			add(revenue, &hasRevenue, &m.RevenueMicro)
+			add(cost, &hasCost, m.CostMicro)
+			add(profit, &hasProfit, m.ProfitMicro)
+		}
+		known := true
+		if add(share, &known, item.EstimateFen); !known {
+			out.Pending++
+		}
+	}
+	text := func(n *big.Int, known bool) *string {
+		if !known {
+			return nil
+		}
+		s := n.String()
+		return &s
+	}
+	out.EstimateFen = share.String()
+	out.RevenueMicro, out.CostMicro, out.ProfitMicro = text(revenue, hasRevenue), text(cost, hasRevenue && hasCost), text(profit, hasRevenue && hasProfit)
+	return out, valid
 }
 
 // published returns the frozen automatic result when it exists for this month,

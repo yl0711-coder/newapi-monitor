@@ -50,6 +50,23 @@ const MaxMonths = 120
 type Months struct {
 	Months []string `json:"months"`
 }
+
+// MonthTotal is one visible month added up over its customers. A null amount
+// means "not confirmed yet"; pending customers are not part of estimate_fen.
+type MonthTotal struct {
+	Month        string  `json:"month"`
+	Basis        string  `json:"basis"`
+	AsOf         string  `json:"as_of"`
+	RevenueMicro *string `json:"revenue_micro"`
+	CostMicro    *string `json:"cost_micro"`
+	ProfitMicro  *string `json:"profit_micro"`
+	EstimateFen  string  `json:"estimate_fen"`
+	Customers    int     `json:"customers"`
+	Pending      int     `json:"pending"`
+}
+type Totals struct {
+	Months []MonthTotal `json:"months"`
+}
 type CustomerQuery struct {
 	Month, View, Cursor string
 	Limit               int
@@ -65,11 +82,12 @@ type Customers struct {
 // Business accepts no browser-selected principal, agency or source namespace.
 type Business interface {
 	Months(context.Context, string) (Months, error)
+	Totals(context.Context, string) (Totals, error)
 	Customers(context.Context, string, string, CustomerQuery) (Customers, error)
 }
 
 func businessPath(path string) bool {
-	return path == "/me/months" || path == "/me/roster" || path == "/me/usage" || path == "/me/earnings" || path == "/me/daily"
+	return path == "/me/months" || path == "/me/totals" || path == "/me/roster" || path == "/me/usage" || path == "/me/earnings" || path == "/me/daily"
 }
 
 func businessPurpose(path string) string {
@@ -101,7 +119,7 @@ func businessQuery(path, raw string, force bool) (CustomerQuery, error) {
 	if force {
 		return out, ErrInvalid
 	}
-	if path == "/me/months" {
+	if path == "/me/months" || path == "/me/totals" {
 		if raw != "" {
 			return out, ErrInvalid
 		}

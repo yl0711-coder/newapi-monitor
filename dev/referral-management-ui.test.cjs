@@ -21,7 +21,7 @@ const agency='a'.repeat(32),base={state:'shown',version:'1',close_sequence:'2',l
 const listOf=(earnings,extra={})=>({currency:'CNY',agencies:[{id:agency,name:'华东代理',enabled:true,logins:'partner-east',newapi_account:'',method:'profit',rate_bps:'2500',revision:'3',agency_revision:'4',login_state:'s1',earnings}],groups:[],customers:[{group_id:'11',directory_epoch:'d',agency_id:agency,name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000'}],directory_epoch:'d',can_manage:true,can_grant:true,automatic:{enabled:true,checked_at:'1798100000',problem:''},...extra});
 const detailOf=(earnings,extra={})=>({...earnings,problem:'',events:[{action:'earnings.recalculate',reason:'按当前比例和客户关联重新计算',at:'1798100000'}],items:[{group_id:'11',name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000',estimate_fen:'5000',cost_status:'confirmed'},{group_id:'12',name:'乙公司',revenue_micro:'200000000',cost_micro:null,profit_micro:null,estimate_fen:null,cost_status:'pending'}],...extra});
 const linked=listOf(base);linked.agencies.push({...linked.agencies[0],id:'c'.repeat(32),name:'另一代理',logins:''});linked.groups=[{group_id:'11',directory_epoch:'d',agency_id:agency,revision:'6'},{group_id:'18',directory_epoch:'d',agency_id:'c'.repeat(32),revision:'1'}];
-async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),accounts=[],post=()=>({status:201,body:{resource_id:'x'}}),confirm=true}={}){
+async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),accounts=[],history,post=()=>({status:201,body:{resource_id:'x'}}),confirm=true}={}){
  const nodes=new Map(),calls=[],body=new Node('body');
  for(const id of html.matchAll(/ id="([^"]+)"([^>]*)/g)){const n=new Node();n.hidden=/ hidden/.test(id[2]);nodes.set(id[1],n);}
  const form=nodes.get('partner-form');form.elements={};for(const n of ['name','login','password','method','percent'])form.elements[n]=new Node('input');form.reset=()=>{for(const n of Object.values(form.elements))n.value='';};
@@ -31,6 +31,7 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
  const fetch=async(url,opt)=>{const sent=opt.body?JSON.parse(opt.body):null;calls.push({url,method:opt.method,body:sent,headers:opt.headers});
   const reply=v=>({ok:v.status<400,status:v.status,json:async()=>v.body}),month=new URLSearchParams(url.split('?')[1]).get('month');
   if(opt.method==='POST')return reply(post(url,sent));
+  if(url.endsWith('/management/months'))return reply({status:200,body:history});
   if(url.includes('/earnings?'))return reply({status:200,body:{...(typeof detail==='function'?detail():detail),month}});
   if(url==='/usage/groups')return reply({status:200,body:{groups:[{id:11,name:'甲公司'},{id:17,name:'示例客户'},{id:18,name:'别家客户'}]}});
   if(url.includes('/accounts?')&&accountsReply)return accountsReply(url,reply);
@@ -80,6 +81,26 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
  const all={...base,estimate_fen:null,customers:1,pending:1};f=await fixture({list:listOf(all)});assert.match(f.text('partner-rows'),/待确认/);assert.doesNotMatch(f.text('partner-rows'),/¥0\.00/);
  f=await fixture({list:listOf(base,{automatic:{enabled:false,checked_at:'0',problem:''}})});assert.match(f.text('partner-automatic'),/未启动/);
  f=await fixture({list:listOf(base,{automatic:{enabled:true,checked_at:'1798100000',problem:'RECON_UNAVAILABLE'}})});assert.match(f.text('partner-automatic'),/连不上对账程序/);
+
+ // Quarter, year and running totals add the months as each one shows them.
+ const row=(month,v={})=>({...base,month,pending:0,cost_micro:'100000000',profit_micro:'400000000',estimate_fen:'10000',...v}),not=(month,state)=>row(month,{state,version:'0',revenue_micro:null,cost_micro:null,profit_micro:null,estimate_fen:'',customers:0});
+ const history={currency:'CNY',months:['2027-01','2026-12','2026-11','2026-10'],agencies:{[agency]:[row('2027-01',{state:'provisional',version:'0',estimate_fen:'333'}),row('2026-12',{estimate_fen:'777'}),not('2026-11','not_generated'),row('2026-10',{state:'paused',estimate_fen:'1'})]}};
+ const choose=async(f,id,value)=>{f.el(id).value=value;f.el(id).emit('change');await flush();};
+ f=await fixture({history});f.el('partner-month').value='2026-12';await choose(f,'partner-unit','quarter');
+ assert.equal(f.el('partner-month').hidden,true);assert.equal(f.el('partner-period').hidden,false);assert.equal(f.el('partner-period').value,'2026-Q4');assert.match(f.text('partner-period'),/2027 年第 1 季度2026 年第 4 季度/);
+ assert.match(f.text('partner-rows'),/¥1,000\.00¥200\.00¥800\.0080\.00%¥7\.78缺 2026-11，未计入/);assert.equal(f.text('partner-share'),'¥7.78');assert.match(f.text('partner-share-note'),/1 位代理商缺月份/);assert.match(f.text('partner-income-period'),/2026 年第 4 季度/);
+ await choose(f,'partner-unit','all');assert.equal(f.el('partner-period').hidden,true);assert.match(f.text('partner-income-period'),/累计（2026-10 至 2027-01）/);assert.equal(f.text('partner-share'),'¥11.11');assert.match(f.text('partner-rows'),/¥11\.11已定稿 ¥7\.78 \+ 未定稿 ¥3\.33缺 2026-11/);
+ const before=f.calls.length;await f.open();assert(!f.calls.slice(before).some(c=>c.url.includes('/earnings?')),'a period has no single month to act on');
+ assert.match(f.text('partner-detail-rows'),/2027-01毛利分账 25%.*¥3\.33未定稿2026-12.*2026-11———　?—未生成未计入合计2026-10.*¥0\.01Finance 已暂停显示合计¥1,500\.00¥300\.00¥1,200\.0080\.00%¥11\.11/);
+ assert.match(f.text('partner-earnings-note'),/各月直接相加.*已定稿 ¥7\.78 \+ 未定稿 ¥3\.33.*缺 2026-11.*2026-10 在 Finance 已暂停/);for(const id of ['partner-recalculate','partner-pause','partner-events'])assert.equal(f.el(id).hidden,true);
+ f.button('partner-detail-rows','2026-12').emit('click');await flush();assert.equal(f.el('partner-detail').hidden,false);assert.equal(f.el('partner-unit').value,'month');assert.equal(f.el('partner-month').value,'2026-12');assert.equal(f.el('partner-detail-month').value,'2026-12');assert.match(f.text('partner-detail-rows'),/甲公司/);assert.equal(f.text('partner-rows-title'),'客户金额');assert.equal(f.el('partner-recalculate').hidden,false);
+ await choose(f,'partner-detail-unit','year');assert.equal(f.el('partner-detail').hidden,false);assert.equal(f.el('partner-period').value,'2026');assert.equal(f.text('partner-rows-title'),'每月金额');await choose(f,'partner-detail-range','2027');assert.equal(f.el('partner-period').value,'2027');assert.match(f.text('partner-detail-summary'),/¥3\.33未定稿，金额会变化统计时间2027 年/);
+ await choose(f,'partner-detail-unit','month');await choose(f,'partner-detail-month','');assert.equal(f.el('partner-detail-month').value,'2026-12','an empty month keeps the current view');
+ const none={...history,agencies:{[agency]:[not('2027-01','not_closed'),row('2026-12',{pending:2,cost_micro:null,profit_micro:null,estimate_fen:'0'}),not('2026-11','not_closed'),not('2026-10','not_closed')]}};
+ f=await fixture({history:none});f.el('partner-month').value='2027-01';await choose(f,'partner-unit','year');assert.match(f.text('partner-rows'),/————没有金额/);assert.equal(f.text('partner-share'),'—');assert.doesNotMatch(f.text('partner-rows'),/¥0\.00/);
+ await choose(f,'partner-period','2026');assert.match(f.text('partner-rows'),/¥500\.00待确认待确认—待确认缺 2026-10、2026-11/);assert.equal(f.text('partner-share'),'待确认');
+
+ const idle=listOf(base);idle.agencies.push({...idle.agencies[0],id:'c'.repeat(32),name:'停用代理',enabled:false});f=await fixture({list:idle,history:{...none,agencies:{...none.agencies,['c'.repeat(32)]:none.months.map(m=>not(m,'not_closed'))}}});await choose(f,'partner-unit','all');assert.match(f.text('partner-share-note'),/1 位代理商缺月份/);assert.match(f.text('partner-rows'),/停用代理.*没有金额详情/);
 
  // Finance account: shown state, original password, own password, stop.
  const account={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,own_password:true,original_password:true,credential_revision:'2',last_login_at:'1798100000',last_login_original:true};

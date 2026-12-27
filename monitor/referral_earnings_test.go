@@ -116,6 +116,17 @@ func TestReferralAccountAndEarningsFromManagementPage(t *testing.T) {
 	if w.Code != 200 || len(jsonBody(t, w)["items"].([]any)) != 1 || strings.Contains(w.Body.String(), "activation_token") {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	w = f.request("GET", api+"/management/months", "", one, nil)
+	all := jsonBody(t, w)
+	if w.Code != 200 || all["months"].([]any)[0] != month || all["agencies"].(map[string]any)[id].([]any)[0].(map[string]any)["state"] != "not_closed" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w = f.request("GET", api+"/management/months", "", two, nil); w.Code != 200 || strings.Contains(w.Body.String(), id) {
+		t.Fatal("another manager's agency listed", w.Code, w.Body.String())
+	}
+	if w = f.request("GET", api+"/management/months?month="+month, "", one, nil); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
 	path := api + "/management/agencies/" + id + "/earnings"
 	w = f.request("GET", path+"?month="+month, "", one, nil)
 	if w.Code != 200 || jsonBody(t, w)["latest_sequence"] != "0" {

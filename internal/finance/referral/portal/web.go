@@ -192,7 +192,7 @@ func (s *web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *web) business(w http.ResponseWriter, r *http.Request, path string) {
-	if !s.config.LegacySections && path != "/me/months" && path != "/me/earnings" {
+	if !s.config.LegacySections && path != "/me/months" && path != "/me/totals" && path != "/me/earnings" {
 		http.NotFound(w, r)
 		return
 	}
@@ -218,6 +218,8 @@ func (s *web) business(w http.ResponseWriter, r *http.Request, path string) {
 	var out any
 	if path == "/me/months" {
 		out, e = business.Months(r.Context(), session)
+	} else if path == "/me/totals" {
+		out, e = business.Totals(r.Context(), session)
 	} else {
 		out, e = business.Customers(r.Context(), session, businessPurpose(path), q)
 	}

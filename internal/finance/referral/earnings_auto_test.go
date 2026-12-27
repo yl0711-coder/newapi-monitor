@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -584,6 +585,88 @@ func TestOpenMonthShowsRunningAmountsUntilClose(t *testing.T) {
 	}
 }
 
+// Every month of a partner is added up from what each month itself shows.
+func TestAllMonthsAddUpForBothSides(t *testing.T) {
+	f := autoFixtureFor(t)
+	current := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01")
+	last, _ := time.Parse("2006-01", f.month)
+	older := last.AddDate(0, -2, 0).Format("2006-01")
+	gap := last.AddDate(0, -1, 0).Format("2006-01")
+	f.dir.set(11, "甲公司", 1)
+	f.dir.set(12, "乙公司", 2)
+	f.dir.set(13, "丙公司", 3)
+	first := f.agency(t, "代理一", "profit", 2500, 11, 12)
+	second := f.agency(t, "代理二", "profit", 2500, 13)
+	one, two := f.partner(t, first, "partner-one"), f.partner(t, second, "partner-two")
+	known := "11,A,1,g,secret-supplier,1,300.000000,100.000000,agreed_allocation,usage,\n"
+	f.recon.add(older, known)
+	f.recon.add(f.month, autoRows)
+	f.recon.open[current] = known
+	if e := f.updateEarnings(t.Context(), time.Now()); e != nil {
+		t.Fatal(e)
+	}
+	// A month closed before the agency existed waits for the manager.
+	if _, e := f.RecalculateEarnings(t.Context(), f.token, f.monitor, f.csrf, "older", first, older, 0); e != nil {
+		t.Fatal(e)
+	}
+	months, all, e := f.ManagementMonths(t.Context(), f.token, f.monitor)
+	if e != nil || !slices.Equal(months, []string{current, f.month, gap, older}) || len(all) != 2 {
+		t.Fatal(months, all, e)
+	}
+	for i, state := range []string{"provisional", "shown", "not_closed", "shown"} {
+		v := all[first][i]
+		if v.Month != months[i] || v.State != state || v.Items != nil {
+			t.Fatal(i, v)
+		}
+		single, _, e := f.EarningsDetail(t.Context(), f.token, f.monitor, first, v.Month)
+		if e != nil || single.EstimateFen != v.EstimateFen || single.PendingCustomers != v.PendingCustomers {
+			t.Fatal(single, v, e)
+		}
+	}
+	read := func(get func(string) *httptest.ResponseRecorder) (portal.Totals, string) {
+		t.Helper()
+		var out portal.Totals
+		w := get("/me/totals")
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return out, w.Body.String()
+	}
+	out, body := read(one)
+	if len(out.Months) != 3 || out.Months[0].Month != current || out.Months[0].Basis != "current-calculation" || out.Months[0].AsOf == "" || out.Months[0].EstimateFen != "5000" || *out.Months[0].ProfitMicro != "200000000" {
+		t.Fatal(body)
+	}
+	if v := out.Months[1]; v.Month != f.month || v.Basis != "fixed-close" || *v.RevenueMicro != "500000000" || v.CostMicro != nil || v.ProfitMicro != nil || v.Customers != 2 || v.Pending != 1 {
+		t.Fatal("unknown cost must stay unconfirmed", body)
+	}
+	if out.Months[2].Month != older || *out.Months[2].CostMicro != "100000000" {
+		t.Fatal(body)
+	}
+	for _, private := range []string{"rate", "2500", "method", "secret-supplier", "group", "version", "甲公司"} {
+		if strings.Contains(body, private) {
+			t.Fatal("totals leak", private)
+		}
+	}
+	if out, body = read(two); strings.Contains(body, "300000000") {
+		t.Fatal("agencies are not isolated", out)
+	}
+	if w := one("/me/totals?month=" + current); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	// A paused month leaves the partner's totals, not the manager's.
+	if _, e = f.PauseEarnings(t.Context(), f.token, f.monitor, f.csrf, "hide", first, older, true); e != nil {
+		t.Fatal(e)
+	}
+	if out, body = read(one); len(out.Months) != 2 || strings.Contains(body, older) {
+		t.Fatal(body)
+	}
+	if _, all, e = f.ManagementMonths(t.Context(), f.token, f.monitor); e != nil || all[first][3].State != "paused" {
+		t.Fatal(all, e)
+	}
+	if _, _, e = f.ManagementMonths(t.Context(), f.token, "other-session"); e == nil {
+		t.Fatal("another Monitor session read all months")
+	}
+}
 func TestDeletedGroupCanBeUnlinkedButNotLinked(t *testing.T) {
 	f := autoFixtureFor(t)
 	f.dir.set(11, "甲公司", 1)

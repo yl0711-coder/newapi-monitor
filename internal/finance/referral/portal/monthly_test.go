@@ -46,3 +46,32 @@ func TestMonthlyPublicProjectionStrictMoneyAndFields(t *testing.T) {
 		}
 	}
 }
+
+func TestTotalsClientChecksEveryMonth(t *testing.T) {
+	base := `{"months":[{"month":"2026-12","basis":"current-calculation","as_of":"1798100000","revenue_micro":"500","cost_micro":null,"profit_micro":null,"estimate_fen":"7","customers":2,"pending":1},{"month":"2026-11","basis":"fixed-close","as_of":"","revenue_micro":"480","cost_micro":"160","profit_micro":"320","estimate_fen":"80","customers":1,"pending":0}]}`
+	for name, body := range map[string]string{
+		"valid":          base,
+		"empty":          `{"months":[]}`,
+		"no-list":        `{}`,
+		"unbalanced":     strings.Replace(base, `"320"`, `"321"`, 1),
+		"duplicate":      strings.Replace(base, `"2026-12"`, `"2026-11"`, 1),
+		"negative-share": strings.Replace(base, `"80"`, `"-80"`, 1),
+		"no-time":        strings.Replace(base, `"1798100000"`, `""`, 1),
+		"half-cost":      strings.Replace(base, `"cost_micro":"160"`, `"cost_micro":null`, 1),
+		"pending":        strings.Replace(base, `"pending":1`, `"pending":3`, 1),
+		"rate":           strings.Replace(base, `"pending":0`, `"pending":0,"rate_bps":"2500"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := protocolClient(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != Prefix+"/me/totals" {
+					t.Fatal(r.URL.Path)
+				}
+				return response(200, body), nil
+			})
+			_, err := client.Totals(t.Context(), sampleToken)
+			if (err == nil) != (name == "valid" || name == "empty") {
+				t.Fatal(err)
+			}
+		})
+	}
+}

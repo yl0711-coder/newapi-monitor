@@ -135,6 +135,23 @@ func (c *Client) Months(ctx context.Context, session string) (Months, error) {
 	}
 	return out, nil
 }
+func (c *Client) Totals(ctx context.Context, session string) (Totals, error) {
+	var out Totals
+	if e := c.businessCall(ctx, "/me/totals", session, &out); e != nil {
+		return Totals{}, e
+	}
+	if out.Months == nil || len(out.Months) > MaxMonths {
+		return Totals{}, ErrUnavailable
+	}
+	seen := map[string]bool{}
+	for _, v := range out.Months {
+		if seen[v.Month] || !validTotal(v) {
+			return Totals{}, ErrUnavailable
+		}
+		seen[v.Month] = true
+	}
+	return out, nil
+}
 func (c *Client) Customers(ctx context.Context, session, purpose string, q CustomerQuery) (Customers, error) {
 	var out Customers
 	path := customerPath(purpose)
@@ -166,7 +183,7 @@ func (c *Client) Customers(ctx context.Context, session, purpose string, q Custo
 		if len(item.Ref) != 32 || !token(item.Ref+item.Ref) || item.Month != q.Month || len(item.Alias) == 0 || len(item.Alias) > aliasLimit || (item.Basis != "fixed-close" && item.Basis != "current-calculation") || item.Coverage == "" {
 			return Customers{}, ErrUnavailable
 		}
-		if !validAsOf(item) {
+		if !validAsOf(item.Basis, item.AsOf, item.Month) {
 			return Customers{}, ErrUnavailable
 		}
 		if purpose == "daily" {
@@ -242,22 +259,4 @@ func validDailyCustomer(item Customer) bool {
 		}
 	}
 	return true
-}
-
-// A fixed CSV has no observed computation time. A current calculation must
-// retain its actual canonical timestamp, never its month end as a substitute.
-func validAsOf(item Customer) bool {
-	if item.Basis == "fixed-close" {
-		return item.AsOf == ""
-	}
-	n, e := strconv.ParseInt(item.AsOf, 10, 64)
-	if e != nil || strconv.FormatInt(n, 10) != item.AsOf || n <= 0 || n > 253402300799 {
-		return false
-	}
-	month, e := time.Parse("2006-01", item.Month)
-	if e != nil {
-		return false
-	}
-	from := time.Date(month.Year(), month.Month(), 1, 0, 0, 0, 0, time.FixedZone("CST", 8*3600))
-	return n >= from.Unix()
 }
