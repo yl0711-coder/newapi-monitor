@@ -94,6 +94,9 @@ LABEL org.opencontainers.image.revision="$VCS_REF"
 LABEL org.opencontainers.image.version="$IMAGE_VERSION"
 LABEL org.opencontainers.image.source-manifest-sha256="$SOURCE_MANIFEST_SHA256"
 LABEL org.opencontainers.image.go-version="go1.26.12"
+# Starts without the bytes of a pinned snapshot that was moved off this host.
+# deploy/monitor_backup_bundle.py removes them only while such an image runs.
+LABEL newapi-monitor.snapshot-offload="1"
 WORKDIR /app
 COPY --from=artifacts --chmod=0555 /app /app/monitor
 COPY --from=artifacts --chmod=0444 /buildinfo/source-manifest.json /buildinfo/build-info.json /app/buildinfo/

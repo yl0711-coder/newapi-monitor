@@ -23,7 +23,7 @@ func TestRestorePreMigrationRechecksDurableTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, _, err := verifyPreMigrationSnapshotMode(t.Context(), result.SnapshotDir, "", false)
+	manifest, _, err := verifyPreMigrationSnapshotMode(t.Context(), result.SnapshotDir, "", snapshotFilesSized)
 	if err != nil {
 		t.Fatal(err)
 	}

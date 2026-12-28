@@ -29,7 +29,7 @@ class Offload(unittest.TestCase):
         for d in ("releases", "backup", "state", "remote"): (self.tmp / d).mkdir(mode=0o700)
         self.root, self.backup = self.tmp / "releases", self.tmp / "backup"
         ssh = self.tmp / "ssh"; ssh.write_text(f'#!/bin/sh\nSSH_ORIGINAL_COMMAND="$1" exec {sys.executable} {HERE}/monitor_backup_receive.py {self.tmp}/remote 3\n'); ssh.chmod(0o700)
-        self.ssh, self.s3, self.started, self.now, self.percent = [str(ssh)], S3(), 0, T, 40; self.healthy = True
+        self.ssh, self.s3, self.started, self.now, self.percent = [str(ssh)], S3(), 0, T, 40; self.healthy, self.sheds = True, False
 
     def write(self, path, raw):
         path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(raw)
@@ -51,7 +51,7 @@ class Offload(unittest.TestCase):
     def go(self, is_open=lambda p: False, may_deliver=True):
         with contextlib.redirect_stdout(io.StringIO()):
             return bundle.offload(self.root, self.backup, self.tmp / "state", lambda p: bundle.Bucket(self.s3, "b", "0" * 12, p), lambda image: self.started,
-                                  lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now, percent=lambda p: self.percent, may_deliver=may_deliver, healthy=lambda: self.healthy)
+                                  lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now, percent=lambda p: self.percent, may_deliver=may_deliver, healthy=lambda: self.healthy, sheds=lambda: self.sheds)
     def settle(self, n): self.now = T + n * HOUR + bundle.OBSERVE_SECONDS + 60
     def pins(self): return sorted(p.name[-11] for p in self.backup.glob("pre-migrate-*"))
     def cold(self, name): return sorted(p.name for p in (self.root / name / "cold-backup").rglob("*") if p.is_file())
@@ -66,6 +66,21 @@ class Offload(unittest.TestCase):
         self.assertFalse((a / "retired.json").exists()); self.assertIn("none", self.go())
         n = len(self.s3.objects); self.make(B, 9); self.go(); self.assertEqual((self.cold(B), self.pins()), (self.FULL, ["9"])); self.assertTrue((a / "retired.json").exists())
         self.assertGreater(len(self.s3.objects), n)
+
+    def test_labelled_image_keeps_only_the_record_of_its_snapshot(self):
+        a, pa = self.make(A, 1); snap = self.backup / pa; self.sheds = True; self.go(); self.assertTrue((snap / "monitor.db").exists())
+        self.settle(1)
+        with self.assertRaises(ValueError): self.go(is_open=lambda p: True)
+        self.assertFalse((snap / "OFFLOADED").exists()); self.assertEqual(self.cold(A), self.FULL)
+        self.assertIn(A, self.go()); self.assertEqual(sorted(p.name for p in snap.iterdir()), ["OFFLOADED", "READY", "manifest.json"])
+        self.assertEqual(json.loads((snap / "OFFLOADED").read_text()), {"format_version": 1, "snapshot_dir": pa, "manifest_sha256": hashlib.sha256((snap / "manifest.json").read_bytes()).hexdigest()})
+        self.assertEqual(((snap / "OFFLOADED").stat().st_uid, (snap / "OFFLOADED").stat().st_mode & 0o777), (snap.stat().st_uid, 0o600))
+        self.assertTrue((a / "retired.json").exists()); self.assertIn("none", self.go())
+
+    def test_snapshot_kept_by_an_old_image_goes_after_the_upgrade(self):
+        a, pa = self.make(A, 1); self.settle(1); self.go(); self.assertTrue((self.backup / pa / "monitor.db").exists())
+        self.make(B, 9); self.sheds = True; self.go(); self.assertFalse((self.backup / pa).exists()); self.settle(9); self.go()
+        self.assertEqual(self.pins(), ["9"]); self.assertEqual(len(list(self.backup.glob("pre-migrate-*/*.db"))), 0)
 
     def test_unstable_version_never_replaces_the_stable_rollback(self):
         # 8 was stable. The directory of 11 holds the data 8 left, that of 12 the data 11 left.

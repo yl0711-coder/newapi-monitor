@@ -14,7 +14,9 @@ previous version left. Three rules decide what this host still keeps:
     directory of 11. The others go as soon as both copies are verified.
   - A disk at PRESSURE_PERCENT overrides both: every delivered backup goes, the
     way back only while the short-term host confirms that it still has it.
-Monitor's own current snapshot is its start-up requirement and always stays.
+Monitor's own current snapshot goes with its release only while the running
+image is labelled to start without it; its manifest and a record stay. An older
+image needs the files back first (docs/monitor-operations.md).
 An empty file KEEP-BACKUPS in the releases directory prolongs the observation.
 
   monitor_backup_bundle.py run --config FILE      one pass (from a timer)
@@ -53,6 +55,8 @@ OVERDUE_SECONDS = 3 * 3600     # an undelivered release is a failure from here o
 PRESSURE_PERCENT = 70
 HOLD = "KEEP-BACKUPS"
 HOT_TRIES = 3
+OFFLOADED = "OFFLOADED"         # read by monitor/store_migration_offload.go
+LABEL = "newapi-monitor.snapshot-offload"
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, sqlite3.Error)
 
 
@@ -234,38 +238,48 @@ def opened(paths):
     return False
 
 
-def write_record(path, value):
+def write_record(path, value, owner=None):
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".offload-")
     with os.fdopen(fd, "w") as f:
         json.dump(value, f)
         f.flush()
+        if owner:
+            os.fchown(f.fileno(), owner.st_uid, owner.st_gid)
         os.fsync(f.fileno())
     os.replace(temp, path)
 
 
-def retire(d, pin, members, backup, is_open=opened):
+def retire(d, pin, members, backup, is_open=opened, sheds=False):
     """Remove one release's local copies: exact recorded files only.
 
-    Returns whether everything is gone; Monitor's current snapshot stays.
+    Returns whether everything is gone. Monitor's current snapshot stays unless
+    the running image starts without it (`sheds`); then its manifest, READY and
+    a record remain, so that image still recognises its own migration.
     """
     pins = [json.loads(p.read_text())["snapshot_dir"] for p in backup.glob(".pre-migration-plan-*.json")]
     if len(pins) != 1:
         raise ValueError("Monitor's current snapshot is not clear, nothing removed")
     files = [(p, size) for _, p, size, _ in cold_files(d, members) if os.path.lexists(p)]
     snapshot, current = backup / pin, pins[0] == pin
-    if not current and os.path.lexists(snapshot):
-        if snapshot.is_symlink() or {p.name for p in snapshot.iterdir()} - {"READY", "manifest.json", "monitor.db", "usage-facts.db"}:
+    data, control = {"monitor.db", "usage-facts.db"}, {"READY", "manifest.json", OFFLOADED}
+    if (not current or sheds) and os.path.lexists(snapshot):
+        if snapshot.is_symlink() or {p.name for p in snapshot.iterdir()} - data - control:
             raise ValueError("unexpected files in the snapshot directory")
-        files += [(p, p.lstat().st_size) for p in sorted(snapshot.iterdir(), key=lambda p: p.name != "READY")]
+        files += [(p, p.lstat().st_size) for p in sorted(snapshot.iterdir(), key=lambda p: p.name != "READY")
+                  if not current or p.name in data]
     for p, size in files:
         if plain(p).st_size != size:
             raise ValueError(f"local file changed, nothing removed: {p.name}")
     if is_open([p for p, _ in files]):
         raise ValueError("a backup file is in use, nothing removed")
+    if current and sheds:
+        # First the record: Monitor must be able to start at any point from here.
+        write_record(snapshot / OFFLOADED, {"format_version": 1, "snapshot_dir": pin,
+                                            "manifest_sha256": digest(snapshot / "manifest.json")[1]}, snapshot.stat())
     for p, _ in files:
         p.unlink()
     if current:
-        return False
+        return sheds
     if snapshot.exists():
         snapshot.rmdir()
     (backup / f".pre-migrate-verification-{pin}.json").unlink(missing_ok=True)
@@ -327,9 +341,10 @@ def deliver_all(todo, backup, state, bucket, guard, ssh, now):
 
 
 def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, now=time.time,
-            percent=None, may_deliver=True, healthy=lambda: False):
+            percent=None, may_deliver=True, healthy=lambda: False, sheds=lambda: False):
     """`since(candidate image)`: start time of a healthy Monitor running it, else None.
 
+    `sheds()`: the running image starts without the files of its own snapshot.
     `healthy()`: Monitor is healthy on any image, e.g. after a rollback. An
     overdue backup is then delivered too, or it would stay here for good.
     """
@@ -368,7 +383,7 @@ def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, n
         if d == keep or not (d / RECORD).exists() or (d / "retired.json").exists():
             continue
         had = any(os.path.lexists(p) for _, p, _, _ in cold_files(d, members))
-        if retire(d, pin, members, backup, is_open):
+        if retire(d, pin, members, backup, is_open, sheds()):
             write_record(d / "retired.json", {"at": now()})
             had = True
         if had:
@@ -495,7 +510,8 @@ def run(config):
             backup, _ = routes.check(host.release_journal(state), *routes.inspect("nexusapi-monitor"))
             print(offload(root, backup, state, lambda p: Bucket(aws, cfg["bucket"], cfg["owner"], p), since,
                           lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"], may_deliver=may_deliver,
-                          healthy=lambda: since() is not None))
+                          healthy=lambda: since() is not None,
+                          sheds=lambda: routes.inspect("nexusapi-monitor")[0]["Config"]["Labels"].get(LABEL) == "1"))
             host.receipt(state, "release.ok")
             (state / "release.failed").unlink(missing_ok=True)
         except BaseException:

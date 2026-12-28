@@ -1582,6 +1582,9 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 		return "", errMeterBackupWaiting
 	}
 	sourceBytes, err := preflightBackupSources(dir, paths...)
+	if err == nil {
+		err = m.storageAdmitsBackup(dir, sourceBytes)
+	}
 	if err != nil {
 		failedAt := time.Now().Unix()
 		m.storeBackupSetLastFailure.Store(failedAt)
