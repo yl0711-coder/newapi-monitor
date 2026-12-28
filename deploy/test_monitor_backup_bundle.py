@@ -1,5 +1,6 @@
 """Release backups leave the host only as two verified copies."""
 import contextlib, hashlib, io, json, os, shutil, sys, tempfile, unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -126,6 +127,12 @@ class Offload(unittest.TestCase):
         a, _ = self.make(A, 1); self.settle(1); plan = self.backup / ".pre-migration-plan-x.json"; raw = plan.read_text(); plan.unlink()
         with self.assertRaisesRegex(ValueError, "not clear"): self.go()
         self.assertEqual(self.cold(A), self.FULL); plan.write_text(raw); (a / "switched.json").unlink(); self.assertIn("nothing", self.go()); self.assertEqual(self.cold(A), self.FULL)
+
+    def test_catch_up_set_is_delivered_the_same_day(self):
+        at = lambda h: datetime(2026, 12, 28, h, 35, tzinfo=timezone.utc); go = lambda h: bundle.leftover_set(self.backup, "05:40", at(h))
+        self.assertFalse(go(9)); f = self.backup / "backup-set-20261228-035944.045881019.json"; f.touch(); self.assertFalse(go(9))
+        f.rename(self.backup / "backup-set-20261228-071254.067611650.json"); self.assertEqual((go(7), go(9), go(23)), (False, True, True))
+        self.assertFalse(bundle.leftover_set(self.backup, "05:40", datetime(2026, 12, 29, 9, tzinfo=timezone.utc)))
 
     def test_receiver_keeps_three_and_gives_a_backup_back(self):
         a, pa = self.make(A, 1); want = {"data__token-meter.db": (a / "cold-backup/data/token-meter.db").read_bytes(), "snapshot__monitor.db": (self.backup / pa / "monitor.db").read_bytes()}

@@ -381,6 +381,17 @@ def unpack(bundle, output):
     return sorted(manifest["members"])
 
 
+def leftover_set(backup, slot, now):
+    """A hot set written after today's daily slot, e.g. Monitor's own catch-up after a release.
+
+    The daily job would only pick it up tomorrow. Before 08:00 UTC that job is
+    due or running anyway, and an older set is not what it accepts as today's.
+    """
+    earliest = now.strftime("%Y%m%d-") + slot.replace(":", "") + "00"
+    return now.hour >= 8 and any(re.fullmatch(r"backup-set-[0-9]{8}-[0-9]{6}\.[0-9]{9}\.json", p.name) and p.name[11:26] >= earliest
+                                 for p in backup.glob("backup-set-*.json"))
+
+
 def fetch(ssh, name, output, guard):
     """Bring one release backup back over the internal network, verified twice."""
     if not re.fullmatch(NAME, name):
@@ -462,6 +473,10 @@ def run(config):
             raise
         finally:
             held.__exit__(None, None, None)
+    # Both locks are free again; the daily job verifies, delivers and removes the set.
+    if leftover_set(backup, cfg.get("slot", "05:40"), datetime.now(timezone.utc)):
+        subprocess.run(["systemctl", "start", "--no-block", "nexus-offsite-backup.service"], check=True, timeout=20)
+        print("started delivery of a newer hot backup")
 
 
 def main():
