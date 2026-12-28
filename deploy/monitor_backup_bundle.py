@@ -14,8 +14,8 @@ previous version left. Three rules decide what this host still keeps:
     directory of 11. The others go as soon as both copies are verified.
   - A disk at PRESSURE_PERCENT overrides both: every delivered backup goes, the
     way back only while the short-term host confirms that it still has it.
-Monitor's own current snapshot goes with its release only while the running
-image is labelled to start without it; its manifest and a record stay. An older
+Monitor's own current snapshot goes only once its release is stable, whatever the
+disk, and while the running image is labelled to start without it; its manifest and a record stay. An older
 image needs the files back first (docs/monitor-operations.md).
 An empty file KEEP-BACKUPS in the releases directory prolongs the observation.
 
@@ -383,7 +383,7 @@ def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, n
         if d == keep or not (d / RECORD).exists() or (d / "retired.json").exists():
             continue
         had = any(os.path.lexists(p) for _, p, _, _ in cold_files(d, members))
-        if retire(d, pin, members, backup, is_open, sheds()):
+        if retire(d, pin, members, backup, is_open, stable and sheds()):
             write_record(d / "retired.json", {"at": now()})
             had = True
         if had:

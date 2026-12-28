@@ -77,6 +77,13 @@ class Offload(unittest.TestCase):
         self.assertEqual(((snap / "OFFLOADED").stat().st_uid, (snap / "OFFLOADED").stat().st_mode & 0o777), (snap.stat().st_uid, 0o600))
         self.assertTrue((a / "retired.json").exists()); self.assertIn("none", self.go())
 
+    def test_current_snapshot_stays_until_its_release_is_stable(self):
+        # 16 was never stable, so its directory is the way back and 17 is delivered first.
+        self.sheds = True; self.make(B, 1); self.go(); a, pa = self.make(C, 4); snap = self.backup / pa
+        for self.percent in (40, 75):
+            self.go(); self.assertTrue((snap / "monitor.db").exists()); self.assertFalse((snap / "OFFLOADED").exists())
+        self.percent = 40; self.settle(4); self.go(); self.assertFalse((snap / "monitor.db").exists()); self.assertTrue((snap / "OFFLOADED").exists())
+
     def test_snapshot_kept_by_an_old_image_goes_after_the_upgrade(self):
         a, pa = self.make(A, 1); self.settle(1); self.go(); self.assertTrue((self.backup / pa / "monitor.db").exists())
         self.make(B, 9); self.sheds = True; self.go(); self.assertFalse((self.backup / pa).exists()); self.settle(9); self.go()
