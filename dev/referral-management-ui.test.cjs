@@ -170,7 +170,7 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
   const undecided=listOf(none);undecided.agencies[0]={...undecided.agencies[0],method:'',rate_bps:null};
   f=await fixture({list:undecided,detail:detailOf(none,{items:[item]})});assert.match(f.text('partner-rows'),/分配规则待定1 家¥300\.00¥100\.00¥200\.0066\.67%待定/);assert.doesNotMatch(f.text('partner-rows'),/本月按|待确认/);
   assert.equal(f.text('partner-share'),'—');assert.match(f.text('partner-share-note'),/1 位代理商分配规则待定，未计入/);assert.equal(f.text('partner-income'),'¥300.00');
-  await f.open();assert.match(f.text('partner-detail-subtitle'),/分配规则待定/);assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.0066\.67%待定/);assert.match(f.text('partner-earnings-note'),/本月分配规则待定，没有可分金额。第 1 版/);
+  await f.open();assert.match(f.text('partner-detail-subtitle'),/分配规则待定/);assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.0066\.67%待定/);assert.match(f.text('partner-earnings-note'),/当前分配规则待定，没有可分金额。第 1 版/);
   // The rule was set later: the finished month stays and says how to add it.
   const later=listOf(none);f=await fixture({list:later,detail:detailOf(none,{items:[item]})});assert.match(f.text('partner-rows'),/毛利分账 25%本月分配规则待定/);await f.open();assert.match(f.text('partner-earnings-note'),/请点“重新计算本月”/);
   const running={...none,state:'provisional',version:'0',latest_sequence:'0'};const live=listOf(running);live.agencies[0]={...live.agencies[0],method:'',rate_bps:null};f=await fixture({list:live,detail:detailOf(running,{items:[item]})});assert.match(f.text('partner-rows'),/待定（未定稿）/);await f.open();assert.match(f.text('partner-earnings-note'),/分配规则待定，只显示消费、成本、毛利和毛利率/);
@@ -179,6 +179,8 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
   f=await fixture({list:undecided,history:{currency:'CNY',months:['2026-12','2026-11'],agencies:{[agency]:[month('2026-12',{}),month('2026-11',ruled)]}}});f.el('partner-unit').value='all';f.el('partner-unit').emit('change');await flush();
   assert.equal(f.text('partner-income'),'¥600.00');assert.equal(f.text('partner-share'),'¥50.00');assert.match(f.text('partner-rows'),/¥50\.002026-12 分配规则待定，未计入/);await f.open();assert.match(f.text('partner-detail-rows'),/2026-12分配规则待定¥300\.00.*待定.*2026-11毛利分账 25%¥300\.00.*¥50\.00.*合计¥600\.00/);
   f=await fixture({list:undecided,history:{currency:'CNY',months:['2026-12'],agencies:{[agency]:[month('2026-12',{})]}}});f.el('partner-unit').value='all';f.el('partner-unit').emit('change');await flush();assert.equal(f.text('partner-share'),'—');assert.match(f.text('partner-rows'),/66\.67%待定/);}
+ // Taking the rule back says that finished months hide their share as well.
+ f=await fixture();f.button('partner-rows','编辑').emit('click');assert.match(f.text('partner-rule-hint'),/修改只影响还没定稿的月份/);f.form.elements.method.value='';f.form.elements.method.emit('change');assert.match(f.text('partner-rule-hint'),/所有月份（包括已定稿的）都不显示可分金额/);assert.doesNotMatch(f.text('partner-rule-hint'),/修改只影响/);
  // Opening another partner never leaves the previous partner's account buttons.
  {const other='c'.repeat(32),two=listOf(base);two.agencies.push({...two.agencies[0],id:other,name:'另一代理',logins:'partner-west'});
   const row={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,original_password:true,own_password:false,credential_revision:'2',last_login_at:'0'};let fail;

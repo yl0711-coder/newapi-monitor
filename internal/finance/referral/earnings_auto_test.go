@@ -771,7 +771,7 @@ func TestCommissionRuleMayStayOpen(t *testing.T) {
 			t.Fatal(month, w.Body.String())
 		}
 		d, _, e := f.EarningsDetail(t.Context(), f.token, f.monitor, agency, month)
-		if e != nil || (d.Method == "") != (fen == "") || d.PendingCustomers != 0 || d.Customers != 1 || *d.ProfitMicro != "200000000" || (d.Items[0].Estimated == nil) != (fen == "") {
+		if e != nil || (d.Method == "") != (fen == "") || d.PendingCustomers != 0 || d.Customers != 1 || *d.ProfitMicro != "200000000" || (d.Items[0].Estimated == nil) != (fen == "") || fen != "" && d.EstimateFen != fen {
 			t.Fatal(month, d, e)
 		}
 	}
@@ -794,11 +794,15 @@ func TestCommissionRuleMayStayOpen(t *testing.T) {
 	expect(f.month, "3000")
 	save("", 0)
 	update()
-	expect(f.month, "3000")
+	expect(f.month, "") // Hidden on both sides; the stored result stays.
 	expect(current, "")
 	f.recon.add(f.month, known) // A newer close keeps the month's own rule.
 	update()
+	expect(f.month, "")
+	save("profit", 2500) // Setting a rule brings the finished amount back unchanged.
 	expect(f.month, "3000")
+	expect(current, "5000")
+	save("", 0)
 	report, e := f.ManagementReport(t.Context(), f.token, f.monitor, f.month)
 	if e != nil || report.Catalog.Agencies[0].Method != "" || report.Catalog.Agencies[0].RateBPS != nil {
 		t.Fatal(report.Catalog, e)

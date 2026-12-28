@@ -821,6 +821,13 @@ func (a *ContractTerms) earningsView(ctx context.Context, q rowsQueryer, agency,
 	if out.Items, e = a.earningsItems(ctx, q, head.edition); e != nil {
 		return out, e
 	}
+	open, e := a.hideOpenRule(ctx, q, agency, out.Items)
+	if e != nil {
+		return out, e
+	}
+	if open {
+		out.Method, out.RateBPS = "", 0
+	}
 	out.total()
 	return out, nil
 }
@@ -1086,6 +1093,24 @@ func (a *ContractTerms) PartnerMonths(ctx context.Context, token string, p ident
 	return
 }
 
+// hideOpenRule removes the share of a finished month from Finance and Monitor
+// while the agency has no commission rule, and reports whether that is so. The
+// stored result stays as it is and shows again once a rule is set. The changed
+// ID keeps one paged view from mixing both forms.
+func (a *ContractTerms) hideOpenRule(ctx context.Context, q rowsQueryer, agency string, items []EarningsItem) (bool, error) {
+	var open bool
+	if e := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM ref_management_agency WHERE agency_id=? AND site_id=? AND source_epoch=? AND ruled=0)", agency, a.site, a.epoch).Scan(&open); e != nil || !open {
+		return false, e
+	}
+	for i := range items {
+		if !items[i].Unruled {
+			items[i].ID = digest(items[i].ID + "\x00open-rule")[:32]
+			items[i].Unruled, items[i].Estimated = true, nil
+		}
+	}
+	return true, nil
+}
+
 // PartnerEarnings reads the frozen result of the signed-in partner, or the
 // running amounts of a month that is not finalized yet. managed is
 // true once automatic earnings own the month, including while it is paused, so
@@ -1113,6 +1138,9 @@ func (a *ContractTerms) PartnerEarnings(ctx context.Context, token string, p ide
 			}
 		} else if !head.paused {
 			if items, e = a.earningsItems(ctx, tx, head.edition); e != nil {
+				return e
+			}
+			if _, e = a.hideOpenRule(ctx, tx, row.AgencyID, items); e != nil {
 				return e
 			}
 		}
