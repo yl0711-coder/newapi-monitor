@@ -29,7 +29,7 @@ class Offload(unittest.TestCase):
         for d in ("releases", "backup", "state", "remote"): (self.tmp / d).mkdir(mode=0o700)
         self.root, self.backup = self.tmp / "releases", self.tmp / "backup"
         ssh = self.tmp / "ssh"; ssh.write_text(f'#!/bin/sh\nSSH_ORIGINAL_COMMAND="$1" exec {sys.executable} {HERE}/monitor_backup_receive.py {self.tmp}/remote 3\n'); ssh.chmod(0o700)
-        self.ssh, self.s3, self.started, self.now, self.percent = [str(ssh)], S3(), 0, T, 40
+        self.ssh, self.s3, self.started, self.now, self.percent = [str(ssh)], S3(), 0, T, 40; self.healthy = True
 
     def write(self, path, raw):
         path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(raw)
@@ -51,7 +51,7 @@ class Offload(unittest.TestCase):
     def go(self, is_open=lambda p: False, may_deliver=True):
         with contextlib.redirect_stdout(io.StringIO()):
             return bundle.offload(self.root, self.backup, self.tmp / "state", lambda p: bundle.Bucket(self.s3, "b", "0" * 12, p), lambda image: self.started,
-                                  lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now, percent=lambda p: self.percent, may_deliver=may_deliver)
+                                  lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now, percent=lambda p: self.percent, may_deliver=may_deliver, healthy=lambda: self.healthy)
     def settle(self, n): self.now = T + n * HOUR + bundle.OBSERVE_SECONDS + 60
     def pins(self): return sorted(p.name[-11] for p in self.backup.glob("pre-migrate-*"))
     def cold(self, name): return sorted(p.name for p in (self.root / name / "cold-backup").rglob("*") if p.is_file())
@@ -93,9 +93,31 @@ class Offload(unittest.TestCase):
         with self.assertRaises(bundle.ERRORS): self.go()
         self.assertEqual(self.cold(A), self.FULL); self.ssh = ok
         self.percent = 40; self.go(); self.assertEqual(self.cold(A), self.FULL)
-        self.make(B, 2); self.percent, self.ssh = 75, ["/bin/false"]  # delivery of B fails, A still leaves
+        self.make(B, 2); self.percent, self.ssh = 75, ["/bin/false"]  # the way back stays while its copy is unconfirmed
         with self.assertRaises(bundle.ERRORS): self.go()
-        self.assertEqual((self.cold(A), self.cold(B)), (self.NONE, self.FULL)); self.ssh = ok; self.go(); self.assertEqual((self.cold(B), self.pins()), (self.NONE, ["2"]))
+        self.assertEqual((self.cold(A), self.cold(B)), (self.FULL, self.FULL)); self.ssh = ok; self.s3.fail = True  # B fails, A still leaves
+        with self.assertRaises(bundle.ERRORS): self.go()
+        self.assertEqual((self.cold(A), self.cold(B)), (self.NONE, self.FULL)); self.s3.fail = False; self.go(); self.assertEqual((self.cold(B), self.pins()), (self.NONE, ["2"]))
+
+    def test_full_disk_keeps_the_way_back_if_its_copy_was_rotated_out(self):
+        self.make(A, 1); self.go(); shutil.rmtree(self.tmp / "remote/release" / A); self.percent = 75; self.go(); self.assertEqual(self.cold(A), self.FULL)
+
+    def test_rolled_back_release_is_delivered_but_never_stable(self):
+        self.make(A, 1); self.started = None; self.go(); self.assertEqual(self.remote(), [])
+        self.healthy = False; self.settle(1)
+        with self.assertRaises(ValueError): self.go()
+        self.healthy = True; self.assertIn("observing", self.go()); self.assertEqual((self.remote(), self.cold(A)), ([A], self.FULL))
+
+    def test_marker_on_a_full_disk_does_not_stop_the_cleanup(self):
+        self.make(A, 1); self.go(); self.settle(1); real = bundle.write_record
+        def full(path, value):
+            if path.name == "stable.json": raise OSError(28, "No space left on device")
+            real(path, value)
+        bundle.write_record = full; self.addCleanup(setattr, bundle, "write_record", real)
+        self.go(); self.assertEqual(self.cold(A), self.NONE)
+
+    def test_hot_delivery_attempts_are_limited_per_set(self):
+        state = self.tmp / "state"; self.assertEqual([bundle.may_retry(state, "x") for _ in range(5)], [True] * 3 + [False] * 2); self.assertTrue(bundle.may_retry(state, "y"))
 
     def test_any_failure_keeps_everything(self):
         self.make(A, 1); self.settle(1); ok = self.ssh
@@ -129,7 +151,7 @@ class Offload(unittest.TestCase):
         self.assertEqual(self.cold(A), self.FULL); plan.write_text(raw); (a / "switched.json").unlink(); self.assertIn("nothing", self.go()); self.assertEqual(self.cold(A), self.FULL)
 
     def test_catch_up_set_is_delivered_the_same_day(self):
-        at = lambda h: datetime(2026, 12, 28, h, 35, tzinfo=timezone.utc); go = lambda h: bundle.leftover_set(self.backup, "05:40", at(h))
+        at = lambda h: datetime(2026, 12, 28, h, 35, tzinfo=timezone.utc); go = lambda h: bool(bundle.leftover_set(self.backup, "05:40", at(h)))
         self.assertFalse(go(9)); f = self.backup / "backup-set-20261228-035944.045881019.json"; f.touch(); self.assertFalse(go(9))
         f.rename(self.backup / "backup-set-20261228-071254.067611650.json"); self.assertEqual((go(7), go(9), go(23)), (False, True, True))
         self.assertFalse(bundle.leftover_set(self.backup, "05:40", datetime(2026, 12, 29, 9, tzinfo=timezone.utc)))

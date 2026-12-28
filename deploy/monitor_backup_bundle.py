@@ -12,7 +12,8 @@ previous version left. Three rules decide what this host still keeps:
   - Until then one backup stays: the one taken when the last stable version was
     left. With 8 -> 11 -> 12 and 11 never stable, that is the backup in the
     directory of 11. The others go as soon as both copies are verified.
-  - A disk at PRESSURE_PERCENT overrides both: every delivered backup goes.
+  - A disk at PRESSURE_PERCENT overrides both: every delivered backup goes, the
+    way back only while the short-term host confirms that it still has it.
 Monitor's own current snapshot is its start-up requirement and always stays.
 An empty file KEEP-BACKUPS in the releases directory prolongs the observation.
 
@@ -51,6 +52,7 @@ OBSERVE_SECONDS = 6 * 3600
 OVERDUE_SECONDS = 3 * 3600     # an undelivered release is a failure from here on
 PRESSURE_PERCENT = 70
 HOLD = "KEEP-BACKUPS"
+HOT_TRIES = 3
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, sqlite3.Error)
 
 
@@ -282,14 +284,17 @@ def observe(root, newest, since, now):
     if (d / "stable.json").exists():
         return True
     if since is None:
-        write_record(d / "unsettled.json", {"at": now})
+        # A full disk must not stop the clean-up that follows.
+        with contextlib.suppress(OSError):
+            write_record(d / "unsettled.json", {"at": now})
         return False
     start = max(newest[0], since)
     if (d / "unsettled.json").exists():
         start = max(start, json.loads((d / "unsettled.json").read_text())["at"])
     if now - start < OBSERVE_SECONDS or (root / HOLD).exists():
         return False
-    write_record(d / "stable.json", {"at": now})
+    with contextlib.suppress(OSError):
+        write_record(d / "stable.json", {"at": now})
     return True
 
 
@@ -322,8 +327,12 @@ def deliver_all(todo, backup, state, bucket, guard, ssh, now):
 
 
 def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, now=time.time,
-            percent=None, may_deliver=True):
-    """`since(candidate image)`: start time of a healthy Monitor running it, else None."""
+            percent=None, may_deliver=True, healthy=lambda: False):
+    """`since(candidate image)`: start time of a healthy Monitor running it, else None.
+
+    `healthy()`: Monitor is healthy on any image, e.g. after a rollback. An
+    overdue backup is then delivered too, or it would stay here for good.
+    """
     todo = releases(root)
     if not todo:
         return "nothing to do"
@@ -335,7 +344,8 @@ def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, n
         verified = (backup / f".pre-migrate-verification-{newest[2]}.json").exists()
         if not may_deliver:
             notes.append("waiting: the daily backup window")
-        elif started is not None and now() - newest[0] >= STABLE_SECONDS and verified:
+        elif verified and now() - newest[0] >= STABLE_SECONDS and (
+                started is not None or now() - waiting[0][0] >= OVERDUE_SECONDS and healthy()):
             try:
                 deliver_all(todo, backup, state, bucket, guard, ssh, now)
             except ERRORS as e:
@@ -345,7 +355,14 @@ def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, n
         else:
             notes.append("waiting: the newest release is not settled yet")
     pressed = (percent or used_percent)(root) >= PRESSURE_PERCENT
-    keep = None if stable or pressed else keeper(todo)
+    keep = None if stable else keeper(todo)
+    if keep and pressed and (keep / RECORD).exists():
+        # Still the way back: give it up only while the quick copy is really there.
+        try:
+            if keep.name in request(ssh, "bstatus release", stdin=subprocess.DEVNULL)["bundles"]:
+                keep = None
+        except ERRORS as e:
+            notes.append(f"rollback copy kept, short-term host not confirmed: {e}")
     removed = []
     for _, d, pin, members in todo:
         if d == keep or not (d / RECORD).exists() or (d / "retired.json").exists():
@@ -382,14 +399,26 @@ def unpack(bundle, output):
 
 
 def leftover_set(backup, slot, now):
-    """A hot set written after today's daily slot, e.g. Monitor's own catch-up after a release.
+    """Newest hot set written after today's daily slot, e.g. Monitor's own catch-up.
 
     The daily job would only pick it up tomorrow. Before 08:00 UTC that job is
     due or running anyway, and an older set is not what it accepts as today's.
     """
     earliest = now.strftime("%Y%m%d-") + slot.replace(":", "") + "00"
-    return now.hour >= 8 and any(re.fullmatch(r"backup-set-[0-9]{8}-[0-9]{6}\.[0-9]{9}\.json", p.name) and p.name[11:26] >= earliest
-                                 for p in backup.glob("backup-set-*.json"))
+    names = sorted(p.name for p in backup.glob("backup-set-*.json")
+                   if re.fullmatch(r"backup-set-[0-9]{8}-[0-9]{6}\.[0-9]{9}\.json", p.name) and p.name[11:26] >= earliest)
+    return names[-1] if now.hour >= 8 and names else None
+
+
+def may_retry(state, name):
+    """Count delivery starts per hot set: every attempt uploads a new S3 copy."""
+    path = state / "hot-delivery.json"
+    last = json.loads(path.read_text()) if path.exists() else {}
+    tries = last["tries"] if last.get("set") == name else 0
+    if tries >= HOT_TRIES:
+        return False
+    write_record(path, {"set": name, "tries": tries + 1})
+    return True
 
 
 def fetch(ssh, name, output, guard):
@@ -433,10 +462,10 @@ def run(config):
             raise ValueError(f"AWS {options[1]} rejected the request: {m[1] if m else r.returncode}")
         return r.stdout
 
-    def since(image):
+    def since(image=None):
         info = routes.inspect("nexusapi-monitor")[0]
         s = info["State"]
-        if info["Config"]["Image"] != image or s["Status"] != "running" or s["Health"]["Status"] != "healthy":
+        if image and info["Config"]["Image"] != image or s["Status"] != "running" or s["Health"]["Status"] != "healthy":
             return None
         return datetime.fromisoformat(s["StartedAt"][:19] + "+00:00").timestamp()
 
@@ -465,7 +494,8 @@ def run(config):
         try:
             backup, _ = routes.check(host.release_journal(state), *routes.inspect("nexusapi-monitor"))
             print(offload(root, backup, state, lambda p: Bucket(aws, cfg["bucket"], cfg["owner"], p), since,
-                          lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"], may_deliver=may_deliver))
+                          lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"], may_deliver=may_deliver,
+                          healthy=lambda: since() is not None))
             host.receipt(state, "release.ok")
             (state / "release.failed").unlink(missing_ok=True)
         except BaseException:
@@ -474,7 +504,11 @@ def run(config):
         finally:
             held.__exit__(None, None, None)
     # Both locks are free again; the daily job verifies, delivers and removes the set.
-    if leftover_set(backup, cfg.get("slot", "05:40"), datetime.now(timezone.utc)):
+    left = leftover_set(backup, cfg.get("slot", "05:40"), datetime.now(timezone.utc))
+    if left and not may_retry(state, left):
+        host.receipt(state, "release.failed")
+        raise ValueError(f"hot backup still not delivered after {HOT_TRIES} attempts")
+    if left:
         subprocess.run(["systemctl", "start", "--no-block", "nexus-offsite-backup.service"], check=True, timeout=20)
         print("started delivery of a newer hot backup")
 
