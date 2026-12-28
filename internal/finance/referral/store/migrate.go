@@ -71,8 +71,11 @@ var automaticEarningsSQL string
 //go:embed schema/020_original_password.sql
 var originalPasswordSQL string
 
+//go:embed schema/021_optional_rule.sql
+var optionalRuleSQL string
+
 func migrationScripts() []string {
-	return []string{foundationSQL, recoverySQL, identitySQL, accountsSQL, staffAccessSQL, accountDirectorySQL, agencySetupSQL, contractTimelinesSQL, organizationHistorySQL, reconSnapshotsSQL, reconStagingSQL, calculationTrialsSQL, publicationSQL, estimatePublicationSQL, dailySourcesSQL, sourceAdmissionSQL, revenueMethodSQL, managementConfigSQL, automaticEarningsSQL, originalPasswordSQL}
+	return []string{foundationSQL, recoverySQL, identitySQL, accountsSQL, staffAccessSQL, accountDirectorySQL, agencySetupSQL, contractTimelinesSQL, organizationHistorySQL, reconSnapshotsSQL, reconStagingSQL, calculationTrialsSQL, publicationSQL, estimatePublicationSQL, dailySourcesSQL, sourceAdmissionSQL, revenueMethodSQL, managementConfigSQL, automaticEarningsSQL, originalPasswordSQL, optionalRuleSQL}
 }
 
 // Initialize explicitly installs the foundation on a new, private database.

@@ -86,6 +86,7 @@ type PublicCustomer struct {
 	Until          string                  `json:"until"`
 	UsageMicro     *string                 `json:"usage_micro,omitempty"`
 	EstimateFen    *string                 `json:"estimate_fen,omitempty"`
+	AmountsOnly    bool                    `json:"-"` // Automatic month without a commission rule.
 	EstimateStatus string                  `json:"estimate_status,omitempty"`
 	Days           []PublicOrganizationDay `json:"days,omitempty"`
 	DailyCostBasis string                  `json:"daily_cost_basis,omitempty"`

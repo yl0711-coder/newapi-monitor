@@ -193,6 +193,9 @@ func (c *Client) Customers(ctx context.Context, session, purpose string, q Custo
 		} else if len(item.Days) != 0 || item.DailyCostBasis != "" {
 			return Customers{}, ErrUnavailable
 		}
+		if item.AmountsOnly && (purpose != "estimate" || item.Monthly == nil || item.EstimateFen != nil) {
+			return Customers{}, ErrUnavailable
+		}
 		if item.Monthly != nil && (purpose != "estimate" || !validMonthly(item.Monthly, item.EstimateFen)) {
 			return Customers{}, ErrUnavailable
 		}

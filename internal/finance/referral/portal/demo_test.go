@@ -82,7 +82,7 @@ func TestPartnerPageHasNoReviewWording(t *testing.T) {
 		if body == "" {
 			t.Fatal("nothing served", path)
 		}
-		for _, word := range []string{"定稿", "待确认", "待核对", "未确认", "预计", "暂估", "会变化", "为准", "未计入", "不平", "核查", "未获准", "已失效", "疑问", "有误", "异常"} {
+		for _, word := range []string{"定稿", "待确认", "待核对", "未确认", "预计", "暂估", "会变化", "为准", "未计入", "不平", "核查", "未获准", "已失效", "疑问", "有误", "异常", "待定", "暂不设置", "分配规则"} {
 			if strings.Contains(body, word) {
 				t.Errorf("%s shows partners %q", path, word)
 			}

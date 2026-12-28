@@ -35,7 +35,7 @@ var (
 	ErrRecovery      = errors.New("referral recovery reconciliation required")
 )
 
-const SchemaVersion = 20
+const SchemaVersion = 21
 
 type Options struct {
 	Directory   string
@@ -145,8 +145,9 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	if s.id, e = verify(ctx, s.writer, o); e != nil {
 		return nil, e
 	}
+	// A restored backup is verified above but arrives without WAL.
 	var journal string
-	if e = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); e != nil || journal != "wal" {
+	if e = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); e != nil || journal != "wal" {
 		return nil, ErrSchema
 	}
 	if s.reader, e = openDB(ctx, path, true); e != nil {

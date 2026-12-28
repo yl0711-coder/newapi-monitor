@@ -24,7 +24,7 @@ import (
 var ErrEarningsOverlap = errors.New("customer already counted for another agency this month")
 
 // ErrEarningsUnready means the month has no finalized close, or the agency has
-// no saved commission rule. It is not a zero amount.
+// no saved configuration. It is not a zero amount.
 var ErrEarningsUnready = errors.New("monthly earnings prerequisites are not ready")
 
 const earningsActor, earningsAdopt = "monitor.earnings", "earnings.adopt"
@@ -43,7 +43,7 @@ type EarningsGroup struct {
 // the current ones when a manager recalculates a month, or the ones in force
 // when the close was adopted for the automatic first result.
 type EarningsPlan struct {
-	AgencyID, Method  string
+	AgencyID, Method  string // Method "" means that no commission rule is agreed.
 	RateBPS, Revision int64
 	Groups            []EarningsGroup
 }
@@ -62,6 +62,7 @@ type EarningsItem struct {
 	GroupID, RevenueMicro             int64
 	CostMicro, ProfitMicro, Estimated *int64
 	AsOf                              int64 // Computation time of an open month; 0 when finalized.
+	Unruled                           bool  // No commission rule: Estimated is absent, not pending.
 }
 type EarningsEvent struct {
 	Action, Reason string
@@ -268,7 +269,7 @@ func (a *ContractTerms) EarningsPlan(ctx context.Context, agency string) (Earnin
 func (a *ContractTerms) earningsPlan(ctx context.Context, q rowsQueryer, agency string) (EarningsPlan, error) {
 	out := EarningsPlan{AgencyID: agency}
 	var enabled bool
-	e := q.QueryRowContext(ctx, "SELECT m.method,m.rate_bps,m.revision,a.enabled FROM ref_management_agency m JOIN ref_agency a ON a.id=m.agency_id WHERE m.agency_id=? AND m.site_id=? AND m.source_epoch=?", agency, a.site, a.epoch).Scan(&out.Method, &out.RateBPS, &out.Revision, &enabled)
+	e := q.QueryRowContext(ctx, "SELECT CASE WHEN m.ruled=1 THEN m.method ELSE '' END,m.rate_bps,m.revision,a.enabled FROM ref_management_agency m JOIN ref_agency a ON a.id=m.agency_id WHERE m.agency_id=? AND m.site_id=? AND m.source_epoch=?", agency, a.site, a.epoch).Scan(&out.Method, &out.RateBPS, &out.Revision, &enabled)
 	if errors.Is(e, sql.ErrNoRows) || e == nil && !enabled {
 		return out, ErrEarningsUnready
 	}
@@ -555,7 +556,7 @@ type earningsHead struct {
 
 func (a *ContractTerms) earningsHead(ctx context.Context, q queryer, agency, month string) (earningsHead, error) {
 	var h earningsHead
-	e := q.QueryRowContext(ctx, "SELECT e.id,e.version,e.sequence,e.method,e.rate_bps,h.paused FROM ref_earnings_head h JOIN ref_earnings_edition e ON e.id=h.edition_id WHERE h.site_id=? AND h.source_epoch=? AND h.agency_id=? AND h.month=?", a.site, a.epoch, agency, month).Scan(&h.edition, &h.version, &h.sequence, &h.method, &h.rate, &h.paused)
+	e := q.QueryRowContext(ctx, "SELECT e.id,e.version,e.sequence,CASE WHEN e.ruled=1 THEN e.method ELSE '' END,e.rate_bps,h.paused FROM ref_earnings_head h JOIN ref_earnings_edition e ON e.id=h.edition_id WHERE h.site_id=? AND h.source_epoch=? AND h.agency_id=? AND h.month=?", a.site, a.epoch, agency, month).Scan(&h.edition, &h.version, &h.sequence, &h.method, &h.rate, &h.paused)
 	if errors.Is(e, sql.ErrNoRows) {
 		e = nil
 	}
@@ -683,6 +684,10 @@ func earningsItem(method string, rate int64, v customerMoney) (EarningsItem, err
 		c, p := v.cost, profit.Int64()
 		out.CostMicro, out.ProfitMicro = &c, &p
 	}
+	if method == "" {
+		out.Unruled = true
+		return out, nil
+	}
 	if v.plan {
 		// Whether subscription revenue earns a commission has not been decided.
 		// The amounts are facts; the share stays unconfirmed, never guessed.
@@ -745,7 +750,7 @@ func (a *ContractTerms) saveEarnings(ctx context.Context, c *sql.Conn, agency, m
 		return "", e
 	}
 	version := head.version + 1
-	if _, e = c.ExecContext(ctx, "INSERT INTO ref_earnings_edition VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", edition, a.site, a.epoch, agency, month, version, seq, kind, method, rate, len(customers), actor, a.s.now().Unix()); e != nil {
+	if _, e = c.ExecContext(ctx, "INSERT INTO ref_earnings_edition VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", edition, a.site, a.epoch, agency, month, version, seq, kind, storedMethod(method), rate, len(customers), actor, a.s.now().Unix(), method != ""); e != nil {
 		return "", e
 	}
 	for i, customer := range customers {
@@ -765,7 +770,7 @@ func (a *ContractTerms) saveEarnings(ctx context.Context, c *sql.Conn, agency, m
 }
 
 func (a *ContractTerms) earningsItems(ctx context.Context, q rowsQueryer, edition string) ([]EarningsItem, error) {
-	rows, e := q.QueryContext(ctx, "SELECT id,name,group_id,revenue_micro,cost_micro,profit_micro,estimate_fen,cost_status FROM ref_earnings_item WHERE edition_id=? ORDER BY position", edition)
+	rows, e := q.QueryContext(ctx, "SELECT i.id,i.name,i.group_id,i.revenue_micro,i.cost_micro,i.profit_micro,i.estimate_fen,i.cost_status,e.ruled=0 FROM ref_earnings_item i JOIN ref_earnings_edition e ON e.id=i.edition_id WHERE i.edition_id=? ORDER BY i.position", edition)
 	if e != nil {
 		return nil, e
 	}
@@ -773,7 +778,7 @@ func (a *ContractTerms) earningsItems(ctx context.Context, q rowsQueryer, editio
 	out := []EarningsItem{}
 	for rows.Next() {
 		var v EarningsItem
-		if e = rows.Scan(&v.ID, &v.Name, &v.GroupID, &v.RevenueMicro, &v.CostMicro, &v.ProfitMicro, &v.Estimated, &v.CostStatus); e != nil {
+		if e = rows.Scan(&v.ID, &v.Name, &v.GroupID, &v.RevenueMicro, &v.CostMicro, &v.ProfitMicro, &v.Estimated, &v.CostStatus, &v.Unruled); e != nil {
 			return nil, e
 		}
 		out = append(out, v)
@@ -827,6 +832,9 @@ func (m *EarningsMonth) total() {
 			known = false
 		} else {
 			cost.Add(cost, big.NewInt(*v.CostMicro))
+		}
+		if v.Unruled {
+			continue
 		}
 		if v.Estimated == nil {
 			m.PendingCustomers++

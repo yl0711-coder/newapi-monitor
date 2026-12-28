@@ -300,7 +300,7 @@ func TestUpgradeToOriginalPasswordKeepsAccounts(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = db.Exec("DROP INDEX ref_audit_actor; DROP TABLE ref_principal_original; DELETE FROM ref_schema_migration WHERE version=20; UPDATE ref_control SET min_reader=19,min_writer=19; PRAGMA user_version=19;"); e != nil {
+	if _, e = db.Exec("ALTER TABLE ref_management_agency DROP COLUMN ruled; ALTER TABLE ref_earnings_edition DROP COLUMN ruled; DROP INDEX ref_audit_actor; DROP TABLE ref_principal_original; DELETE FROM ref_schema_migration WHERE version>=20; UPDATE ref_control SET min_reader=19,min_writer=19; PRAGMA user_version=19;"); e != nil {
 		t.Fatal(e)
 	}
 	_ = db.Close()
@@ -309,7 +309,7 @@ func TestUpgradeToOriginalPasswordKeepsAccounts(t *testing.T) {
 		t.Fatal("old database opened without an upgrade")
 	}
 	r, e := Upgrade(bg, o, filepath.Join(t.TempDir(), "backup"))
-	if e != nil || r.FromVersion != 19 || r.ToVersion != 20 {
+	if e != nil || r.FromVersion != 19 || r.ToVersion != SchemaVersion {
 		t.Fatal(r, e)
 	}
 	s, e := Open(bg, o)
@@ -323,6 +323,61 @@ func TestUpgradeToOriginalPasswordKeepsAccounts(t *testing.T) {
 	}
 	if _, e = accounts.Login(bg, "partner-one", "synthetic-partner-password"); e != nil {
 		t.Fatal("existing password lost", e)
+	}
+}
+
+// Everything saved before optional rules had one, and must keep it exactly.
+func TestUpgradeToOptionalRuleKeepsRulesAndAmounts(t *testing.T) {
+	f, month := earningsFixtureFor(t, "synthetic"), previousMonth(1)
+	agency := f.agency(t, "one", "profit", 2500, 11)
+	f.close(t, month, 1, knownRows)
+	if e := f.generate(t, agency, month, customerOf(11, "甲")); e != nil {
+		t.Fatal(e)
+	}
+	o := f.options
+	if e := f.s.Close(); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(o.Directory, "referral.sqlite")
+	db, e := openDB(bg, path, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec("ALTER TABLE ref_management_agency DROP COLUMN ruled; ALTER TABLE ref_earnings_edition DROP COLUMN ruled; DELETE FROM ref_schema_migration WHERE version=21; UPDATE ref_control SET min_reader=20,min_writer=20; PRAGMA user_version=20;"); e != nil {
+		t.Fatal(e)
+	}
+	_ = db.Close()
+	r, e := Upgrade(bg, o, filepath.Join(t.TempDir(), "backup"))
+	if e != nil || r.FromVersion != 20 || r.ToVersion != 21 {
+		t.Fatal(r, e)
+	}
+	// The backup must open as is: a rollback only puts it back.
+	saved, e := openDB(bg, r.BackupPath, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var mode string
+	var version int
+	if e = errors.Join(saved.QueryRow("PRAGMA journal_mode").Scan(&mode), saved.QueryRow("PRAGMA user_version").Scan(&version), saved.Close()); e != nil || mode != "wal" || version != 20 {
+		t.Fatal(mode, version, e)
+	}
+	plain, e := openDB(bg, path, false) // A daily backup comes back without WAL.
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = errors.Join(plain.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode), plain.Close()); e != nil || mode != "delete" {
+		t.Fatal(mode, e)
+	}
+	s, e := Open(bg, o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	var got string
+	if e = s.Read(bg, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(bg, "SELECT m.method||m.rate_bps||m.ruled||'/'||e.method||e.rate_bps||e.ruled||'/'||i.estimate_fen FROM ref_management_agency m JOIN ref_earnings_edition e ON e.agency_id=m.agency_id JOIN ref_earnings_item i ON i.edition_id=e.id").Scan(&got)
+	}); e != nil || got != "profit25001/profit25001/4500" {
+		t.Fatal(got, e)
 	}
 }
 

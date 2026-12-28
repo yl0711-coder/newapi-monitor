@@ -161,7 +161,7 @@ func (a *agentBusiness) totals(ctx context.Context, session string) (portal.Tota
 
 // monthTotal leaves an amount empty as soon as one customer's is unconfirmed.
 func monthTotal(month string, items []store.PublicCustomer) (portal.MonthTotal, bool) {
-	out := portal.MonthTotal{Month: month, Basis: items[0].Basis, AsOf: items[0].AsOf, Customers: len(items)}
+	out := portal.MonthTotal{Month: month, Basis: items[0].Basis, AsOf: items[0].AsOf, Customers: len(items), AmountsOnly: items[0].AmountsOnly}
 	valid := true
 	add := func(total *big.Int, known *bool, s *string) {
 		if s == nil {
@@ -178,7 +178,7 @@ func monthTotal(month string, items []store.PublicCustomer) (portal.MonthTotal, 
 	revenue, cost, profit, share := new(big.Int), new(big.Int), new(big.Int), new(big.Int)
 	hasRevenue, hasCost, hasProfit := true, true, true
 	for _, item := range items {
-		if item.Basis != out.Basis || item.AsOf != out.AsOf {
+		if item.Basis != out.Basis || item.AsOf != out.AsOf || item.AmountsOnly != out.AmountsOnly {
 			return out, false
 		}
 		m := item.Monthly
@@ -188,6 +188,9 @@ func monthTotal(month string, items []store.PublicCustomer) (portal.MonthTotal, 
 			add(revenue, &hasRevenue, &m.RevenueMicro)
 			add(cost, &hasCost, m.CostMicro)
 			add(profit, &hasProfit, m.ProfitMicro)
+		}
+		if item.AmountsOnly {
+			continue
 		}
 		known := true
 		if add(share, &known, item.EstimateFen); !known {
@@ -223,7 +226,7 @@ func (a *agentBusiness) published(ctx context.Context, session string, p ident.P
 				if v.AsOf > 0 {
 					basis, asOf = "current-calculation", strconv.FormatInt(v.AsOf, 10)
 				}
-				out.Items = append(out.Items, store.PublicCustomer{Ref: v.ID, Alias: v.Name, Month: month, Basis: basis, AsOf: asOf, EstimateStatus: "estimate_not_payable",
+				out.Items = append(out.Items, store.PublicCustomer{Ref: v.ID, Alias: v.Name, Month: month, Basis: basis, AsOf: asOf, EstimateStatus: "estimate_not_payable", AmountsOnly: v.Unruled,
 					From: from.Format("2006-01-02"), Until: from.AddDate(0, 1, 0).Format("2006-01-02"), EstimateFen: decimalString(v.Estimated),
 					Monthly: &statement.View{RevenueMicro: strconv.FormatInt(v.RevenueMicro, 10), CostMicro: decimalString(v.CostMicro), ProfitMicro: decimalString(v.ProfitMicro)}})
 			}
@@ -356,7 +359,7 @@ func (a *agentBusiness) customers(ctx context.Context, session, purpose string, 
 func portalCustomers(items []store.PublicCustomer, purpose string) []portal.Customer {
 	out := make([]portal.Customer, 0, len(items))
 	for _, item := range items {
-		customer := portal.Customer{Ref: item.Ref, Alias: item.Alias, Month: item.Month, Basis: item.Basis, Coverage: item.Coverage, AsOf: item.AsOf, From: item.From, Until: item.Until, UsageMicro: item.UsageMicro, EstimateFen: item.EstimateFen, EstimateStatus: item.EstimateStatus, DailyCostBasis: item.DailyCostBasis}
+		customer := portal.Customer{Ref: item.Ref, Alias: item.Alias, Month: item.Month, Basis: item.Basis, Coverage: item.Coverage, AsOf: item.AsOf, From: item.From, Until: item.Until, UsageMicro: item.UsageMicro, EstimateFen: item.EstimateFen, EstimateStatus: item.EstimateStatus, AmountsOnly: item.AmountsOnly, DailyCostBasis: item.DailyCostBasis}
 		if m := item.Monthly; m != nil {
 			customer.Monthly = &portal.MonthlyStatement{RevenueMicro: m.RevenueMicro, CostMicro: m.CostMicro, ProfitMicro: m.ProfitMicro}
 		}

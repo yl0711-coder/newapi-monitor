@@ -38,6 +38,7 @@ type ManagementCatalog struct {
 	CanGrant  bool
 }
 type ManagementAgencySave struct {
+	// Method is "" while no commission rule is agreed; RateBPS is 0 then.
 	Key, AgencyID, Name, Account, Method string
 	RateBPS, ExpectedRevision            int64
 	// Login opens the Finance account together with a new agency. When editing it
@@ -119,7 +120,7 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 			return e
 		}
 		out.CanManage, out.CanGrant = row.Capabilities&ident.Manage != 0, row.Capabilities&ident.Grant != 0
-		rows, e := tx.QueryContext(ctx, `SELECT a.id,COALESCE(m.name,a.name),COALESCE(m.newapi_account,''),COALESCE(m.method,''),m.rate_bps,COALESCE(m.revision,0),a.revision,a.enabled,
+		rows, e := tx.QueryContext(ctx, `SELECT a.id,COALESCE(m.name,a.name),COALESCE(m.newapi_account,''),CASE WHEN m.ruled=1 THEN m.method ELSE '' END,CASE WHEN m.ruled=1 THEN m.rate_bps END,COALESCE(m.revision,0),a.revision,a.enabled,
  CASE WHEN ? THEN COALESCE((SELECT group_concat(login_norm,'、') FROM (SELECT login_norm FROM ref_principal WHERE agency_id=a.id ORDER BY id)),'') ELSE '' END,
  CASE WHEN ? THEN `+loginStateSQL+` ELSE '' END
  FROM ref_agency a LEFT JOIN ref_management_agency m ON m.agency_id=a.id AND m.site_id=? AND m.source_epoch=?
@@ -153,7 +154,7 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 		// Approved legacy rules are displayed until explicitly configured here.
 		for i := range out.Agencies {
 			v := &out.Agencies[i]
-			if v.RateBPS != nil {
+			if v.Revision > 0 {
 				continue
 			}
 			var rate int64
@@ -204,7 +205,7 @@ func (a *ContractTerms) ManagementCatalog(ctx context.Context, token string, p i
 	return out, nil
 }
 func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, p ident.Proof, in ManagementAgencySave) (Outcome, error) {
-	if in.AgencyID != "" && !validID(in.AgencyID) || !managementText(in.Name, 128, false) || !managementText(in.Account, 128, true) || (in.Method != "profit" && in.Method != "revenue") || in.RateBPS < 0 || in.RateBPS > 10000 || in.RateBPS%100 != 0 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 {
+	if in.AgencyID != "" && !validID(in.AgencyID) || !managementText(in.Name, 128, false) || !managementText(in.Account, 128, true) || (in.Method != "" && in.Method != "profit" && in.Method != "revenue") || in.Method == "" && in.RateBPS != 0 || in.RateBPS < 0 || in.RateBPS > 10000 || in.RateBPS%100 != 0 || in.ExpectedRevision < 0 || in.ExpectedRevision == math.MaxInt64 {
 		return Outcome{}, ErrInvalid
 	}
 	nameKey := managementNameKey(in.Name)
@@ -267,7 +268,7 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		if e = a.managementNameFree(ctx, c, id, nameKey, in.Account); e != nil {
 			return "", e
 		}
-		_, e = c.ExecContext(ctx, `INSERT INTO ref_management_agency(agency_id,site_id,source_epoch,owner_staff_id,name,name_key,newapi_account,method,rate_bps,revision) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agency_id,site_id,source_epoch) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,newapi_account=excluded.newapi_account,method=excluded.method,rate_bps=excluded.rate_bps,revision=excluded.revision`, id, a.site, a.epoch, owner, in.Name, nameKey, in.Account, in.Method, in.RateBPS, revision+1)
+		_, e = c.ExecContext(ctx, `INSERT INTO ref_management_agency(agency_id,site_id,source_epoch,owner_staff_id,name,name_key,newapi_account,method,rate_bps,revision,ruled) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agency_id,site_id,source_epoch) DO UPDATE SET name=excluded.name,name_key=excluded.name_key,newapi_account=excluded.newapi_account,method=excluded.method,rate_bps=excluded.rate_bps,revision=excluded.revision,ruled=excluded.ruled`, id, a.site, a.epoch, owner, in.Name, nameKey, in.Account, storedMethod(in.Method), in.RateBPS, revision+1, in.Method != "")
 		if e != nil {
 			return "", e
 		}
@@ -281,6 +282,15 @@ func (a *ContractTerms) SaveManagementAgency(ctx context.Context, token string, 
 		}
 		return id, nil
 	})
+}
+
+// storedMethod fills the column of a row without a rule (ruled=0). Reads never
+// return it: they answer "" for such a row.
+func storedMethod(method string) string {
+	if method == "" {
+		return "profit"
+	}
+	return method
 }
 
 // managementNameFree compares the names themselves, because a stored key may

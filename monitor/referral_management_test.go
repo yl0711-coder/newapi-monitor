@@ -199,3 +199,45 @@ func TestReferralManagementPartnerLoginPasswordAndStop(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+// The commission rule may be left open, and a share without a rule is refused.
+func TestReferralManagementAgencyWithoutCommissionRule(t *testing.T) {
+	f, _, writer, _ := organizationHTTP(t)
+	const api = "/api/referral/v1/management/agencies"
+	save := func(id, method, rate, revision, key string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]string{"id": id, "name": "待定代理", "newapi_account": "", "method": method, "rate_bps": rate, "expected_revision": revision, "login": "", "expected_login_state": "", "password": ""})
+		return adminRequest(f, api, string(b), key, writer, nil)
+	}
+	for i, bad := range [][2]string{{"", "2500"}, {"", ""}, {"none", "0"}} {
+		if w := save("", bad[0], bad[1], "0", "bad-"+string(rune('a'+i))); w.Code != 400 {
+			t.Fatal(bad, w.Code, w.Body.String())
+		}
+	}
+	w := save("", "", "0", "0", "open")
+	if w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	id := jsonBody(t, w)["resource_id"].(string)
+	expect := func(method string, rate any) {
+		t.Helper()
+		w := f.request("GET", api+"?month=2026-12", "", writer, nil)
+		for _, raw := range jsonBody(t, w)["agencies"].([]any) {
+			if v := raw.(map[string]any); v["id"] == id {
+				if v["method"] != method || v["rate_bps"] != rate {
+					t.Fatal(v)
+				}
+				return
+			}
+		}
+		t.Fatal("agency missing", w.Body.String())
+	}
+	expect("", nil)
+	if w = save(id, "revenue", "800", "1", "set"); w.Code != 200 && w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	expect("revenue", "800")
+	if w = save(id, "", "0", "2", "clear"); w.Code != 200 && w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	expect("", nil)
+}

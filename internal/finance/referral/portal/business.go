@@ -21,6 +21,7 @@ type Customer struct {
 	UsageMicro     *string           `json:"usage_micro,omitempty"`
 	EstimateFen    *string           `json:"estimate_fen,omitempty"`
 	EstimateStatus string            `json:"estimate_status,omitempty"`
+	AmountsOnly    bool              `json:"amounts_only,omitempty"` // The month has no share at all.
 	Days           []OrganizationDay `json:"days,omitempty"`
 	DailyCostBasis string            `json:"daily_cost_basis,omitempty"`
 	Monthly        *MonthlyStatement `json:"monthly,omitempty"`
@@ -63,6 +64,7 @@ type MonthTotal struct {
 	EstimateFen  string  `json:"estimate_fen"`
 	Customers    int     `json:"customers"`
 	Pending      int     `json:"pending"`
+	AmountsOnly  bool    `json:"amounts_only,omitempty"` // No share at all; estimate_fen is "0" and means nothing.
 }
 type Totals struct {
 	Months []MonthTotal `json:"months"`

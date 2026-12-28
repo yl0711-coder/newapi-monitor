@@ -724,3 +724,89 @@ func TestTransferredCustomerIsNotCountedTwice(t *testing.T) {
 		t.Fatal(report.Earnings)
 	}
 }
+
+// A partner may start without a commission rule, get one, and lose it again.
+// Finance then shows consumption, cost and profit and no trace of a share.
+func TestCommissionRuleMayStayOpen(t *testing.T) {
+	f := autoFixtureFor(t)
+	current := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01")
+	f.dir.set(11, "甲公司", 1)
+	agency := f.agency(t, "代理一", "", 0, 11)
+	partner := f.partner(t, agency, "partner-one")
+	known := strings.SplitAfter(autoRows, "\n")[0]
+	f.recon.open[current], f.recon.open[f.month] = known, known
+	update := func() {
+		t.Helper()
+		if e := f.updateEarnings(t.Context(), time.Now()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	revision := int64(1)
+	save := func(method string, rate int64) {
+		t.Helper()
+		if _, e := f.SaveManagementAgency(t.Context(), f.token, f.monitor, f.csrf, store.ManagementAgencySave{Key: "rule-" + strconv.FormatInt(revision, 10), AgencyID: agency, Name: "代理一", Method: method, RateBPS: rate, ExpectedRevision: revision}, ""); e != nil {
+			t.Fatal(e)
+		}
+		revision++
+	}
+	// expect reads both Finance pages and Monitor; fen "" means no share at all.
+	expect := func(month, fen string) {
+		t.Helper()
+		var page portal.Customers
+		w := partner("/me/earnings?limit=100&month=" + month)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Items) != 1 {
+			t.Fatal(month, w.Code, w.Body.String())
+		}
+		v := page.Items[0]
+		if v.Monthly.RevenueMicro != "300000000" || *v.Monthly.CostMicro != "100000000" || *v.Monthly.ProfitMicro != "200000000" || v.AmountsOnly != (fen == "") || (v.EstimateFen == nil) != (fen == "") || fen != "" && *v.EstimateFen != fen {
+			t.Fatal(month, fen, w.Body.String())
+		}
+		var totals portal.Totals
+		w = partner("/me/totals")
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &totals) != nil {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		at := slices.IndexFunc(totals.Months, func(v portal.MonthTotal) bool { return v.Month == month })
+		if at < 0 || totals.Months[at].AmountsOnly != (fen == "") || totals.Months[at].Pending != 0 || *totals.Months[at].ProfitMicro != "200000000" {
+			t.Fatal(month, w.Body.String())
+		}
+		d, _, e := f.EarningsDetail(t.Context(), f.token, f.monitor, agency, month)
+		if e != nil || (d.Method == "") != (fen == "") || d.PendingCustomers != 0 || d.Customers != 1 || *d.ProfitMicro != "200000000" || (d.Items[0].Estimated == nil) != (fen == "") {
+			t.Fatal(month, d, e)
+		}
+	}
+	update()
+	expect(current, "")
+	expect(f.month, "")
+	save("profit", 2500) // An open month follows the rule at once.
+	expect(current, "5000")
+	save("", 0)
+	expect(current, "")
+	f.recon.add(f.month, known) // Finalized while the rule is open.
+	update()
+	expect(f.month, "")
+	save("revenue", 1000)
+	expect(current, "3000")
+	expect(f.month, "") // A finished month changes only when a manager asks.
+	if _, e := f.RecalculateEarnings(t.Context(), f.token, f.monitor, f.csrf, "with-rule", agency, f.month, 1); e != nil {
+		t.Fatal(e)
+	}
+	expect(f.month, "3000")
+	save("", 0)
+	update()
+	expect(f.month, "3000")
+	expect(current, "")
+	f.recon.add(f.month, known) // A newer close keeps the month's own rule.
+	update()
+	expect(f.month, "3000")
+	report, e := f.ManagementReport(t.Context(), f.token, f.monitor, f.month)
+	if e != nil || report.Catalog.Agencies[0].Method != "" || report.Catalog.Agencies[0].RateBPS != nil {
+		t.Fatal(report.Catalog, e)
+	}
+	for _, bad := range []store.ManagementAgencySave{{Method: "", RateBPS: 100}, {Method: "paid"}, {Method: "none"}} {
+		bad.Key, bad.AgencyID, bad.Name, bad.ExpectedRevision = "bad", agency, "代理一", revision
+		if _, e := f.SaveManagementAgency(t.Context(), f.token, f.monitor, f.csrf, bad, ""); !errors.Is(e, store.ErrInvalid) {
+			t.Fatal(bad.Method, e)
+		}
+	}
+}

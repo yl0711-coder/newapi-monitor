@@ -77,6 +77,9 @@ func Upgrade(ctx context.Context, o Options, backupDirectory string) (UpgradeRes
 	if _, e = db.ExecContext(ctx, "VACUUM main INTO ?", result.BackupPath); e != nil {
 		return result, e
 	}
+	if e = keepWAL(ctx, result.BackupPath); e != nil {
+		return result, e
+	}
 	f, e = privateFile(result.BackupPath, os.O_RDWR)
 	if e != nil {
 		return result, e
@@ -153,4 +156,22 @@ func upgradeStep(ctx context.Context, c *sql.Conn, version int, script string, i
 		return ErrCommitUnknown
 	}
 	return nil
+}
+
+// keepWAL lets the previous program open its backup unchanged after a rollback:
+// VACUUM INTO writes a rollback-journal file, which Open used to refuse.
+func keepWAL(ctx context.Context, path string) error {
+	db, e := openDB(ctx, path, false)
+	if e != nil {
+		return e
+	}
+	var mode string
+	e = db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode)
+	if closeErr := db.Close(); e == nil {
+		e = closeErr
+	}
+	if e == nil && mode != "wal" {
+		e = ErrSchema
+	}
+	return e
 }

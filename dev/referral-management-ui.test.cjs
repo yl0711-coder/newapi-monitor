@@ -134,9 +134,10 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
 
  // Adding an agency: name, login and password together, whole percentages.
  const fill=(f,v)=>{for(const[k,x]of Object.entries(v))f.form.elements[k].value=x;},submit=async f=>{f.form.querySelectorAll=()=>[];await f.form.emit('submit');await flush();};
- f=await fixture();f.el('partner-add').emit('click');assert.equal(f.form.elements.method.value,'profit','gross profit is the default');assert.equal(f.el('partner-login-fields').hidden,false);
- for(const[bad,error]of [[{percent:'25.5'},/整数/],[{percent:'101'},/整数/],[{percent:''},/整数/],[{name:''},/名字/],[{login:'x'},/登录账号/],[{password:'short'},/至少 12 位/]]){fill(f,{name:'新代理',login:'partner-new',password:secret,percent:'30',...bad});await submit(f);assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),error);}
+ f=await fixture();f.el('partner-add').emit('click');assert.equal(f.form.elements.method.value,'','the rule is open until it is chosen');assert.equal(f.el('partner-login-fields').hidden,false);
+ for(const[bad,error]of [[{percent:'25.5'},/整数/],[{percent:'101'},/整数/],[{percent:''},/整数/],[{name:''},/名字/],[{login:'x'},/登录账号/],[{password:'short'},/至少 12 位/]]){fill(f,{name:'新代理',login:'partner-new',password:secret,method:'profit',percent:'30',...bad});await submit(f);assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),error);}
  for(const percent of ['0','100','30']){fill(f,{name:'新代理',login:'partner-new',password:secret,method:'profit',percent});await submit(f);assert.equal(f.posts().at(-1).body.rate_bps,String(Number(percent)*100));if(percent!=='30')f.el('partner-add').emit('click');}
+ {const g=await fixture();g.el('partner-add').emit('click');fill(g,{name:'新代理',login:'partner-new',password:secret});await submit(g);assert.equal(g.posts()[0].body.method,'');assert.equal(g.posts()[0].body.rate_bps,'0');}
  assert.deepEqual({...f.posts().at(-1).body},{id:'',name:'新代理',newapi_account:'',method:'profit',rate_bps:'3000',expected_revision:'0',login:'partner-new',expected_login_state:'',password:secret});assert.equal(f.form.elements.password.value,'');
  f=await fixture({post:()=>({status:409,body:{code:'LOGIN_TAKEN',error:'这个登录账号已被使用，请换一个'}})});f.el('partner-add').emit('click');fill(f,{name:'新代理',login:'partner-new',password:secret,percent:'30'});await submit(f);assert.match(f.text('partner-form-error'),/已被使用/);assert.equal(f.el('partner-editor').hidden,false);
 
@@ -154,10 +155,30 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
  // A losing customer has a share of 0, which is a known amount.
  const zero={...base,estimate_fen:'0',customers:1,pending:0};f=await fixture({list:listOf(zero),detail:detailOf(zero,{items:[{group_id:'11',name:'甲公司',revenue_micro:'100000000',cost_micro:'150000000',profit_micro:'-50000000',estimate_fen:'0',cost_status:'confirmed'}]})});assert.equal(f.text('partner-share'),'¥0.00');await f.open();assert.match(f.text('partner-detail-rows'),/甲公司¥100\.00¥150\.00-¥50\.00-50\.00%¥0\.00/);
 
- // The retired "paid" rule cannot be saved again without a new choice.
+ // The retired "paid" rule cannot be saved again; without a choice the rule is open.
  const old=listOf(base);old.agencies[0].method='paid';f=await fixture({list:old});f.button('partner-rows','编辑').emit('click');assert.equal(f.form.elements.method.value,'');
- f.form.querySelectorAll=()=>[];await f.form.emit('submit');await flush();assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),/请选择分账方式/);
- f.form.elements.method.value='profit';await f.form.emit('submit');await flush();assert.equal(f.posts()[0].body.method,'profit');assert.equal(f.posts()[0].body.rate_bps,'2500');
+ f.form.querySelectorAll=()=>[];f.form.elements.method.value='profit';f.form.elements.method.emit('change');await f.form.emit('submit');await flush();assert.equal(f.posts().length,0);assert.match(f.text('partner-form-error'),/请填写分账比例.*暂不设置（待定）/);
+ f.form.elements.percent.value='25';await f.form.emit('submit');await flush();assert.equal(f.posts()[0].body.method,'profit');assert.equal(f.posts()[0].body.rate_bps,'2500');
+ // A configured rule can be taken back; the rate is locked and never sent.
+ f=await fixture();f.form.querySelectorAll=()=>Object.values(f.form.elements);f.button('partner-rows','编辑').emit('click');assert.equal(f.form.elements.percent.value,'25');assert.equal(f.form.elements.percent.disabled,false);
+ f.form.elements.method.value='';f.form.elements.method.emit('change');assert.equal(f.form.elements.percent.disabled,true);assert.equal(f.form.elements.percent.value,'');assert.equal(f.el('partner-percent-required').hidden,true);assert.match(f.text('partner-rule-hint'),/暂时不定也可以保存.*没有可分金额/);
+ await f.form.emit('submit');await flush();assert.equal(f.posts()[0].body.method,'');assert.equal(f.posts()[0].body.rate_bps,'0');
+ // A refused save leaves the locked rate locked.
+ f=await fixture({post:()=>({status:409,body:{code:'STALE',error:'x'}})});f.form.querySelectorAll=()=>Object.values(f.form.elements);f.button('partner-rows','编辑').emit('click');f.form.elements.method.value='';f.form.elements.method.emit('change');await f.form.emit('submit');await flush();assert.equal(f.form.elements.percent.disabled,true);assert.equal(f.form.elements.method.disabled,false);
+ // An open rule shows consumption, cost and profit, says so and has no share.
+ {const none={...base,method:'',rate_bps:'0',estimate_fen:'0',pending:0,customers:1,revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000'},item={group_id:'11',name:'甲公司',revenue_micro:'300000000',cost_micro:'100000000',profit_micro:'200000000',estimate_fen:null,cost_status:'allocated'};
+  const undecided=listOf(none);undecided.agencies[0]={...undecided.agencies[0],method:'',rate_bps:null};
+  f=await fixture({list:undecided,detail:detailOf(none,{items:[item]})});assert.match(f.text('partner-rows'),/分配规则待定1 家¥300\.00¥100\.00¥200\.0066\.67%待定/);assert.doesNotMatch(f.text('partner-rows'),/本月按|待确认/);
+  assert.equal(f.text('partner-share'),'—');assert.match(f.text('partner-share-note'),/1 位代理商分配规则待定，未计入/);assert.equal(f.text('partner-income'),'¥300.00');
+  await f.open();assert.match(f.text('partner-detail-subtitle'),/分配规则待定/);assert.match(f.text('partner-detail-rows'),/甲公司¥300\.00¥100\.00¥200\.0066\.67%待定/);assert.match(f.text('partner-earnings-note'),/本月分配规则待定，没有可分金额。第 1 版/);
+  // The rule was set later: the finished month stays and says how to add it.
+  const later=listOf(none);f=await fixture({list:later,detail:detailOf(none,{items:[item]})});assert.match(f.text('partner-rows'),/毛利分账 25%本月分配规则待定/);await f.open();assert.match(f.text('partner-earnings-note'),/请点“重新计算本月”/);
+  const running={...none,state:'provisional',version:'0',latest_sequence:'0'};const live=listOf(running);live.agencies[0]={...live.agencies[0],method:'',rate_bps:null};f=await fixture({list:live,detail:detailOf(running,{items:[item]})});assert.match(f.text('partner-rows'),/待定（未定稿）/);await f.open();assert.match(f.text('partner-earnings-note'),/分配规则待定，只显示消费、成本、毛利和毛利率/);
+  // Periods add only months with a rule and name the others.
+  const month=(m,v)=>({...none,...v,month:m}),ruled={method:'profit',rate_bps:'2500',estimate_fen:'5000'};
+  f=await fixture({list:undecided,history:{currency:'CNY',months:['2026-12','2026-11'],agencies:{[agency]:[month('2026-12',{}),month('2026-11',ruled)]}}});f.el('partner-unit').value='all';f.el('partner-unit').emit('change');await flush();
+  assert.equal(f.text('partner-income'),'¥600.00');assert.equal(f.text('partner-share'),'¥50.00');assert.match(f.text('partner-rows'),/¥50\.002026-12 分配规则待定，未计入/);await f.open();assert.match(f.text('partner-detail-rows'),/2026-12分配规则待定¥300\.00.*待定.*2026-11毛利分账 25%¥300\.00.*¥50\.00.*合计¥600\.00/);
+  f=await fixture({list:undecided,history:{currency:'CNY',months:['2026-12'],agencies:{[agency]:[month('2026-12',{})]}}});f.el('partner-unit').value='all';f.el('partner-unit').emit('change');await flush();assert.equal(f.text('partner-share'),'—');assert.match(f.text('partner-rows'),/66\.67%待定/);}
  // Opening another partner never leaves the previous partner's account buttons.
  {const other='c'.repeat(32),two=listOf(base);two.agencies.push({...two.agencies[0],id:other,name:'另一代理',logins:'partner-west'});
   const row={id:'b'.repeat(32),login:'partner-east',enabled:true,activated:true,original_password:true,own_password:false,credential_revision:'2',last_login_at:'0'};let fail;
@@ -173,7 +194,7 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
   moved.agencies[0]={...moved.agencies[0],method:'revenue',rate_bps:'100'};moved.agencies.push({...moved.agencies[0],id:other,name:'另一代理',earnings:{state:'not_generated',version:'0',customers:0,pending:0}});
   moved.customers=[{group_id:'11',directory_epoch:'d',agency_id:other,name:'甲公司',revenue_micro:'100000000',cost_micro:'60000000',profit_micro:'40000000',counted_elsewhere:true}];
   f=await fixture({list:moved,detail:{...detailOf(moved.agencies[1].earnings),items:[],version:'0',latest_sequence:'2'}});
-  assert.equal(f.text('partner-income'),'¥100.00');assert.match(f.text('partner-rows'),/收入分账 1%本月按 毛利分账 25%0 家本月计 1 家¥100\.00/);
+  assert.equal(f.text('partner-income'),'¥100.00');assert.match(f.text('partner-rows'),/消费分账 1%本月按 毛利分账 25%0 家本月计 1 家¥100\.00/);
   f.el('partner-rows').walk().filter(n=>n.tag==='button'&&n.textContent==='详情')[1].emit('click');await flush();assert.match(f.text('partner-detail-rows'),/甲公司（本月已计入其他代理商）—————/);}
 
  // A deleted group is named as such and can be removed.

@@ -19,7 +19,7 @@
  const purposes=earningsOnly?['earnings']:['roster','usage','earnings','daily'];
  function wipe(){page=null;el('customers').replaceChildren();el('coverage').textContent='';el('more').hidden=true;if(earningsOnly){el('earnings-summary').hidden=true;el('earnings-total').textContent='—';el('earnings-total-note').textContent='';el('earnings-customer-count').textContent='';}}
  function earningsSummary(items){
-  if(!earningsOnly)return;
+  if(!earningsOnly||items.length&&items.every(v=>v.amounts_only))return; // Without a rule there is no share to sum up.
   let total=0n,pending=0;for(const item of items){if(item.estimate_fen===undefined)pending++;else total+=BigInt(item.estimate_fen);}
   const abs=total<0n?-total:total;
   el('earnings-total').textContent=!items.length?'—':pending===items.length?updating:(total<0n?'-¥':'¥')+(abs/100n).toLocaleString('en-US')+'.'+String(abs%100n).padStart(2,'0');
@@ -61,21 +61,21 @@
   else{const profit=integer(m.profit_micro),abs=profit<0n?-profit:profit,n=revenue>0n?(abs*20000n+revenue)/(2n*revenue):0n;margin=revenue>0n?(profit<0n&&n?'-':'')+(n/100n)+'.'+(n%100n).toString().padStart(2,'0')+'%':'—';}
   if(item.estimate_fen!==undefined&&integer(item.estimate_fen)<0n)throw Error(again);
   const grid=document.createElement('div');grid.className='monthly-grid';
-  for(const[label,key]of [['收入','revenue_micro'],['成本','cost_micro'],['毛利','profit_micro'],['毛利率','']]){const cell=document.createElement('div'),name=document.createElement('span'),value=document.createElement('strong');name.textContent=label;value.textContent=pending?updating:!key?margin:m[key]===null?updating:money(m[key]);cell.append(name);cell.append(value);grid.append(cell);}
+  for(const[label,key]of [['消费','revenue_micro'],['成本','cost_micro'],['毛利','profit_micro'],['毛利率','']]){const cell=document.createElement('div'),name=document.createElement('span'),value=document.createElement('strong');name.textContent=label;value.textContent=pending?updating:!key?margin:m[key]===null?updating:money(m[key]);cell.append(name);cell.append(value);grid.append(cell);}
   card.append(grid);
  }
  function render(items,kind){
   for(const item of items){
    const card=document.createElement('details');card.className='customer';
    const hasMonthly=item.monthly!==undefined;
-   if(hasMonthly&&kind!=='earnings')throw Error(again);
+   if(hasMonthly&&kind!=='earnings'||item.amounts_only!==undefined&&(item.amounts_only!==true||!hasMonthly||item.estimate_fen!==undefined))throw Error(again);
    if(kind==='roster'&&(item.usage_micro!==undefined||item.estimate_fen!==undefined)||kind==='usage'&&(item.usage_micro===undefined||item.estimate_fen!==undefined)||kind==='earnings'&&(item.estimate_fen===undefined&&!hasMonthly||item.usage_micro!==undefined))throw Error(again);
    if(kind==='daily'&&(item.usage_micro!==undefined||item.estimate_fen!==undefined||item.estimate_status!==undefined)||kind!=='daily'&&(item.days!==undefined||item.daily_cost_basis!==undefined))throw Error(again);
    const title=document.createElement('summary'),name=document.createElement('span');name.className='customer-name';name.textContent=item.alias;title.append(name);card.append(title);
    if(item.usage_micro!==undefined){const amount=document.createElement('span');amount.className='amount';amount.textContent=money(item.usage_micro)+' 人民币';title.append(amount);}
    if(item.estimate_fen!==undefined){if(item.estimate_status!=='estimate_not_payable')throw Error(again);const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='可分金额 '+money(item.estimate_fen,100n)+' 人民币';title.append(amount);}
-   if(hasMonthly){if(item.estimate_status!=='estimate_not_payable')throw Error(again);if(item.estimate_fen===undefined){const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='可分金额 '+updating;title.append(amount);}monthly(item,card);card.open=true;}
-   const status=document.createElement('span');status.className='customer-status';status.textContent=item.month+' · '+({roster:'客户信息',usage:'客户消费',earnings:'可分金额',daily:'消费明细'}[kind])+(kind==='earnings'?' · '+phase(item):'');title.append(status);
+   if(hasMonthly){if(item.estimate_status!=='estimate_not_payable')throw Error(again);if(item.estimate_fen===undefined&&!item.amounts_only){const amount=document.createElement('span');amount.className='estimate-amount';amount.textContent='可分金额 '+updating;title.append(amount);}monthly(item,card);card.open=true;}
+   const status=document.createElement('span');status.className='customer-status';status.textContent=item.month+' · '+(item.amounts_only?'':({roster:'客户信息',usage:'客户消费',earnings:'可分金额',daily:'消费明细'}[kind])+(kind==='earnings'?' · ':''))+(kind==='earnings'?phase(item):'');title.append(status);
    if(kind==='earnings'){const help=document.createElement('p');help.className='review-help';help.textContent='需要帮助，请联系您的合作对接人。';card.append(help);}
    if(item.basis==='current-calculation'){
     const from=Date.parse(item.month+'-01T00:00:00+08:00')/1000;
@@ -88,7 +88,7 @@
     const count=document.createElement('span');count.className='daily-count';count.textContent=item.days.length+' 天组织日报 · 人民币';title.append(count);
     const labels={known:'',provisional:updating,partial:updating,unavailable:'暂无数据',allocated:'',estimated:updating,pending:updating,not_applicable:'不适用'};
     const wrap=document.createElement('div');wrap.className='daily-scroll';const table=document.createElement('table');table.className='daily-table';
-    const head=document.createElement('tr');for(const text of ['北京时间','消费收入','成本']){const th=document.createElement('th');th.textContent=text;head.append(th);}table.append(head);
+    const head=document.createElement('tr');for(const text of ['北京时间','消费','成本']){const th=document.createElement('th');th.textContent=text;head.append(th);}table.append(head);
     let previous='';
     for(const d of item.days){
      const stamp=Date.parse(d.day+'T00:00:00+08:00');
@@ -117,7 +117,7 @@
    if(!Array.isArray(data.months)||data.months.length>120)throw Error(again);
    const integer=v=>{if(typeof v!=='string'||!/^(0|-?[1-9][0-9]*)$/.test(v))throw Error(again);return BigInt(v);},seen=new Set();
    for(const v of data.months){
-    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(v.month)||seen.has(v.month)||!['fixed-close','current-calculation'].includes(v.basis)||!(v.customers>0)||!(v.pending>=0&&v.pending<=v.customers)||integer(v.estimate_fen)<0n)throw Error(again);seen.add(v.month);
+    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(v.month)||seen.has(v.month)||!['fixed-close','current-calculation'].includes(v.basis)||!(v.customers>0)||!(v.pending>=0&&v.pending<=v.customers)||integer(v.estimate_fen)<0n||v.amounts_only!==undefined&&(v.amounts_only!==true||v.estimate_fen!=='0'||v.pending!==0))throw Error(again);seen.add(v.month);
     if((v.cost_micro===null)!==(v.profit_micro===null)||v.cost_micro!==null&&integer(v.revenue_micro)-integer(v.cost_micro)!==integer(v.profit_micro))throw Error(again);
    }
    const all=[...data.months].sort((a,b)=>a.month<b.month?1:-1);
@@ -127,21 +127,21 @@
    const chosen=box.value=ids.includes(old)?old:ids.includes(wanted)?wanted:ids[0],items=all.filter(v=>periodOf(v.month,by)===chosen),name=periodName(chosen,names);
    const missing=[];for(let m=names.at(-1);m<names[0];){if(!seen.has(m)&&periodOf(m,by)===chosen)missing.push(m);const n=Number(m.slice(0,4))*12+Number(m.slice(5));m=Math.floor(n/12)+'-'+String(n%12+1).padStart(2,'0');}
    const add=(list,key)=>{let n=0n;for(const v of list){if(v[key]===null)return null;n+=integer(v[key]);}return String(n);};
-   const open=items.filter(v=>v.basis==='current-calculation'),fixed=items.filter(v=>v.basis==='fixed-close'),waiting=items.filter(v=>v.pending).map(v=>v.month).reverse(),unknown=items.every(v=>v.pending===v.customers),share=list=>money(add(list,'estimate_fen'),100n);
+   const ruled=items.filter(v=>!v.amounts_only),open=ruled.filter(v=>v.basis==='current-calculation'),fixed=ruled.filter(v=>v.basis==='fixed-close'),waiting=ruled.filter(v=>v.pending).map(v=>v.month).reverse(),unknown=ruled.every(v=>v.pending===v.customers),share=list=>money(add(list,'estimate_fen'),100n);
    const card=(title,text,small,v,pick)=>{
     const box=document.createElement('details'),head=document.createElement('summary');box.className='customer';box.open=true;
-    for(const[css,value]of [['customer-name',title],['estimate-amount',text],['customer-status',small]]){const n=document.createElement('span');n.className=css;n.textContent=value;head.append(n);}
+    for(const[css,value]of [['customer-name',title],['estimate-amount',text],['customer-status',small]]){if(!value)continue;const n=document.createElement('span');n.className=css;n.textContent=value;head.append(n);}
     box.append(head);monthly({month:v.month,monthly:{revenue_micro:v.revenue_micro??'0',cost_micro:v.cost_micro,profit_micro:v.profit_micro}},box,v.revenue_micro===null);
     if(pick){const b=document.createElement('button');b.type='button';b.className='secondary month-open';b.textContent='查看客户明细';b.addEventListener('click',()=>{if(busy||!active)return;el('unit').value='month';el('month').value=v.month;showUnit();void load(false,'earnings');});box.append(b);}
     el('customers').append(box);
    };
    const total={revenue_micro:add(items,'revenue_micro'),cost_micro:add(items,'cost_micro'),profit_micro:add(items,'profit_micro')};
-   if(items.length>1)card('合计',unknown?'可分金额 '+updating:'可分金额 '+share(items)+' 人民币',name,total);
-   for(const v of items)card(v.month,v.pending===v.customers?'可分金额 '+updating:'可分金额 '+share([v])+' 人民币',v.customers+' 家客户 · '+phase(v)+(v.pending&&v.pending<v.customers?' · 已统计 '+(v.customers-v.pending)+' 家':''),v,true);
-   el('earnings-total').textContent=unknown?updating:share(items);
-   el('earnings-label').textContent='可分金额合计'+(!open.length?' · 已出账':items.some(v=>phase(v)==='本月累计')?' · 含本月累计':'');
-   el('earnings-total-note').textContent=[name,'人民币',open.length&&fixed.length&&'已出账 '+share(fixed)+' + '+(open.every(v=>phase(v)==='本月累计')?'本月累计 ':'账单生成中 ')+share(open),waiting.length&&waiting.join('、')+' 部分客户统计中',missing.length&&'包含 '+items.map(v=>v.month).reverse().join('、'),updated(open)].filter(Boolean).join(' · ');
-   el('earnings-customer-count').textContent=items.length+' 个月';el('earnings-summary').hidden=false;state.textContent='数据已加载。';page=data;
+   if(items.length>1)card('合计',!ruled.length?'':unknown?'可分金额 '+updating:'可分金额 '+share(ruled)+' 人民币',name,total);
+   for(const v of items)card(v.month,v.amounts_only?'':v.pending===v.customers?'可分金额 '+updating:'可分金额 '+share([v])+' 人民币',v.customers+' 家客户 · '+phase(v)+(v.pending&&v.pending<v.customers?' · 已统计 '+(v.customers-v.pending)+' 家':''),v,true);
+   el('earnings-total').textContent=unknown?updating:share(ruled);
+   el('earnings-label').textContent='可分金额合计'+(!open.length?' · 已出账':ruled.some(v=>phase(v)==='本月累计')?' · 含本月累计':'');
+   el('earnings-total-note').textContent=[name,'人民币',open.length&&fixed.length&&'已出账 '+share(fixed)+' + '+(open.every(v=>phase(v)==='本月累计')?'本月累计 ':'账单生成中 ')+share(open),waiting.length&&waiting.join('、')+' 部分客户统计中',(missing.length||ruled.length<items.length)&&'包含 '+ruled.map(v=>v.month).reverse().join('、'),updated(open)].filter(Boolean).join(' · ');
+   el('earnings-customer-count').textContent=ruled.length+' 个月';el('earnings-summary').hidden=!ruled.length;state.textContent='数据已加载。';page=data;
   }catch(e){if(active&&current===generation)fail(e);}finally{if(current===generation){busy=false;controls();}}
  }
  async function load(append=false,kind=purpose){

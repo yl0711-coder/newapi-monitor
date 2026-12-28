@@ -14,6 +14,9 @@ func validTotal(v MonthTotal) bool {
 	if v.Basis != "fixed-close" && v.Basis != "current-calculation" || !validAsOf(v.Basis, v.AsOf, v.Month) || v.Customers < 1 || v.Pending < 0 || v.Pending > v.Customers {
 		return false
 	}
+	if v.AmountsOnly && (v.EstimateFen != "0" || v.Pending != 0) {
+		return false
+	}
 	if v.RevenueMicro == nil {
 		zero := "0"
 		return v.CostMicro == nil && v.ProfitMicro == nil && validMonthly(&MonthlyStatement{RevenueMicro: zero}, &v.EstimateFen)
