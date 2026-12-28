@@ -3,16 +3,29 @@
 
 Each finished release leaves a cold backup and a pre-migration snapshot. This
 job compresses them, stores them on the short-term host and in S3, and has both
-verified. Local copies of a release are removed only when that is recorded AND
-a newer finished release is stored the same way. The newest release always
-stays local, so an immediate rollback never waits for a download.
+verified. Nothing local is ever removed before that is recorded.
+
+A release directory holds the data from BEFORE its switch, i.e. the state the
+previous version left. Three rules decide what this host still keeps:
+  - A release that ran healthy and without a restart for OBSERVE_SECONDS is
+    stable. Then no release backup stays here.
+  - Until then one backup stays: the one taken when the last stable version was
+    left. With 8 -> 11 -> 12 and 11 never stable, that is the backup in the
+    directory of 11. The others go as soon as both copies are verified.
+  - A disk at PRESSURE_PERCENT overrides both: every delivered backup goes.
+Monitor's own current snapshot is its start-up requirement and always stays.
+An empty file KEEP-BACKUPS in the releases directory prolongs the observation.
 
   monitor_backup_bundle.py run --config FILE      one pass (from a timer)
+  monitor_backup_bundle.py list --config FILE     release backups on the short-term host
+  monitor_backup_bundle.py fetch NAME OUTPUT --config FILE
+                                                  bring one back, verify and unpack it
   monitor_backup_bundle.py unpack BUNDLE OUTPUT   verify and restore a bundle
 """
 import argparse
 import base64
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -33,7 +46,11 @@ MANIFEST = "bundle.json"
 NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}"
 SNAPSHOT = r"pre-migrate-[0-9]{8}-[0-9]{6}\.[0-9]{9}"
 RECORD = "offloaded.json"
-STABLE_SECONDS = 1800
+STABLE_SECONDS = 1800          # before the first delivery of a new release
+OBSERVE_SECONDS = 6 * 3600
+OVERDUE_SECONDS = 3 * 3600     # an undelivered release is a failure from here on
+PRESSURE_PERCENT = 70
+HOLD = "KEEP-BACKUPS"
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, sqlite3.Error)
 
 
@@ -225,13 +242,16 @@ def write_record(path, value):
 
 
 def retire(d, pin, members, backup, is_open=opened):
-    """Remove one release's local copies: exact recorded files only."""
+    """Remove one release's local copies: exact recorded files only.
+
+    Returns whether everything is gone; Monitor's current snapshot stays.
+    """
     pins = [json.loads(p.read_text())["snapshot_dir"] for p in backup.glob(".pre-migration-plan-*.json")]
-    if len(pins) != 1 or pins[0] == pin:
-        raise ValueError("this snapshot is still Monitor's rollback point")
+    if len(pins) != 1:
+        raise ValueError("Monitor's current snapshot is not clear, nothing removed")
     files = [(p, size) for _, p, size, _ in cold_files(d, members) if os.path.lexists(p)]
-    snapshot = backup / pin
-    if os.path.lexists(snapshot):
+    snapshot, current = backup / pin, pins[0] == pin
+    if not current and os.path.lexists(snapshot):
         if snapshot.is_symlink() or {p.name for p in snapshot.iterdir()} - {"READY", "manifest.json", "monitor.db", "usage-facts.db"}:
             raise ValueError("unexpected files in the snapshot directory")
         files += [(p, p.lstat().st_size) for p in sorted(snapshot.iterdir(), key=lambda p: p.name != "READY")]
@@ -242,41 +262,107 @@ def retire(d, pin, members, backup, is_open=opened):
         raise ValueError("a backup file is in use, nothing removed")
     for p, _ in files:
         p.unlink()
+    if current:
+        return False
     if snapshot.exists():
         snapshot.rmdir()
     (backup / f".pre-migrate-verification-{pin}.json").unlink(missing_ok=True)
+    return True
 
 
-def offload(root, backup, state, bucket, healthy, guard, *, ssh, is_open=opened, now=time.time):
-    todo = releases(root)
-    if not todo:
-        return "nothing to do"
-    newest = todo[-1]
-    if not healthy() or now() - newest[0] < STABLE_SECONDS:
-        return "waiting: the newest release is not settled yet"
-    if not (backup / f".pre-migrate-verification-{newest[2]}.json").exists():
-        return "waiting: Monitor has not verified the newest snapshot yet"
+def used_percent(path):
+    s = os.statvfs(path)
+    used = s.f_blocks - s.f_bfree
+    return 100 * used / (used + s.f_bavail)
+
+
+def observe(root, newest, since, now):
+    """Record a stable release. `since`: start of the running container, or None."""
+    _, d, _, _ = newest
+    if (d / "stable.json").exists():
+        return True
+    if since is None:
+        write_record(d / "unsettled.json", {"at": now})
+        return False
+    start = max(newest[0], since)
+    if (d / "unsettled.json").exists():
+        start = max(start, json.loads((d / "unsettled.json").read_text())["at"])
+    if now - start < OBSERVE_SECONDS or (root / HOLD).exists():
+        return False
+    write_record(d / "stable.json", {"at": now})
+    return True
+
+
+def keeper(todo):
+    """The first switch after the last stable version: its backup is that version's data."""
+    stable = [i for i, r in enumerate(todo) if (r[1] / "stable.json").exists()]
+    for _, d, _, members in todo[stable[-1] + 1:] if stable else todo:
+        # A directory emptied earlier, by this job or by hand, protects nothing.
+        if not (d / "retired.json").exists() and any(os.path.lexists(p) for _, p, _, _ in cold_files(d, members)):
+            return d
+    return None
+
+
+def pending(d, members):
+    """Not delivered yet, and there is still something here to deliver."""
+    return not (d / RECORD).exists() and not (d / "retired.json").exists() and any(
+        os.path.lexists(p) for _, p, _, _ in cold_files(d, members))
+
+
+def deliver_all(todo, backup, state, bucket, guard, ssh, now):
     for _, d, pin, members in todo:
-        if (d / RECORD).exists() or (d / "retired.json").exists():
+        if not pending(d, members):
             continue
-        cold = [f for f in cold_files(d, members)]
-        if not any(os.path.lexists(p) for _, p, _, _ in cold):
-            continue  # removed earlier by hand; there is nothing left to store
-        sources = cold + snapshot_files(backup, pin)
+        sources = cold_files(d, members) + snapshot_files(backup, pin)
         with tempfile.TemporaryDirectory(dir=state, prefix="offload-run-") as temp:
             s3 = bucket(f"releases/{d.name}/{secrets.token_hex(12)}/")
             sha = deliver("release", d.name, sources, Path(temp), guard, ssh=ssh, s3=s3)
         write_record(d / RECORD, {"at": now(), "manifest_sha256": sha, "s3_prefix": s3.prefix})
         print(f"stored on both targets: {d.name}", flush=True)
-    if not (newest[1] / RECORD).exists():
-        raise ValueError("the newest release is not stored; nothing removed")
+
+
+def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, now=time.time,
+            percent=None, may_deliver=True):
+    """`since(candidate image)`: start time of a healthy Monitor running it, else None."""
+    todo = releases(root)
+    if not todo:
+        return "nothing to do"
+    newest, notes, failure = todo[-1], [], None
+    started = since(json.loads((newest[1] / "baseline.json").read_text())["candidate"])
+    stable = observe(root, newest, started, now())
+    waiting = [r for r in todo if pending(r[1], r[3])]
+    if waiting:
+        verified = (backup / f".pre-migrate-verification-{newest[2]}.json").exists()
+        if not may_deliver:
+            notes.append("waiting: the daily backup window")
+        elif started is not None and now() - newest[0] >= STABLE_SECONDS and verified:
+            try:
+                deliver_all(todo, backup, state, bucket, guard, ssh, now)
+            except ERRORS as e:
+                failure = e  # copies delivered earlier must still leave this disk
+        elif now() - waiting[0][0] >= OVERDUE_SECONDS:
+            failure = ValueError(f"release backup still not delivered: {waiting[0][1].name}")
+        else:
+            notes.append("waiting: the newest release is not settled yet")
+    pressed = (percent or used_percent)(root) >= PRESSURE_PERCENT
+    keep = None if stable or pressed else keeper(todo)
     removed = []
-    for _, d, pin, members in todo[:-1]:
-        if (d / RECORD).exists() and not (d / "retired.json").exists():
-            retire(d, pin, members, backup, is_open)
+    for _, d, pin, members in todo:
+        if d == keep or not (d / RECORD).exists() or (d / "retired.json").exists():
+            continue
+        had = any(os.path.lexists(p) for _, p, _, _ in cold_files(d, members))
+        if retire(d, pin, members, backup, is_open):
             write_record(d / "retired.json", {"at": now()})
+            had = True
+        if had:
             removed.append(d.name)
-    return "removed local copies: " + (", ".join(removed) or "none")
+    if failure:
+        print("removed local copies: " + (", ".join(removed) or "none"), flush=True)
+        raise failure
+    if pressed:
+        notes.append(f"disk at {PRESSURE_PERCENT}% or more")
+    return "; ".join([*notes, "stable" if stable else "observing",
+                      "removed local copies: " + (", ".join(removed) or "none")])
 
 
 def unpack(bundle, output):
@@ -295,6 +381,31 @@ def unpack(bundle, output):
     return sorted(manifest["members"])
 
 
+def fetch(ssh, name, output, guard):
+    """Bring one release backup back over the internal network, verified twice."""
+    if not re.fullmatch(NAME, name):
+        raise ValueError("invalid bundle name")
+    raw = subprocess.run([*ssh, f"bget release {name} {MANIFEST}"], stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=60).stdout
+    m = json.loads(raw)
+    if (m["format"], m["kind"], m["name"]) != (1, "release", name) or not m["members"]:
+        raise ValueError("manifest does not describe this bundle")
+    guard(sum(f["bytes"] for f in m["members"].values()))
+    output.mkdir(mode=0o700)
+    for file, want in sorted(m["members"].items()):
+        if not re.fullmatch(NAME, file):
+            raise ValueError("invalid member name")
+        # Decompress while receiving: the disk never holds a member twice.
+        with (output / file).open("xb") as out:
+            source = subprocess.Popen([*ssh, f"bget release {name} {file}.zst"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            z = subprocess.run(["zstd", "-q", "-d", "-c"], stdin=source.stdout, stdout=out, timeout=1800)
+            source.stdout.close()
+            if source.wait(timeout=60) or z.returncode:
+                raise ValueError(f"transfer failed: {file}")
+        if digest(output / file) != (want["bytes"], want["sha256"]):
+            raise ValueError(f"fetched file does not match: {file}")
+    return sorted(m["members"])
+
+
 def run(config):
     cfg = json.loads(config.read_text())
     sys.path.insert(0, cfg["modules"])
@@ -311,9 +422,16 @@ def run(config):
             raise ValueError(f"AWS {options[1]} rejected the request: {m[1] if m else r.returncode}")
         return r.stdout
 
-    def healthy():
-        info = routes.inspect("nexusapi-monitor")[0]["State"]
-        return info["Status"] == "running" and info["Health"]["Status"] == "healthy"
+    def since(image):
+        info = routes.inspect("nexusapi-monitor")[0]
+        s = info["State"]
+        if info["Config"]["Image"] != image or s["Status"] != "running" or s["Health"]["Status"] != "healthy":
+            return None
+        return datetime.fromisoformat(s["StartedAt"][:19] + "+00:00").timestamp()
+
+    # Compressing takes minutes; the daily job must find its lock free. Removing
+    # delivered copies takes seconds and has to work at any time of the day.
+    may_deliver = not 4 <= datetime.now(timezone.utc).hour < 8
 
     # The daily job tries its lock only once. Never be the reason it fails.
     busy = subprocess.run(["systemctl", "show", "nexus-offsite-backup.service", "-p", "ActiveState", "--value"],
@@ -335,8 +453,8 @@ def run(config):
             return
         try:
             backup, _ = routes.check(host.release_journal(state), *routes.inspect("nexusapi-monitor"))
-            print(offload(root, backup, state, lambda p: Bucket(aws, cfg["bucket"], cfg["owner"], p), healthy,
-                          lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"]))
+            print(offload(root, backup, state, lambda p: Bucket(aws, cfg["bucket"], cfg["owner"], p), since,
+                          lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"], may_deliver=may_deliver))
             host.receipt(state, "release.ok")
             (state / "release.failed").unlink(missing_ok=True)
         except BaseException:
@@ -350,6 +468,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("run").add_argument("--config", type=Path, required=True)
+    sub.add_parser("list").add_argument("--config", type=Path, required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("name")
+    f.add_argument("output", type=Path)
+    f.add_argument("--config", type=Path, required=True)
     u = sub.add_parser("unpack")
     u.add_argument("bundle", type=Path)
     u.add_argument("output", type=Path)
@@ -362,6 +485,14 @@ def main():
     try:
         if a.action == "run":
             run(a.config)
+        elif a.action == "list":
+            print("\n".join(request(json.loads(a.config.read_text())["ssh"], "bstatus release", stdin=subprocess.DEVNULL)["bundles"]))
+        elif a.action == "fetch":
+            def guard(need):
+                s = os.statvfs(a.output.parent)
+                if (s.f_bavail - (s.f_blocks + 4) // 5) * s.f_frsize < need:
+                    raise ValueError("not enough space below the 80% disk watermark")
+            print("fetched and verified:", *fetch(json.loads(a.config.read_text())["ssh"], a.name, a.output, guard))
         else:
             print("restored and verified:", *unpack(a.bundle, a.output))
     except (*ERRORS, Interrupted) as e:

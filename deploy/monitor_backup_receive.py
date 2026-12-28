@@ -7,6 +7,8 @@ usage: monitor_backup_receive.py ROOT [KEEP]   (request in SSH_ORIGINAL_COMMAND)
   status         list published sets
   bput KIND NAME FILE / bcommit KIND NAME / bstatus KIND
                  the same for a bundle: a release backup or the agent data
+  bget KIND NAME FILE
+                 send one member of a published bundle back, for a restore
 A set is visible under sets/ only after full verification. Nothing outside ROOT
 is touched, and older sets are removed only after a newer one was published.
 """
@@ -26,7 +28,7 @@ MEMBERS = {"main": "monitor-main.db.zst", "facts": "monitor-facts.db.zst",
 MANIFEST = "backup-set.json"
 BUNDLE = "bundle.json"
 NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}"
-KINDS = {"release": 2, "referral": 7}  # bundles kept per kind
+KINDS = {"release": 3, "referral": 7}  # bundles kept per kind
 CHUNK = 1 << 20
 
 
@@ -181,12 +183,19 @@ def main(argv, request, stream):
             return store(root, incoming, m[2], m[3], stream, m[3] == BUNDLE)
         if m := re.fullmatch(rf"bcommit ({kinds}) ({NAME})", request):
             return bundle_commit(root, m[1], m[2])
+        if m := re.fullmatch(rf"bget ({kinds}) ({NAME}) ({NAME})", request):
+            with (root / m[1] / m[2] / m[3]).open("rb") as f:
+                shutil.copyfileobj(f, sys.stdout.buffer, CHUNK)
+            sys.stdout.buffer.flush()
+            return None
         raise ValueError("unsupported request")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        print(json.dumps(main(sys.argv[1:], os.environ.get("SSH_ORIGINAL_COMMAND", ""), sys.stdin.buffer)))
+        reply = main(sys.argv[1:], os.environ.get("SSH_ORIGINAL_COMMAND", ""), sys.stdin.buffer)
+        if reply is not None:
+            print(json.dumps(reply))
     except (OSError, ValueError, KeyError, TypeError) as e:
         sys.exit(f"backup receiver refused: {e}")

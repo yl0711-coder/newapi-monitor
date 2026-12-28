@@ -1,12 +1,12 @@
 """Release backups leave the host only as two verified copies."""
-import hashlib, json, os, shutil, sys, tempfile, unittest
+import contextlib, hashlib, io, json, os, shutil, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import monitor_backup_bundle as bundle
 
-T = 1_800_000_000
+T, HOUR = 1_800_000_000, 3600
 A, B, C = "monitor-v1-a", "monitor-v1-b", "monitor-v1-c"
 
 
@@ -28,7 +28,7 @@ class Offload(unittest.TestCase):
         for d in ("releases", "backup", "state", "remote"): (self.tmp / d).mkdir(mode=0o700)
         self.root, self.backup = self.tmp / "releases", self.tmp / "backup"
         ssh = self.tmp / "ssh"; ssh.write_text(f'#!/bin/sh\nSSH_ORIGINAL_COMMAND="$1" exec {sys.executable} {HERE}/monitor_backup_receive.py {self.tmp}/remote 3\n'); ssh.chmod(0o700)
-        self.ssh, self.s3, self.healthy, self.now = [str(ssh)], S3(), True, T + 90000
+        self.ssh, self.s3, self.started, self.now, self.percent = [str(ssh)], S3(), 0, T, 40
 
     def write(self, path, raw):
         path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(raw)
@@ -37,7 +37,7 @@ class Offload(unittest.TestCase):
     def make(self, name, n, verified=True):
         d, pin = self.root / name, f"pre-migrate-20261227-00000{n}.000000000"
         m = {f: self.write(d / "cold-backup" / f, os.urandom(300000)) for f in ("data/token-meter.db", "evidence/nginx-evidence.db", "monthly/capture/capture.sqlite")}
-        (d / "cold-backup/manifest.json").write_text(json.dumps(m)); (d / "switched.json").write_text(json.dumps({"at": T + n * 10000, "pin": pin}))
+        (d / "cold-backup/manifest.json").write_text(json.dumps(m)); (d / "switched.json").write_text(json.dumps({"at": T + n * HOUR, "pin": pin})); (d / "baseline.json").write_text(json.dumps({"candidate": name})); self.now = T + n * HOUR + 1900
         s = [dict(role=r, snapshot_file=f, size_bytes=x["bytes"], file_sha256=x["sha256"]) for r, f in (("main", "monitor.db"), ("facts", "usage-facts.db")) for x in [self.write(self.backup / pin / f, os.urandom(300000))]]
         raw = json.dumps({"stores": s}).encode(); self.write(self.backup / pin / "manifest.json", raw)
         (self.backup / pin / "READY").write_text("sha256:" + hashlib.sha256(raw).hexdigest())
@@ -47,63 +47,99 @@ class Offload(unittest.TestCase):
         return d, pin
 
     def verify(self, pin, status="passed"): (self.backup / f".pre-migrate-verification-{pin}.json").write_text(json.dumps({"snapshot_dir": pin, "status": status}))
-    def go(self, is_open=lambda p: False):
-        return bundle.offload(self.root, self.backup, self.tmp / "state", lambda p: bundle.Bucket(self.s3, "b", "0" * 12, p),
-                              lambda: self.healthy, lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now)
+    def go(self, is_open=lambda p: False, may_deliver=True):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return bundle.offload(self.root, self.backup, self.tmp / "state", lambda p: bundle.Bucket(self.s3, "b", "0" * 12, p), lambda image: self.started,
+                                  lambda: None, ssh=self.ssh, is_open=is_open, now=lambda: self.now, percent=lambda p: self.percent, may_deliver=may_deliver)
+    def settle(self, n): self.now = T + n * HOUR + bundle.OBSERVE_SECONDS + 60
+    def pins(self): return sorted(p.name[-11] for p in self.backup.glob("pre-migrate-*"))
     def cold(self, name): return sorted(p.name for p in (self.root / name / "cold-backup").rglob("*") if p.is_file())
     def remote(self): return sorted(p.name for p in (self.tmp / "remote/release").glob("*"))
     FULL = ["capture.sqlite", "manifest.json", "nginx-evidence.db", "token-meter.db"]
 
-    def test_older_release_leaves_only_after_both_copies_and_restores(self):
-        a, pa = self.make(A, 1); b, pb = self.make(B, 2)
-        want = {"data__token-meter.db": (a / "cold-backup/data/token-meter.db").read_bytes(), "snapshot__monitor.db": (self.backup / pa / "monitor.db").read_bytes()}
-        self.assertIn(A, self.go())
-        self.assertEqual((self.cold(A), self.cold(B)), (["manifest.json"], self.FULL))
-        self.assertFalse((self.backup / pa).exists()); self.assertTrue((self.backup / pb / "monitor.db").exists())
-        self.assertEqual(self.remote(), [A, B]); self.assertEqual(list((self.tmp / "state").iterdir()), [])
-        far = self.tmp / "far"; far.mkdir()
-        for k, v in self.s3.objects.items():
-            if f"/{A}/" in k: (far / k.rsplit("/", 1)[1]).write_bytes(v)
-        for i, src in enumerate((self.tmp / "remote/release" / A, far)):
-            out = self.tmp / f"out{i}"; bundle.unpack(src, out)
-            for f, raw in want.items(): self.assertEqual((out / f).read_bytes(), raw)
-        n = len(self.s3.objects); self.assertIn("none", self.go()); self.assertEqual(len(self.s3.objects), n)
-        self.make(C, 3); self.assertIn(B, self.go()); self.assertEqual(self.remote(), [B, C]); self.assertEqual(self.cold(C), self.FULL)
+    NONE = ["manifest.json"]
+
+    def test_observed_release_leaves_nothing_but_the_current_snapshot(self):
+        a, pa = self.make(A, 1); self.assertIn("observing", self.go()); self.assertEqual((self.cold(A), self.remote()), (self.FULL, [A]))
+        self.settle(1); self.assertIn(A, self.go()); self.assertEqual((self.cold(A), self.pins()), (self.NONE, ["1"]))
+        self.assertFalse((a / "retired.json").exists()); self.assertIn("none", self.go())
+        n = len(self.s3.objects); self.make(B, 9); self.go(); self.assertEqual((self.cold(B), self.pins()), (self.FULL, ["9"])); self.assertTrue((a / "retired.json").exists())
+        self.assertGreater(len(self.s3.objects), n)
+
+    def test_unstable_version_never_replaces_the_stable_rollback(self):
+        # 8 was stable. The directory of 11 holds the data 8 left, that of 12 the data 11 left.
+        self.make(A, 1); self.settle(1); self.go(); self.make(B, 8); self.go(); self.make(C, 9); self.go()
+        self.assertEqual((self.cold(B), self.cold(C), self.remote()), (self.FULL, self.NONE, [A, B, C])); self.assertEqual(self.pins(), ["8", "9"])
+        self.settle(9); self.go(); self.assertEqual((self.cold(B), self.cold(C), self.pins()), (self.NONE, self.NONE, ["9"]))
+
+    def test_release_emptied_by_hand_is_not_the_rollback(self):
+        a, _ = self.make(A, 1); [p.unlink() for p in (a / "cold-backup").rglob("*") if p.is_file() and p.name != "manifest.json"]
+        self.make(B, 2); self.make(C, 3); self.go(); self.assertEqual((self.cold(B), self.cold(C)), (self.FULL, self.NONE))
+
+    def test_stable_version_becomes_the_new_rollback(self):
+        self.make(A, 1); self.settle(1); self.go(); self.make(B, 2); self.settle(2); self.go(); self.make(C, 9); self.go()
+        self.assertEqual((self.cold(B), self.cold(C), self.pins()), (self.NONE, self.FULL, ["9"]))
+
+    def test_restart_failure_or_hold_prolongs_observation(self):
+        self.make(A, 1); self.go(); self.started = T + 3 * HOUR; self.settle(1); self.assertIn("observing", self.go())
+        self.started = None; self.settle(3); self.assertIn("observing", self.go())
+        self.started = T; self.now += 60; self.assertIn("observing", self.go())
+        self.now += bundle.OBSERVE_SECONDS; (self.root / bundle.HOLD).touch(); self.assertIn("observing", self.go()); self.assertEqual(self.cold(A), self.FULL)
+        (self.root / bundle.HOLD).unlink(); self.assertIn("stable", self.go()); self.assertEqual(self.cold(A), self.NONE)
+
+    def test_full_disk_removes_delivered_copies_only(self):
+        self.make(A, 1); self.percent = 75; ok, self.ssh = self.ssh, ["/bin/false"]
+        with self.assertRaises(bundle.ERRORS): self.go()
+        self.assertEqual(self.cold(A), self.FULL); self.ssh = ok
+        self.percent = 40; self.go(); self.assertEqual(self.cold(A), self.FULL)
+        self.make(B, 2); self.percent, self.ssh = 75, ["/bin/false"]  # delivery of B fails, A still leaves
+        with self.assertRaises(bundle.ERRORS): self.go()
+        self.assertEqual((self.cold(A), self.cold(B)), (self.NONE, self.FULL)); self.ssh = ok; self.go(); self.assertEqual((self.cold(B), self.pins()), (self.NONE, ["2"]))
 
     def test_any_failure_keeps_everything(self):
-        self.make(A, 1); _, pb = self.make(B, 2); ok = self.ssh
-        def kept(): self.assertEqual((self.cold(A), self.cold(B)), (self.FULL, self.FULL)); self.assertEqual(len(list(self.backup.glob("pre-migrate-*"))), 2); self.assertEqual(list((self.tmp / "state").iterdir()), [])
+        self.make(A, 1); self.settle(1); ok = self.ssh
         for change in ("s3", "checksum", "ssh"):
             self.s3.fail, self.s3.lie, self.ssh = change == "s3", change == "checksum", ["/bin/false"] if change == "ssh" else ok
             with self.assertRaises(bundle.ERRORS): self.go()
-            kept()
+            self.assertEqual((self.cold(A), self.pins(), list((self.tmp / "state").iterdir())), (self.FULL, ["1"], []))
         self.s3 = S3(); self.ssh = ok
         with self.assertRaisesRegex(ValueError, "in use"): self.go(is_open=lambda p: True)
-        kept(); self.assertIn(A, self.go())
+        self.assertEqual(self.cold(A), self.FULL); self.go(); self.assertEqual(self.cold(A), self.NONE)
 
     def test_damaged_local_file_is_never_accepted_or_removed(self):
-        a, _ = self.make(A, 1); self.make(B, 2); p = a / "cold-backup/data/token-meter.db"; raw = bytearray(p.read_bytes()); raw[1000] ^= 1; p.write_bytes(raw)
+        a, _ = self.make(A, 1); self.settle(1); p = a / "cold-backup/data/token-meter.db"; raw = bytearray(p.read_bytes()); raw[1000] ^= 1; p.write_bytes(raw)
         with self.assertRaisesRegex(ValueError, "does not match"): self.go()
         self.assertEqual((self.cold(A), self.remote()), (self.FULL, []))
 
-    def test_release_cleaned_by_hand_is_skipped(self):
-        a, pa = self.make(A, 1); self.make(B, 2); shutil.rmtree(self.backup / pa); (a / "cold-backup/data/token-meter.db").unlink()
-        with self.assertRaises(bundle.ERRORS): self.go()
-        (a / "retired.json").write_text("{}"); self.assertIn("none", self.go()); self.assertEqual(self.remote(), [B])
-
-    def test_waits_for_a_settled_release(self):
-        self.make(A, 1); _, pb = self.make(B, 2, verified=False); self.assertIn("waiting", self.go())
-        self.verify(pb, "failed")
+    def test_undelivered_release_becomes_a_failure(self):
+        self.make(A, 1, verified=False); self.assertIn("waiting", self.go()); self.now = T + 5 * HOUR
+        with self.assertRaisesRegex(ValueError, "still not delivered"): self.go()
+        self.verify("pre-migrate-20261227-000001.000000000", "failed")
         with self.assertRaisesRegex(ValueError, "did not pass"): self.go()
-        self.assertEqual(self.cold(A), self.FULL); self.verify(pb)
-        self.healthy = False; self.assertIn("waiting", self.go()); self.healthy = True
-        self.now = T + 2 * 10000 + 60; self.assertIn("waiting", self.go()); self.assertEqual(self.cold(A), self.FULL)
-
-    def test_current_rollback_point_and_unfinished_release_stay(self):
-        _, pa = self.make(A, 1); self.make(B, 2); (self.backup / ".pre-migration-plan-x.json").write_text(json.dumps({"snapshot_dir": pa}))
-        with self.assertRaisesRegex(ValueError, "rollback point"): self.go()
         self.assertEqual(self.cold(A), self.FULL)
-        (self.root / A / "switched.json").unlink(); self.go(); self.assertEqual(self.cold(A), self.FULL)
+
+    def test_daily_window_cleans_but_does_not_deliver(self):
+        self.make(A, 1); self.go(); self.make(B, 2); self.settle(2); self.assertIn("daily backup window", self.go(may_deliver=False))
+        self.assertEqual((self.cold(A), self.cold(B), self.remote()), (self.NONE, self.FULL, [A]))
+
+    def test_unclear_snapshot_or_unfinished_release_stays(self):
+        a, _ = self.make(A, 1); self.settle(1); plan = self.backup / ".pre-migration-plan-x.json"; raw = plan.read_text(); plan.unlink()
+        with self.assertRaisesRegex(ValueError, "not clear"): self.go()
+        self.assertEqual(self.cold(A), self.FULL); plan.write_text(raw); (a / "switched.json").unlink(); self.assertIn("nothing", self.go()); self.assertEqual(self.cold(A), self.FULL)
+
+    def test_receiver_keeps_three_and_gives_a_backup_back(self):
+        a, pa = self.make(A, 1); want = {"data__token-meter.db": (a / "cold-backup/data/token-meter.db").read_bytes(), "snapshot__monitor.db": (self.backup / pa / "monitor.db").read_bytes()}
+        self.go(); far = self.tmp / "far"; far.mkdir()
+        for k, v in self.s3.objects.items(): (far / k.rsplit("/", 1)[1]).write_bytes(v)
+        bundle.unpack(far, self.tmp / "o1"); bundle.fetch(self.ssh, A, self.tmp / "o2", lambda n: None)
+        for f, raw in want.items(): self.assertEqual([(self.tmp / o / f).read_bytes() for o in ("o1", "o2")], [raw, raw])
+        for name in ("../sets", "nope"):
+            with self.assertRaises((*bundle.ERRORS,)): bundle.fetch(self.ssh, name, self.tmp / "o3", lambda n: None)
+        z = self.tmp / "remote/release" / A / "data__token-meter.db.zst"; z.write_bytes(z.read_bytes()[:-9])
+        with self.assertRaises(ValueError): bundle.fetch(self.ssh, A, self.tmp / "o4", lambda n: None)
+        shutil.rmtree(z.parent)
+        for n, name in enumerate(("r1", "r2", "r3", "r4"), 3): self.make(name, n); self.go()
+        self.assertEqual(self.remote(), ["r2", "r3", "r4"])
 
 
 if __name__ == "__main__":
