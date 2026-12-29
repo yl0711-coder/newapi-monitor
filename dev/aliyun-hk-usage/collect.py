@@ -81,7 +81,11 @@ class Adapters:
     def read_page(self, start, end, at, log_id, size):
         with self.connection().cursor() as cursor:
             cursor.execute(USAGE_SQL, (start, end, at, at, log_id, size))
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+            # PyMySQL DictCursor keeps an empty MySQL result as (), while
+            # populated results are lists. Normalize only the driver sequence;
+            # unexpected return types must still fail transport validation.
+            return list(rows) if isinstance(rows, tuple) else rows
 
     def post_group(self, bodies):
         from aliyun.log import LogClient, LogItem, PutLogsRequest

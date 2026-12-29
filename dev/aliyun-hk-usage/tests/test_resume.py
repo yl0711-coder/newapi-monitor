@@ -509,6 +509,46 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(options[0]["ssl"], "synthetic-tls")
         self.assertEqual((options[0]["connect_timeout"], options[0]["read_timeout"], options[0]["write_timeout"]), (5, 6, 6))
 
+    def adapter_for_results(self, results):
+        pages = iter(results)
+        class CursorContext:
+            def __enter__(self):
+                return types.SimpleNamespace(execute=lambda *_: None, fetchall=lambda: next(pages))
+            def __exit__(self, *_):
+                return False
+        adapter = collect.Adapters({})
+        adapter.db = types.SimpleNamespace(cursor=CursorContext)
+        return adapter
+
+    def test_sql_adapter_empty_driver_tuple_finishes_empty_window(self):
+        adapter = self.adapter_for_results([()])
+        result = resume.sync(self.state, adapter.read_page, self.send,
+                             now=lambda: NOW, clock=lambda: 0)
+        self.assertEqual((result['windows'], result['pages'], result['rows']), (1, 1, 0))
+        self.assertEqual(self.state.next_window(), START + 300)
+        self.assertEqual(self.sent, [])
+
+    def test_sql_adapter_mixed_rows_and_empty_driver_tuples_keep_progress(self):
+        adapter = self.adapter_for_results([(row(1),), (), (), ()])
+        result = resume.sync(self.state, adapter.read_page, self.send,
+                             now=lambda: START + 1920, clock=lambda: 0)
+        self.assertEqual((result['windows'], result['pages'], result['rows']), (4, 4, 1))
+        self.assertTrue(result['pending'])
+        self.assertEqual(self.state.next_window(), START + 1200)
+        self.assertEqual(self.sent, [1])
+
+    def test_sql_adapter_unexpected_result_types_still_fail_closed(self):
+        before = self.state.journal.read_bytes()
+        for value in (None, {'id': 1}, 'unexpected'):
+            with self.subTest(value_type=type(value).__name__):
+                adapter = self.adapter_for_results([value])
+                with self.assertRaises(resume.StateError):
+                    resume.sync(self.state, adapter.read_page, self.send,
+                                now=lambda: NOW, clock=lambda: 0)
+                self.assertEqual(self.state.next_window(), START)
+                self.assertEqual(self.state.journal.read_bytes(), before)
+                self.assertEqual(self.sent, [])
+
     def test_sls_adapter_envelope_source_and_public_timeout(self):
         calls, requests = [], []
         class Item:
