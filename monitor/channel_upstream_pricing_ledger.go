@@ -1199,7 +1199,7 @@ func (m *Monitor) loadNewAPIPricingPageCheckpoint(ctx context.Context, domain, e
 		return checkpoint, false, loadErr
 	}
 	hasCheckpoint := loadErr == nil
-	if hasCheckpoint && (checkpoint.NextPage < 2 || checkpoint.Total < 0 || checkpoint.SourceRows < 0 || checkpoint.SourceRows > checkpoint.Total || len(checkpoint.FirstPageFingerprint) != 64) {
+	if hasCheckpoint && (checkpoint.NextPage < 2 || checkpoint.Total < 0 || checkpoint.Total >= newAPILogTotalCap || checkpoint.SourceRows < 0 || checkpoint.SourceRows > checkpoint.Total || len(checkpoint.FirstPageFingerprint) != 64) {
 		if err := m.deletePricingPageCheckpoint(ctx, domain, epoch, hourTs); err != nil {
 			return checkpoint, false, err
 		}
@@ -1272,12 +1272,10 @@ func (m *Monitor) fetchNewAPIPricingHour(ctx context.Context, account ChannelUps
 			}
 			first = page
 		}
-		expectedFirst := int(first.Total)
-		if expectedFirst > upstreamUsagePageSize {
-			expectedFirst = upstreamUsagePageSize
-		}
-		if len(first.Items) != expectedFirst {
-			return nil, ChannelUpstreamPricingHourState{}, "", false, fmt.Errorf("NewAPI 计价日志首页数量异常（got=%d want=%d）", len(first.Items), expectedFirst)
+		// A capped total would silently drop the oldest entries of the hour and
+		// publish incomplete price evidence; fail visibly instead.
+		if err := validateNewAPILogFirstPage(first.Total, len(first.Items)); err != nil {
+			return nil, ChannelUpstreamPricingHourState{}, "", false, fmt.Errorf("NewAPI 计价日志无法完整读取: %w", err)
 		}
 		pageEvidence, pageState, err := buildNewAPIPricingHour(account, first.Items, hourTs, now)
 		if err != nil {
