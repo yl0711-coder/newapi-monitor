@@ -114,6 +114,9 @@ internal/finance/referral/store/**
 !internal/finance/referral/store/schema/
 internal/finance/referral/store/schema/**
 !internal/finance/referral/store/schema/*.sql
+!internal/siteusage/
+internal/siteusage/**
+!internal/siteusage/*.go
 !cmd/
 cmd/**
 !cmd/financeportal/

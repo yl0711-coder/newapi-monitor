@@ -915,6 +915,8 @@ func (m *Monitor) Start(ctx context.Context) {
 			m.goSupervised(ctx, "ecs_archive_recovery", m.startECSArchiveRecovery)
 		}
 	}
+	// 香港站用量只读 S3 归档、写独立 SQLite；未配置时不启动。
+	m.startHKUsageImport(ctx)
 	m.startSourceSupervisor(ctx)
 }
 
