@@ -341,6 +341,21 @@ func (m *Monitor) verifySession(token string, nowUnix int64) (name string, role 
 	return f[0], role, true
 }
 
+// sessionIssuedAt reads the issue time of a token that verifySession accepted.
+func sessionIssuedAt(token string) (time.Time, bool) {
+	encoded, _, _ := strings.Cut(token, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return time.Time{}, false
+	}
+	f := strings.Split(string(raw), "|")
+	if len(f) != 4 {
+		return time.Time{}, false // issued without the agency module
+	}
+	issued, err := strconv.ParseInt(f[2], 10, 64)
+	return time.Unix(issued, 0), err == nil && issued > 0
+}
+
 func (m *Monitor) currentUser(c *gin.Context) (name string, role int, ok bool) {
 	if m.cfg.LocalAuthBypass {
 		return "本地快照", roleRoot, true
@@ -359,7 +374,8 @@ func (m *Monitor) requireRole(min int) gin.HandlerFunc {
 		wantsJSON := authWantsJSON(c.Request)
 		if !ok {
 			if wantsJSON {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未登录", "login_required": true})
+				c.Header(loginRequiredHeader, "required")
+				c.AbortWithStatusJSON(loginRequiredStatus(c.Request), gin.H{"error": "未登录", "login_required": true})
 				return
 			}
 			c.Redirect(http.StatusFound, "/login")
@@ -379,6 +395,21 @@ func (m *Monitor) requireRole(min int) gin.HandlerFunc {
 		c.Set("urole", role)
 		c.Next()
 	}
+}
+
+// loginRequiredHeader marks an expired Monitor login. The pages turn such a
+// response back into status 401 for their scripts (see page.html, alert.html).
+const loginRequiredHeader = "X-Monitor-Login"
+
+// loginRequiredStatus avoids 401 for page scripts. The site is also protected by
+// an access password (HTTP Basic) at the proxy. A browser takes any 401 on that
+// address as "wrong access password", forgets it and asks the user again, even
+// though only the login behind it was missing. Other clients keep 401.
+func loginRequiredStatus(r *http.Request) int {
+	if r.Header.Get("Sec-Fetch-Dest") == "empty" {
+		return http.StatusForbidden
+	}
+	return http.StatusUnauthorized
 }
 
 // authWantsJSON reports whether an unauthenticated/forbidden request must get
@@ -454,7 +485,7 @@ func (m *Monitor) loginSubmit(c *gin.Context) {
 		if m.adminLim != nil {
 			m.adminLim.fail(limKey, now)
 		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		c.JSON(loginRequiredStatus(c.Request), gin.H{"error": err.Error()})
 		return
 	}
 	if role < roleAdmin {

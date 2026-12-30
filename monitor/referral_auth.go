@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,6 +32,7 @@ type referralAuth struct {
 	origin  string
 	host    string
 	proxies []*net.IPNet
+	renewMu sync.Mutex
 }
 
 // ConfigureReferralAuth is a startup-only, internal composition port. It does
@@ -119,7 +121,13 @@ func foreignOrigin(r *http.Request) bool {
 	return e != nil || !strings.EqualFold(u.Host, r.Host)
 }
 
-func referralCookie(c *gin.Context, name string) string { v, _ := c.Cookie(name); return v }
+func referralCookie(c *gin.Context, name string) string {
+	if v := renewedReferralCookie(c, name); v != "" {
+		return v
+	}
+	v, _ := c.Cookie(name)
+	return v
+}
 
 func validReferralSecret(v string) bool {
 	b, e := hex.DecodeString(v)
@@ -143,9 +151,8 @@ func setReferralCookies(c *gin.Context, d store.SessionDelivery) {
 }
 
 func (a *referralAuth) bindLogin(c *gin.Context, m *Monitor, name string, role int, issued int64, observed trustedLoginIdentity) (string, bool, bool) {
-	oldMonitor, oldFinance := referralCookie(c, sessionCookie), referralCookie(c, referralStaffCookie)
-	if oldFinance != "" && oldMonitor != "" {
-		if e := a.runtime.RevokeStaff(c.Request.Context(), oldMonitor, oldFinance); e != nil {
+	if oldMonitor := referralCookie(c, sessionCookie); oldMonitor != "" {
+		if e := a.runtime.RevokeStaffLogin(c.Request.Context(), oldMonitor); e != nil {
 			// The old session stays tied to the Monitor cookie replaced below. An
 			// unavailable agency database must not lock staff out of Monitor.
 			slog.Warn("旧代理商管理会话未能注销，继续 Monitor 登录")
@@ -187,6 +194,7 @@ func (m *Monitor) registerReferralAuth(r *gin.Engine) {
 			c.JSON(403, gin.H{"error": "请求来源不被允许"})
 			return
 		}
+		a.renewSession(c)
 		_, e := a.runtime.CheckStaff(c.Request.Context(), referralCookie(c, referralStaffCookie), referralCookie(c, sessionCookie), ident.Read)
 		if e != nil {
 			status := http.StatusForbidden
@@ -209,6 +217,11 @@ func (m *Monitor) referralLogout(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	token, monitorToken := referralCookie(c, referralStaffCookie), referralCookie(c, sessionCookie)
 	if token == "" {
+		// The agency cookie may simply have ended first. Its record must not
+		// allow this Monitor login to open agency management again.
+		if e := a.runtime.RevokeStaffLogin(c.Request.Context(), monitorToken); e != nil {
+			slog.Warn("代理商管理会话未能注销，继续退出 Monitor")
+		}
 		setReferralCookies(c, store.SessionDelivery{})
 		logout(c)
 		return
@@ -247,7 +260,7 @@ func (m *Monitor) referralLogout(c *gin.Context) {
 		c.Data(200, "text/html; charset=utf-8", []byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>退出登录</title><link rel="stylesheet" href="/referral/admin.css"></head><body class="referral-admin-page"><section><h1>退出登录</h1><p>将同时退出 Monitor 和代理商管理。</p><form method="post" action="/logout"><input type="hidden" name="csrf" value="`+html.EscapeString(csrf)+`"><button type="submit">确认退出</button> <a href="/">返回</a></form></section></body></html>`))
 		return
 	}
-	if e := a.runtime.RevokeStaff(c.Request.Context(), monitorToken, token); e != nil {
+	if e := a.runtime.RevokeStaffLogin(c.Request.Context(), monitorToken); e != nil {
 		c.JSON(503, gin.H{"error": "退出尚未完成，请重试"})
 		return
 	}

@@ -22,12 +22,14 @@ var referralAdminJS string
 var referralAdminCSS string
 
 func referralFailure(c *gin.Context, e error) {
+	e = referralRenewError(c, e)
 	status, code, message := 503, "UNAVAILABLE", "代理商管理暂不可用，请稍后重试"
 	switch {
 	case errors.Is(e, store.ErrInvalid) || errors.Is(e, ident.ErrInvalid):
 		status, code, message = 400, "INVALID", "请求内容无效"
 	case errors.Is(e, ident.ErrUnauthenticated):
-		status, code, message = 401, "AUTH_REQUIRED", "请重新登录"
+		// Not 401: see loginRequiredStatus.
+		status, code, message = 403, "AUTH_REQUIRED", "当前登录没有代理商管理权限"
 	case errors.Is(e, ident.ErrForbidden):
 		status, code, message = 403, "DENIED", "当前财务授权不允许此操作"
 	case errors.Is(e, store.ErrNotFound):
@@ -50,6 +52,9 @@ func referralFailure(c *gin.Context, e error) {
 	c.JSON(status, gin.H{"code": code, "error": message})
 }
 func strictReferralCookie(c *gin.Context, name string) string {
+	if v := renewedReferralCookie(c, name); v != "" {
+		return v
+	}
 	value := ""
 	count := 0
 	for _, v := range c.Request.Cookies() {
@@ -148,6 +153,7 @@ func (a *referralAuth) adminTransport(c *gin.Context, write bool) bool {
 		return false
 	}
 	if !write {
+		a.renewSession(c)
 		return true
 	}
 	csrf := c.GetHeader("X-Referral-CSRF")

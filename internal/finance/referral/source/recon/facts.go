@@ -145,6 +145,11 @@ func decimal(s string) (int64, error) {
 	}
 	return n.Int64(), nil
 }
+
+// estimateReasons say why a cost is an estimate. All of them are handled alike:
+// the amount is shown as an estimate, never as a billed cost.
+var estimateReasons = []string{"no_bill_capability", "bill_pending", "bill_correction", "zero_bill"}
+
 func parseRow(number int, c []string) (Row, error) {
 	var r Row
 	if len(c) != 11 {
@@ -184,7 +189,7 @@ func parseRow(number int, c []string) (Row, error) {
 				return Row{}, ErrInvalid
 			}
 		case "quote_estimate":
-			if r.Reason != "no_bill_capability" && r.Reason != "bill_pending" {
+			if !slices.Contains(estimateReasons, r.Reason) {
 				return Row{}, ErrInvalid
 			}
 		case "unknown":

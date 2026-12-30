@@ -217,6 +217,22 @@ func (r *Runtime) IssueStaff(ctx context.Context, in store.StaffLogin) (store.Se
 	}
 	return r.staff.Issue(ctx, in)
 }
+
+// RenewStaff continues agency access for a verified Monitor login.
+func (r *Runtime) RenewStaff(ctx context.Context, in store.StaffRenewal) (store.SessionDelivery, error) {
+	if r == nil || r.staff == nil {
+		return store.SessionDelivery{}, ident.ErrAuthorityUnavailable
+	}
+	return r.staff.Renew(ctx, in)
+}
+
+// RevokeStaffLogin ends all agency access of one Monitor login.
+func (r *Runtime) RevokeStaffLogin(ctx context.Context, monitor string) error {
+	if r == nil || r.store == nil {
+		return ident.ErrBackendUnavailable
+	}
+	return r.store.RevokeStaffLogin(ctx, monitor)
+}
 func (r *Runtime) CheckStaff(ctx context.Context, token, monitor string, need ident.Capability) (ident.Proof, error) {
 	if r == nil || r.authorization == nil {
 		return ident.Proof{}, ident.ErrAuthorityUnavailable
