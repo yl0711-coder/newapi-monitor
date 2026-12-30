@@ -5,12 +5,12 @@ import vm from 'node:vm';
 const source=readFileSync(new URL('../../monitor/hk_usage.js',import.meta.url),'utf8');
 function fixture(hash,saved){
   const store=new Map(saved?[['monitor:site',saved]]:[]),nav=[],location={pathname:'/',search:'',hash};
-  const btn=site=>({dataset:{site},attrs:{},setAttribute(k,v){this.attrs[k]=v}}),btns=[btn('main'),btn('hk')],nodes={};let click;
+  const btn=site=>({dataset:{site},attrs:{},setAttribute(k,v){this.attrs[k]=v}}),btns=[btn('main'),btn('hk')],nodes={},opened=[];let click,moved;
   const el=id=>nodes[id]??={hidden:false,innerHTML:'',textContent:'',addEventListener(t,f){if(id==='siteSwitch')click=f},querySelectorAll:()=>btns};
-  const window={monitorNavigate:(tab,ctx)=>nav.push({tab,ctx:{...ctx}})};
-  vm.runInNewContext(source,{window,location,URLSearchParams,document:{getElementById:el},history:{replaceState(a,b,u){location.hash=new URL(u,'http://x').hash}},
+  const window={addEventListener(t,f){if(t==='hashchange')moved=f},monitorNavigate:(tab,ctx)=>nav.push({tab,ctx:{...ctx}})};
+  vm.runInNewContext(source,{window,switchTab:(tab,keep)=>opened.push([tab,keep]),location,URLSearchParams,document:{getElementById:el},history:{replaceState(a,b,u){location.hash=new URL(u,'http://x').hash}},
     sessionStorage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)},AbortController,fetch(){}});
-  return{site:window.MonitorSite,location,nav,btns,el,store,click:s=>click({target:{closest:()=>btns.find(b=>b.dataset.site===s)}})};
+  return{opened,move:h=>{location.hash=h;moved()},site:window.MonitorSite,location,nav,btns,el,store,click:s=>click({target:{closest:()=>btns.find(b=>b.dataset.site===s)}})};
 }
 test('the chosen site follows the user between pages and survives a refresh',()=>{
   const v=fixture('#tab=usage','hk');v.site.enter('usage');v.site.paint('usage');
@@ -32,4 +32,9 @@ test('switching keeps the time range but drops filters that name another site\'s
 });
 test('an unknown site in the address falls back to the main site',()=>{
   const v=fixture('#tab=usage&site=zz','hk');v.site.enter('usage');assert.equal(v.site.current(),'main');
+});
+test('going back in the browser reopens the page for the site in the address',()=>{
+  const v=fixture('#tab=usage-logs&site=hk');v.site.enter('usage-logs');
+  v.move('#tab=usage-logs&startTime=1');assert.deepEqual(v.opened,[['usage-logs',true]]);
+  v.move('#tab=stability');assert.equal(v.opened.length,1);
 });

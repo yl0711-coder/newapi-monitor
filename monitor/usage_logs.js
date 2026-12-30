@@ -87,7 +87,14 @@ function applySite(){
   $('ulUser').placeholder=hk()?'用户编号':'用户名';$('ulToken').placeholder=hk()?'令牌编号':'令牌名称';
   for(const o of $('ulType').querySelectorAll('option'))o.disabled=hk()&&!['0','2','6'].includes(o.value);
 }
-const hkMissing='<span class="muted" title="香港站暂未采集">—</span>';
+// 香港站没有采集的列不显示，避免整列横线被当成没有数据。
+const HK_MISSING=['protocol','reasoning','stream','time','rejection'];
+function siteCols(){return hk()?COLUMNS.filter(([k])=>!HK_MISSING.includes(k)):COLUMNS}
+// 没有记录时也必须说明同步情况：没有调用和没有同步过来是两回事。
+function syncNote(){
+  const sync=hk()&&meta().sync;if(!sync)return'';
+  return`<span class="${sync.level==='ok'?'muted':'ul-err'}">${sync.level==='ok'?'':esc(sync.message)+' · '}最近同步 ${sync.last_success_at?esc(fmtDT(sync.last_success_at*1000)):'—'}</span>`;
+}
 function meta(){return st.meta||{quota_per_unit:500000,quota_display_type:'USD',usd_exchange_rate:7.3,custom_currency_symbol:'¤',custom_currency_exchange_rate:1,groups:[],has_enabled_subscription_plans:false}}
 function currency(forPrice){
   const m=meta();let t=String(m.quota_display_type||'USD').toUpperCase();
@@ -350,7 +357,7 @@ function applyDraftRange(s,e){
   if(MOBILE())search();
 }
 function renderColsPop(){
-  $('ulColsPop').innerHTML='<div class="ul-pop-title">切换列</div>'+COLUMNS.map(([k,l])=>`<label class="ul-check"><input type="checkbox" data-col="${k}" ${colOn(k)?'checked':''}> ${l}</label>`).join('');
+  $('ulColsPop').innerHTML='<div class="ul-pop-title">切换列</div>'+siteCols().map(([k,l])=>`<label class="ul-check"><input type="checkbox" data-col="${k}" ${colOn(k)?'checked':''}> ${l}</label>`).join('');
   $('ulColsPop').querySelectorAll('[data-col]').forEach(cb=>cb.addEventListener('change',()=>{st.cols[cb.dataset.col]=cb.checked;saveCols();renderTable()}));
 }
 
@@ -651,7 +658,7 @@ async function loadStat(force){
   finally{if(seq===st.statSeq)st.statLoading=false;updateQueryControls()}
 }
 function renderStats(loading){
-  if(st.statSuppressed){$('ulStats').innerHTML=`<span class="muted ul-stat-note">${esc(st.statSuppressed)}</span>`;return}
+  if(st.statSuppressed){$('ulStats').innerHTML=`<span class="muted ul-stat-note">${esc(hk()?st.statSuppressed.replace('用量、RPM、TPM','用量'):st.statSuppressed)}</span>`+syncNote();return}
   const s=st.stat;
   if(loading||!s){$('ulStats').innerHTML=hk()?'<span class="ul-pill sky skeleton">用量 <i class="ul-skel"></i></span>':'<span class="ul-pill sky skeleton">用量 <i class="ul-skel"></i></span><span class="ul-pill rose skeleton">RPM <i class="ul-skel"></i></span><span class="ul-pill slate skeleton">TPM <i class="ul-skel"></i></span>';return}
   const skeleton=(label,color)=>`<span class="ul-pill ${color} skeleton">${label} <i class="ul-skel"></i></span>`;
@@ -662,8 +669,7 @@ function renderStats(loading){
   const ratePills=s.rates_pending?skeleton('RPM','rose')+skeleton('TPM','slate'):s.rate_error
     ?`<span class="ul-pill rose" title="${esc(s.rate_error)}">RPM 暂不可用</span><span class="ul-pill slate" title="${esc(s.rate_error)}">TPM 暂不可用</span>`
     :`<span class="ul-pill rose" title="服务器最近 60 秒的消耗请求数，与所选日期范围无关。">RPM <b>${fmtInt(s.rpm)}</b></span><span class="ul-pill slate" title="服务器最近 60 秒的输入与输出 Token 总数，与所选日期范围无关。">TPM <b>${fmtInt(s.tpm)}</b></span>`;
-  const sync=meta().sync;
-  $('ulStats').innerHTML=hk()?quotaPill+(sync?`<span class="${sync.level==='ok'?'muted':'ul-err'}">${sync.level==='ok'?'':esc(sync.message)+' · '}最近同步 ${sync.last_success_at?esc(fmtDT(sync.last_success_at*1000)):'—'}</span>`:''):quotaPill+ratePills;
+  $('ulStats').innerHTML=hk()?quotaPill+syncNote():quotaPill+ratePills;
 }
 
 function rowClass(it){const o=parseOther(it);if(admin(o)&&admin(o).quota_saturation)return'ul-row-amber';if(it.type===5)return'ul-row-rose';if(it.type===6)return'ul-row-blue';if(it.type===2&&rejectionReason(it))return'ul-row-amber';return''}
@@ -736,13 +742,11 @@ function requestProtocolInfo(it){
   return{path,label:path?(labels[path]||'其他接口'):'未记录',converted:chain.length>1,conversion};
 }
 function cellProtocol(it){
-  if(hk())return hkMissing;
   if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
   const p=requestProtocolInfo(it),tip=[p.path,p.conversion].filter(Boolean).join('\n');
   return`<div class="ul-protocol-line" title="${esc(tip)}"><span class="${p.path?'ul-badge grey':'muted'}">${esc(p.label)}</span>${p.converted?'<span class="ul-badge grey">有转换</span>':''}</div>${p.path?`<div class="ul-sub ul-mono ul-protocol-path" title="${esc(p.path)}">${esc(p.path)}</div>`:''}`;
 }
 function cellReasoning(it){
-  if(hk())return hkMissing;
   if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
   const raw=(parseOther(it)||{}).reasoning_effort;
   const value=typeof raw==='string'?raw.trim():'';
@@ -753,7 +757,6 @@ function cellReasoning(it){
   return`<span class="ul-badge grey ul-mono ul-reasoning-value" title="${esc(text)} · 日志记录值，不代表上游一定接受或执行该强度">${esc(text)}</span>`;
 }
 function cellStream(it){
-  if(hk())return hkMissing;
   if(!TIMING.has(it.type))return'';
   const o=parseOther(it)||{};let l1;
   if(o.is_task)l1=`<span class="muted">${o.task_sync?'同步':'异步'}</span>`;
@@ -785,7 +788,6 @@ function cellCost(it){
   return`<div class="ul-line"><span class="ul-cost">${icon}${esc(fmtQuota(amount))}</span>${hasSurcharge(o)?`<span class="ul-surcharge" title="包含工具调用附加费">${svg(ICON.wrench)}+</span>`:''}</div>`;
 }
 function cellTime2(it){
-  if(hk())return hkMissing;
   if(!TIMING.has(it.type))return'';
   const o=parseOther(it)||{},tc=totalClass(it);let rows='',bar='';
   if(it.is_stream){const f=Number(o.frt)>0?Number(o.frt)/1000:null;const fc=f==null?'n':frtClass(f);rows+=`<div><span class="ul-tl">首字</span><span class="ul-mono ${f==null?'muted':greenAmberRed(fc)}">${f==null?'不适用':fmtSeconds(f)}</span></div>`;bar=`<span class="ul-bar2"><i class="${f==null?'ul-n':greenAmberRed(fc)}"></i><i class="${greenAmberRed(tc)}"></i></span>`}
@@ -797,11 +799,10 @@ function cellDetail(it,i){
   const segs=detailSegments(it);
   let inner;
   if(segs.length){const s=segs[0];inner=`<span class="ul-ellip ${s.tone==='danger'?'ul-danger':s.tone==='muted'?'muted':''}">${esc(s.text)}</span>${segs.length>1?`<span class="ul-more">+${segs.length-1}</span>`:''}`}
-  else{const c=contentText(it);inner=c?`<span class="ul-ellip ${it.type===5?'ul-danger':'muted'}">${esc(c)}</span>`:'<span class="muted">—</span>'}
+  else{const c=contentText(it);inner=c?`<span class="ul-ellip ${it.type===5?'ul-danger':'muted'}">${esc(c)}</span>`:`<span class="muted">${hk()?'查看':'—'}</span>`}
   return`<button type="button" class="ul-detail" data-detail="${i}" title="点击查看详细信息">${inner}</button>`;
 }
 function cellRejection(it,i){
-  if(hk())return hkMissing;
   const reason=rejectionReason(it);if(!reason)return'<span class="muted">—</span>';
   const refusal=/(?:^|[\s;,])claude_stop_reason\s*=\s*refusal(?:$|[\s;,])/.test(reason);
   return`<button type="button" class="ul-rejection" data-detail="${i}" title="${esc(reason)}"><span class="ul-badge orange">${refusal?'模型拒答':'拒绝记录'}</span><span class="ul-ellip">${esc(reason)}</span></button>`;
@@ -810,10 +811,11 @@ function renderTable(){
   const wrap=$('ulTableWrap');if(!wrap)return;
   if(!st.items.length){
     if(boundedDiagnosticSearch())wrap.innerHTML=`<div class="ul-empty"><b>${st.scanPending?'暂未发现匹配日志，所选范围尚未查完':st.page>1?'更早范围已查完，没有新增匹配日志':'已查完所选范围，未找到匹配日志'}</b><div class="muted">${st.scanPending?'可继续查找，或缩小时间及客户范围。':'可调整关键词或筛选条件重新搜索。'}</div></div>`;
+    else if(hk())wrap.innerHTML=`<div class="ul-empty"><b>所选条件下没有香港站记录</b><div class="muted">${meta().sync&&meta().sync.level!=='ok'?esc(meta().sync.message)+'，不能据此判断没有调用。':'可调整日期或筛选条件；新的调用约 5 分钟后显示。'}</div></div>`;
     else wrap.innerHTML='<div class="ul-empty"><b>未找到日志</b><div class="muted">暂无使用日志。发起 API 调用后日志将显示在此处。</div></div>';
     return;
   }
-  const cols=[['time','时间',cellTime]].concat([['channel','渠道',cellChannel],['user','用户',cellUser],['token','令牌',cellToken],['model','模型',cellModel],['protocol','请求协议',cellProtocol],['reasoning','推理强度',cellReasoning],['stream','流',cellStream],['tokens','Token',cellTokens],['cost','费用',cellCost],['time2','耗时',cellTime2],['rejection','拒绝原因',cellRejection],['detail','详情',cellDetail]].filter(([k])=>colOn(k==='time2'?'time':k)));
+  const cols=[['time','时间',cellTime]].concat([['channel','渠道',cellChannel],['user','用户',cellUser],['token','令牌',cellToken],['model','模型',cellModel],['protocol','请求协议',cellProtocol],['reasoning','推理强度',cellReasoning],['stream','流',cellStream],['tokens','Token',cellTokens],['cost','费用',cellCost],['time2','耗时',cellTime2],['rejection','拒绝原因',cellRejection],['detail','详情',cellDetail]].filter(([k])=>siteCols().some(c=>c[0]===(k==='time2'?'time':k))&&colOn(k==='time2'?'time':k)));
   wrap.innerHTML=(boundedDiagnosticSearch()&&st.scanPending?`<div class="ul-empty"><b>本页未完成 · 已暂存 ${fmtInt(st.items.length)} 条</b><div class="muted">请恢复查询，补齐本页或查到范围末尾后再翻页。</div></div>`:'')+`<table class="ul-table"><thead><tr>${cols.map(c=>`<th class="ul-c-${c[0]}">${c[1]}</th>`).join('')}</tr></thead><tbody>${st.items.map((it,i)=>`<tr class="${rowClass(it)}">${cols.map(c=>`<td class="ul-c-${c[0]}">${c[2](it,i)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
 function pageStrip(cur,last){

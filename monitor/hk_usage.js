@@ -30,6 +30,12 @@ function choose(next){
   window.monitorNavigate(tab,keep);
 }
 window.MonitorSite={enter,paint,current:()=>site};
+// 后退、前进或直接改地址不会重新加载页面；不跟着切换的话，地址写着香港站，显示的却是主站数据。
+// 页面自己改地址用的是 replaceState，不会触发这里。
+window.addEventListener('hashchange',()=>{
+  const name=hash().get('tab');
+  if(Object.hasOwn(PAGES,name))switchTab(name,true);
+});
 let on=false,seq=0,ctrl=null,user=0;
 const E=v=>esc(String(v??'')),N=v=>fmtNum(v);
 const at=ts=>+ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';

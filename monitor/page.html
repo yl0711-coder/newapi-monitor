@@ -766,6 +766,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   <div id="syncError"></div>
   <div class="sync-overview" id="syncOverview"><div class="sync-card"><small>同步状态</small><b>加载中…</b></div></div>
 
+  <!-- hk-usage-sync -->
+
   <section class="sync-section card">
     <div class="card-header">渠道管理数据核验 <span class="muted">用量覆盖、上游账单、充值比例与余额</span></div>
     <div id="syncChannelDataStatus">加载中…</div>
@@ -775,8 +777,6 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <div class="card-header">⚙️ 采集服务与本地存储 <span class="muted">来源 worker、租约、SQLite 完整性和备份集</span></div>
     <div class="sync-kv" id="syncRuntime"><div>加载中…</div></div>
   </section>
-
-  <!-- hk-usage-sync -->
 
   <section class="sync-section card" id="syncECSLogs" hidden><div class="card-header">ECS 日志采集 <span class="muted" style="font-weight:400">· 按服务汇总；展开查看具体任务</span></div><div id="ecsLogSources" style="padding:14px 18px">加载中…</div></section>
 
@@ -1596,6 +1596,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <span class="lc-status" id="alStatus"></span>
   </div>
 
+  <!-- hk-alerts-note -->
   <!-- 采集覆盖提示：0 条既可能是没问题，也可能是采集器没跑，必须说清是哪种。 -->
   <div id="alCoverageWarning" class="lc-alert" hidden role="alert"></div>
   <div id="alNotes" class="lc-notes" hidden></div>

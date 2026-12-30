@@ -772,11 +772,19 @@ test('Hong Kong logs use their own endpoints and never ask the main site',async(
   assert.ok(urls.length>=3);assert.ok(urls.every(u=>u.startsWith('/usage-logs/sites/hk/')),urls.join());
   assert.match(v.location.hash,/site=hk/);
   assert.match(v.el('ulStats').innerHTML,/\$1/);assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
-  assert.match(v.el('ulTableWrap').innerHTML,/香港站暂未采集/);
+  for(const c of['ul-c-protocol','ul-c-reasoning','ul-c-stream','ul-c-time2','ul-c-rejection'])assert.ok(!v.el('ulTableWrap').innerHTML.includes(c),c);
+  assert.match(v.el('ulTableWrap').innerHTML,/ul-c-tokens/);
 });
 test('returning to the main site drops the other site\'s settings and rows',async()=>{
   const v=fixture(()=>ok({items:[],total:0,total_pending:false}),'#tab=usage-logs');
   v.st.site='hk';v.st.meta={quota_per_unit:1};v.st.items=[row];
   v.context.window.MonitorSite={current:()=>'main'};await v.activate();
   assert.equal(v.st.site,'main');assert.ok(v.calls.some(c=>c.url==='/usage-logs/meta'));assert.ok(!v.calls.some(c=>c.url.includes('/sites/hk/')));
+});
+test('an empty Hong Kong result still says when syncing has stopped',async()=>{
+  const v=fixture(url=>ok(url.includes('/meta')?{quota_per_unit:500000,quota_display_type:'USD',groups:[],sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:url.includes('/stat')?{quota:0,sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:{items:[],total:0,total_pending:false,has_more:false}),'#tab=usage-logs&site=hk');
+  v.context.window.MonitorSite={current:()=>'hk'};
+  await v.activate();await new Promise(r=>setImmediate(r));
+  assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
+  assert.match(v.el('ulTableWrap').innerHTML,/没有香港站记录/);assert.match(v.el('ulTableWrap').innerHTML,/不能据此判断没有调用/);
 });

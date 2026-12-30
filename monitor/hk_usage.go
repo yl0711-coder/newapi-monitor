@@ -32,6 +32,9 @@ var hkUsageParts = map[string]string{
 	`<!-- hk-usage-view -->`:   `<div id="usageViewHK" hidden></div>`,
 	`<!-- hk-usage-sync -->`: `<section class="sync-section card"><div class="card-header">香港站用量同步 <span class="muted">只读本地状态；数据来自香港站，与主站分开保存</span></div>` +
 		`<div class="sync-kv" id="syncHKUsage"><div>加载中…</div></div></section>`,
+	// Rejected requests are not exported by the Hong Kong site. Without this an
+	// empty page would read as "no problems there".
+	`<!-- hk-alerts-note -->`:                  `<div class="lc-notes" id="alSiteNote">以下只统计主站。香港站的被拒请求暂未采集，这里没有记录不代表香港站没有问题。</div>`,
 	`<script src="/finance.js?v=59"></script>`: `<script src="/finance.js?v=59"></script><script src="/hk-usage.js?v=1"></script>`,
 }
 
