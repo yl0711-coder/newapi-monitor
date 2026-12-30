@@ -1,0 +1,8 @@
+# Candidate template, not a production configuration. Fill approved REFERENCES.
+# Do not store database passwords, access-key secrets or session credentials.
+HK_USAGE_SLS_PROJECT=REPLACE_WITH_APPROVED_SLS_PROJECT
+HK_USAGE_RAM_ROLE=REPLACE_WITH_APPROVED_ECS_ROLE
+HK_USAGE_DB_SECRET_NAME=REPLACE_WITH_APPROVED_OOS_SECRET_REFERENCE
+
+# Existing separately managed db.json / ca.pem and SDK vendor directory are reused.
+# Do not replace them with a production copy in development or test fixtures.

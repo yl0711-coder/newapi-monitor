@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Hong Kong usage collection every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=15s
+Persistent=false
+Unit=nexusapi-hk-usage.service
+
+[Install]
+WantedBy=timers.target
