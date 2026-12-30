@@ -306,13 +306,27 @@ func TestAuditOnlyZeroFactUserRetainedWithTrace(t *testing.T) {
 
 func TestAuditAcceptsOnlyNamedNewerDiagnostics(t *testing.T) {
 	data := factBytes(basicRows()...)
-	for name, ok := range map[string]bool{"purchase_rate_gaps": true, "unpriced_usage": true, "bill_corrections": true, "something_else": false} {
+	for name, ok := range map[string]bool{"purchase_rate_gaps": true, "unpriced_usage": true, "bill_corrections": true, "measured_rates": true, "estimate_rates": true, "balance_checks": true, "something_else": false} {
 		doc := auditDocument(data)
 		doc[name] = []any{}
 		p := permit()
 		f, a := pair(&p, data, doc)
 		if _, e := Current(t.Context(), p, f, a); (e == nil) != ok {
 			t.Fatal(name, e)
+		}
+	}
+}
+
+func TestEstimateReasonsOfLaterReconVersions(t *testing.T) {
+	for reason, ok := range map[string]bool{"no_bill_capability": true, "bill_pending": true, "bill_correction": true, "zero_bill": true, "": false, "something_else": false} {
+		row := []string{"11", "company", "101", "group", "upstream.test", "7", "2.000000", "1.000000", "quote_estimate", "usage", reason}
+		r, e := parseRow(1, row)
+		if (e == nil) != ok || ok && (r.Kind != "quote_estimate" || r.CostMicro != 1000000) {
+			t.Fatal(reason, r, e)
+		}
+		row[8] = "agreed_allocation"
+		if _, e = parseRow(1, row); (e == nil) != (reason == "") {
+			t.Fatal("reason on a billed cost", reason, e)
 		}
 	}
 }
