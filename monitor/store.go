@@ -1000,7 +1000,7 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 			&ChannelEconomicsHourPublication{}, &ChannelEconomicsHourCurrent{}, &ChannelEconomicsHourManifestPublication{}, &ChannelEconomicsHourManifestCurrent{}, &ChannelEconomicsGlobalHourFact{}, &ChannelEconomicsDirtyHour{},
 			&InfraSample{}, &HostContainerSnapshot{}, &InfraAsset{}, &InfraAssetAudit{}, &InfraAssetScope{}, &NginxMinuteSample{}, &NginxIngestBatch{}, &NginxSourceState{},
 			&NginxErrorMinuteSample{}, &NginxErrorIngestBatch{}, &NginxErrorSourceState{},
-			&AlertConfig{}, &AlertLog{}, &TrackedUser{}, &CustomerGroup{}, &CustomerHealthGroup{}, &CustomerHealthMember{}, &CustomerHealthMigrationState{}, &CustomerHealthBalance{}, &CustomerHealthMoneyBucket{}, &CustomerHealthMoneyDay{}, &CustomerHealthMoneyMinuteCoverage{}, &UsageMemberControl{}, &UsageMemberAudit{}, &UsageMemberControlMigration{}, &FollowUpLog{}, &UsageSettings{}, &UserDirectoryEntry{}, &UsageLogShortcut{},
+			&AlertConfig{}, &AlertLog{}, &TrackedUser{}, &HKTrackedUser{}, &HKTrackedUserAudit{}, &CustomerGroup{}, &CustomerHealthGroup{}, &CustomerHealthMember{}, &CustomerHealthMigrationState{}, &CustomerHealthBalance{}, &CustomerHealthMoneyBucket{}, &CustomerHealthMoneyDay{}, &CustomerHealthMoneyMinuteCoverage{}, &UsageMemberControl{}, &UsageMemberAudit{}, &UsageMemberControlMigration{}, &FollowUpLog{}, &UsageSettings{}, &UserDirectoryEntry{}, &UsageLogShortcut{},
 			&CloudWatchInvestigationAudit{}, &CloudWatchShadowReconciliationRun{}, &CloudWatchShadowReconciliationDiff{}, &CloudWatchPreRouteCursor{}, &CloudWatchNginxCursor{},
 			&logChainDiagnosticPublication{},
 			&GroupGovernanceState{}, &GroupGovernanceGroup{}, &GroupGovernanceUser{},

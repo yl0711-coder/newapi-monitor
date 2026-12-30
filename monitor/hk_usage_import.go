@@ -3,6 +3,8 @@ package monitor
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -75,7 +77,8 @@ func (m *Monitor) startHKUsageImport(ctx context.Context) {
 	if !ok {
 		return
 	}
-	m.goSupervised(ctx, "hk_usage_import", func(ctx context.Context) { runHKUsageImport(ctx, cfg) })
+	m.hkImportNow = make(chan chan error)
+	m.goSupervised(ctx, "hk_usage_import", func(ctx context.Context) { runHKUsageImport(ctx, cfg, m.hkImportNow) })
 }
 
 func openHKUsageWriter(ctx context.Context, path string) (*sql.DB, *siteusage.SQLiteStore, error) {
@@ -96,7 +99,7 @@ func openHKUsageWriter(ctx context.Context, path string) (*sql.DB, *siteusage.SQ
 // runHKUsageImport opens the store and the S3 reader inside the loop, so a
 // temporary failure at startup is retried instead of disabling the import
 // until the next restart.
-func runHKUsageImport(ctx context.Context, cfg hkImportConfig) {
+func runHKUsageImport(ctx context.Context, cfg hkImportConfig, now <-chan chan error) {
 	var db *sql.DB
 	var store *siteusage.SQLiteStore
 	var reader *siteusage.ArchiveReader
@@ -105,7 +108,7 @@ func runHKUsageImport(ctx context.Context, cfg hkImportConfig) {
 			_ = db.Close()
 		}
 	}()
-	hkImportLoop(ctx, cfg.interval, func(turn context.Context) error {
+	hkImportLoop(ctx, cfg.interval, now, func(turn context.Context) error {
 		var err error
 		if store == nil {
 			if db, store, err = openHKUsageWriter(turn, cfg.dbPath); err != nil {
@@ -136,24 +139,30 @@ func newHKArchiveReader(ctx context.Context, cfg hkImportConfig) (*siteusage.Arc
 }
 
 // hkImportLoop runs one turn immediately, then every interval; consecutive
-// failures back off up to 30 minutes.
-func hkImportLoop(ctx context.Context, interval time.Duration, turn func(context.Context) error) {
+// failures back off up to 30 minutes. A request on now runs a turn at once and
+// receives its result.
+func hkImportLoop(ctx context.Context, interval time.Duration, now <-chan chan error, turn func(context.Context) error) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	failures := 0
 	for {
+		var reply chan error
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case reply = <-now:
 		}
 		turnCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		err := turn(turnCtx)
 		cancel()
+		if reply != nil {
+			reply <- err // buffered by the caller
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil {
+		if err == nil || errors.Is(err, errHKNamesOnly) {
 			failures = 0
 		} else if failures < 3 {
 			failures++
@@ -175,6 +184,10 @@ func hkImportTurn(ctx context.Context, reader *siteusage.ArchiveReader, store *s
 	if _, chErr := siteusage.SyncChannels(ctx, reader, store); chErr != nil {
 		slog.Warn("香港站渠道信息同步失败，下轮重试", "err", chErr)
 	}
+	_, nameErr := siteusage.SyncNames(ctx, reader, store)
+	if nameErr != nil {
+		slog.Warn("香港站用户名同步失败，下轮重试", "err", nameErr)
+	}
 	if err != nil {
 		slog.Warn("香港站用量导入未全部完成，失败批次下轮重试", append(attrs, "failed", rep.Failed, "unexpected", rep.Foreign, "err", err)...)
 		return err
@@ -182,8 +195,15 @@ func hkImportTurn(ctx context.Context, reader *siteusage.ArchiveReader, store *s
 	if rep.New > 0 {
 		slog.Info("香港站用量导入完成", attrs...)
 	}
+	if nameErr != nil {
+		return fmt.Errorf("%w: %w", errHKNamesOnly, nameErr)
+	}
 	return nil
 }
+
+// errHKNamesOnly means usage was imported but the names were not. A manual
+// request reports it; it must not slow down the usage import.
+var errHKNamesOnly = errors.New("hong kong names not imported")
 
 // applyHKExclusions registers the configured records before each import, so
 // an excluded record is never counted even for a moment. Registration is

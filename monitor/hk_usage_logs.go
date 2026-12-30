@@ -17,31 +17,54 @@ import (
 	"github.com/yl0711-coder/newapi-monitor/internal/siteusage"
 )
 
-// The Hong Kong archive carries ids, not user or token names, so the page's two
-// name filters accept a number: "4", "#4" or the label shown in the list.
+// Names come from a separate snapshot. A user or token without one is shown as
+// "用户 #4", so both name filters also accept that label, "#4" or "4".
 var hkLogID = regexp.MustCompile(`^(?:(?:香港站)?(?:用户|令牌))?\s*#?\s*([0-9]{1,18})$`)
 
-func hkLogFilter(c *gin.Context) (siteusage.LogFilter, bool, error) {
+func hkNameIDs(ctx context.Context, s *siteusage.SQLiteStore, kind, label, raw string) ([]int64, error) {
+	clause, arg, err := usageLogMatch("name", raw)
+	if err != nil {
+		return nil, err
+	}
+	pattern, _ := arg.(string)
+	ids, err := s.FindNames(ctx, siteusage.HongKongSite, kind, pattern, strings.Contains(clause, "LIKE"))
+	if errors.Is(err, siteusage.ErrTooManyNames) {
+		return nil, fmt.Errorf("匹配的%s太多，请填写更完整的名称", label)
+	}
+	if err != nil {
+		slog.Warn("香港站名称查询失败", "err", err)
+		return nil, errors.New("香港站使用日志暂时无法读取，请稍后重试")
+	}
+	if m := hkLogID.FindStringSubmatch(raw); len(ids) == 0 && m != nil {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if id == 0 {
+			return nil, fmt.Errorf("%s编号无效", label)
+		}
+		return []int64{id}, nil
+	}
+	return ids, nil
+}
+
+// hkLogFilter reports false when nothing can match.
+func hkLogFilter(ctx context.Context, c *gin.Context, s *siteusage.SQLiteStore) (siteusage.LogFilter, bool, error) {
 	f := parseUsageLogFilter(c)
 	out := siteusage.LogFilter{Start: f.Start, End: f.End, ChannelID: int64(f.Channel), Group: f.Group, RequestID: f.RequestID}
 	if f.DiagnosticScope != "" || f.Message != "" || f.UpstreamRequestID != "" {
 		return out, false, errors.New("香港站暂未采集报错和上游请求 ID，无法按这些条件查询")
 	}
+	matched := true
 	for _, x := range []struct {
-		raw, label string
-		dst        *int64
-	}{{f.Username, "用户", &out.UserID}, {f.TokenName, "令牌", &out.TokenID}} {
+		raw, kind, label string
+		dst              *[]int64
+	}{{f.Username, siteusage.NameUser, "用户", &out.UserIDs}, {f.TokenName, siteusage.NameToken, "令牌", &out.TokenIDs}} {
 		if x.raw = strings.TrimSpace(x.raw); x.raw == "" {
 			continue
 		}
-		m := hkLogID.FindStringSubmatch(x.raw)
-		if m == nil {
-			return out, false, fmt.Errorf("香港站暂未采集%s名称，请填写%s编号", x.label, x.label)
+		ids, err := hkNameIDs(ctx, s, x.kind, x.label, x.raw)
+		if err != nil {
+			return out, false, err
 		}
-		*x.dst, _ = strconv.ParseInt(m[1], 10, 64)
-		if *x.dst == 0 {
-			return out, false, fmt.Errorf("%s编号无效", x.label)
-		}
+		*x.dst, matched = ids, matched && len(ids) > 0
 	}
 	if f.ModelName != "" {
 		clause, arg, err := usageLogMatch("model", f.ModelName)
@@ -60,15 +83,20 @@ func hkLogFilter(c *gin.Context) (siteusage.LogFilter, bool, error) {
 	default:
 		return out, false, nil // a type this site never exports: no rows
 	}
-	return out, true, nil
+	return out, matched, nil
 }
 
-func hkLogItem(r siteusage.LogRow) usageLogItem {
+func hkLogItem(r siteusage.LogRow, users, tokens map[int64]string) usageLogItem {
 	it := usageLogItem{ID: r.ID, IDText: strconv.FormatInt(r.ID, 10), UserID: r.UserID, CreatedAt: r.CreatedAt, Type: 2,
 		Username: fmt.Sprintf("用户 #%d", r.UserID), ModelName: r.Model, Quota: r.Quota, PromptTokens: r.PromptTokens,
 		CompletionTokens: r.CompletionTokens, Channel: r.ChannelID, ChannelName: r.ChannelName, TokenID: r.TokenID,
 		Group: r.Group, RequestID: r.RequestID}
-	if r.TokenID > 0 {
+	if name := users[r.UserID]; name != "" {
+		it.Username = name
+	}
+	if name := tokens[r.TokenID]; name != "" {
+		it.TokenName = name
+	} else if r.TokenID > 0 {
 		it.TokenName = fmt.Sprintf("令牌 #%d", r.TokenID)
 	}
 	if r.EventType == "refund" {
@@ -132,18 +160,18 @@ func (m *Monitor) registerHKUsageLogRoutes(reports *gin.RouterGroup) {
 		if !ok || err != nil {
 			return err
 		}
-		st, err := s.ReadSync(ctx, siteusage.HongKongSite)
+		st, err := readHKSync(ctx, s, time.Now())
 		if err != nil {
 			return err
 		}
 		// Imports lag by minutes, so a last-minute rate would always read zero.
-		hkLogsOK(c, gin.H{"quota": quota, "quota_skipped": false, "rates_skipped": true, "rpm": nil, "tpm": nil, "sync": hkSyncView(st, time.Now())})
+		hkLogsOK(c, gin.H{"quota": quota, "quota_skipped": false, "rates_skipped": true, "rpm": nil, "tpm": nil, "sync": st})
 		return nil
 	})
 }
 
 func hkLogTotals(ctx context.Context, c *gin.Context, s *siteusage.SQLiteStore) (n, quota int64, ok bool, err error) {
-	f, any, err := hkLogFilter(c)
+	f, any, err := hkLogFilter(ctx, c, s)
 	if err != nil {
 		usageLogsFail(c, err)
 		return 0, 0, false, nil
@@ -159,17 +187,17 @@ func serveHKLogMeta(ctx context.Context, c *gin.Context, s *siteusage.SQLiteStor
 	if err != nil {
 		return err
 	}
-	st, err := s.ReadSync(ctx, siteusage.HongKongSite)
+	st, err := readHKSync(ctx, s, time.Now())
 	if err != nil {
 		return err
 	}
 	hkLogsOK(c, gin.H{"quota_per_unit": quotaPerUSD, "quota_display_type": "USD", "usd_exchange_rate": 1, "groups": groups,
-		"diagnostic_batch_enabled": false, "has_enabled_subscription_plans": false, "sync": hkSyncView(st, time.Now())})
+		"diagnostic_batch_enabled": false, "has_enabled_subscription_plans": false, "sync": st})
 	return nil
 }
 
 func serveHKLogList(ctx context.Context, c *gin.Context, s *siteusage.SQLiteStore) error {
-	f, any, err := hkLogFilter(c)
+	f, any, err := hkLogFilter(ctx, c, s)
 	if err != nil {
 		usageLogsFail(c, err)
 		return nil
@@ -191,9 +219,17 @@ func serveHKLogList(ctx context.Context, c *gin.Context, s *siteusage.SQLiteStor
 			return err
 		}
 	}
+	users, err := s.ReadNames(ctx, siteusage.HongKongSite, siteusage.NameUser)
+	if err != nil {
+		return err
+	}
+	tokens, err := s.ReadNames(ctx, siteusage.HongKongSite, siteusage.NameToken)
+	if err != nil {
+		return err
+	}
 	items := make([]usageLogItem, 0, len(rows))
 	for _, r := range rows {
-		items = append(items, hkLogItem(r))
+		items = append(items, hkLogItem(r, users, tokens))
 	}
 	data := gin.H{"page": page, "page_size": size, "items": items, "has_more": more, "total": nil, "total_pending": true, "next_cursor": nil}
 	if more {

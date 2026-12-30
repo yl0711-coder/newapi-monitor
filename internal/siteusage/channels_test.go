@@ -42,7 +42,7 @@ func TestReceiverStoresChannelsBesideUsage(t *testing.T) {
 		t.Fatal("a receiver without a channel sink must not drop the list", err)
 	}
 	assertCursor(t, f.cursor, "start", 0)
-	f.r.Channels = f.r.Archive.(*S3Archive)
+	f.r.Snapshots = f.r.Archive.(*S3Archive)
 	f.files.putFault = true
 	if _, err := f.r.Step(t.Context(), binding()); err == nil {
 		t.Fatal("storage failure hidden")

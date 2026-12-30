@@ -38,3 +38,28 @@ test('going back in the browser reopens the page for the site in the address',()
   v.move('#tab=usage-logs&startTime=1');assert.deepEqual(v.opened,[['usage-logs',true]]);
   v.move('#tab=stability');assert.equal(v.opened.length,1);
 });
+test('users are shown by name, escaped, and by number only when no name is known',()=>{
+  const start=source.indexOf('const userText='),end=source.indexOf('\nconst companyTag=');
+  const name=vm.runInNewContext(`(()=>{const E=v=>String(v).replace(/</g,'&lt;');${source.slice(start,end)};return userName})()`);
+  const d={users:{4:'a<b'}};
+  assert.equal(name(d,4),'a&lt;b');assert.equal(name(d,6),'用户 #6');assert.equal(name({},6),'用户 #6');
+  assert.doesNotMatch(source,/其中缓存读取/); // cache reads can exceed the input of cached requests
+});
+test('company totals on the Hong Kong page add up to the site total',()=>{
+  const start=source.indexOf('function companies(d){'),end=source.indexOf('\nfunction matrix');
+  const list=[{user_id:1,group_name:'A'},{user_id:2,group_name:'A'},{user_id:3,group_name:''}];
+  const companies=vm.runInNewContext(`(()=>{const member=id=>list.find(u=>u.user_id===id);${source.slice(start,end)};return companies})()`,{list});
+  const cell=(user_id,cost_usd)=>({user_id,cost_usd,requests:1,prompt_tokens:2,completion_tokens:3,cache_read_tokens:4});
+  const out=companies({cells:[cell(1,1),cell(1,2),cell(2,4),cell(3,8),cell(9,16)]});
+  assert.deepEqual(JSON.parse(JSON.stringify(out.map(r=>[r.key,r.cost_usd,r.requests]))),[['未分组',24,2],['A',7,3]]);
+});
+
+test('the shared companies appear on the Hong Kong page with Hong Kong figures only',()=>{
+  const start=source.indexOf('function groupSpend(){'),end=source.indexOf('\nfunction paintGroups');
+  const report={cells:[{user_id:1,cost_usd:3},{user_id:9,cost_usd:4}],summary:{cost_usd:7}};
+  const html=vm.runInNewContext(`(()=>{const E=String,fmtCost=n=>'$'+n,usageRowCap=9,listState='ok',user=0,group=null,allGroups=false,list=[{user_id:1,group_id:1}];
+    const groupOf=id=>+list.find(u=>u.user_id===id)?.group_id||0;${source.slice(start,end)};return groupCards(report)})()`,{report,usageGroups:[{id:1,name:'甲',members:5},{id:2,name:'乙',members:6}]});
+  const card=id=>html.split('data-hk-group="').find(x=>x.startsWith(id+'"'));
+  assert.match(card('1'),/甲[^]*1 人（主站另有 5）[^]*\$3/);assert.match(card('2'),/乙[^]*香港站暂无用户（主站另有 6）[^]*\$0/);
+  assert.match(card('0'),/未分组[^]*1 人[^]*\$4/);assert.match(card(''),/全部用户[^]*2 人[^]*\$7/);
+});

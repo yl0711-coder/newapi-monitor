@@ -130,9 +130,10 @@ func checkChannelsArchive(key string, body []byte) (ChannelSnapshot, error) {
 	return s, nil
 }
 
-// ChannelSink stores one snapshot durably (create-only, verified on replay).
-type ChannelSink interface {
+// SnapshotSink stores one snapshot durably (create-only, verified on replay).
+type SnapshotSink interface {
 	PutChannels(context.Context, ChannelSnapshot) error
+	PutNames(context.Context, NameSnapshot) error
 }
 
 func (s *S3Archive) PutChannels(ctx context.Context, snap ChannelSnapshot) error {
@@ -140,8 +141,12 @@ func (s *S3Archive) PutChannels(ctx context.Context, snap ChannelSnapshot) error
 	if err != nil {
 		return err
 	}
+	return s.putSnapshot(ctx, a, MaxChannelsBytes)
+}
+
+func (s *S3Archive) putSnapshot(ctx context.Context, a archive, limit int64) error {
 	sum, _ := hex.DecodeString(a.digest)
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(s.bucket), Key: aws.String(a.key), Body: bytes.NewReader(a.body),
 		IfNoneMatch: aws.String("*"), ContentType: aws.String("application/json"), ContentLength: aws.Int64(int64(len(a.body))),
 		ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(sum)),
@@ -154,7 +159,7 @@ func (s *S3Archive) PutChannels(ctx context.Context, snap ChannelSnapshot) error
 	if err != nil {
 		return err
 	}
-	stored, err := readObject(obj, MaxChannelsBytes)
+	stored, err := readObject(obj, limit)
 	if err != nil {
 		return err
 	}
@@ -179,24 +184,36 @@ func readObject(obj *s3.GetObjectOutput, limit int64) ([]byte, error) {
 	return body, nil
 }
 
-// splitChannels takes the channel snapshots out of a page; what remains is a
-// usage page as before. An unusable snapshot is counted and dropped: it holds
+type pageSnapshots struct {
+	channels           []ChannelSnapshot
+	names              []NameSnapshot
+	badLists, badNames int
+}
+
+// splitSnapshots takes the channel and name snapshots out of a page; what
+// remains is a usage page as before. An unusable snapshot is counted and dropped: it holds
 // no usage, the next one replaces it, and it must not block the records behind.
-func splitChannels(site string, items []Envelope) (usage []Envelope, snaps []ChannelSnapshot, invalid int) {
+func splitSnapshots(site string, items []Envelope) (usage []Envelope, p pageSnapshots) {
 	usage = make([]Envelope, 0, len(items))
 	for _, item := range items {
-		if item.Kind != ChannelsKind {
+		switch item.Kind {
+		case ChannelsKind:
+			if s, err := DecodeChannels(site, item.Body); err != nil {
+				p.badLists++
+			} else {
+				p.channels = append(p.channels, s)
+			}
+		case NamesKind:
+			if s, err := DecodeNames(site, item.Body); err != nil {
+				p.badNames++
+			} else {
+				p.names = append(p.names, s)
+			}
+		default:
 			usage = append(usage, item)
-			continue
 		}
-		s, err := DecodeChannels(site, item.Body)
-		if err != nil {
-			invalid++
-			continue
-		}
-		snaps = append(snaps, s)
 	}
-	return usage, snaps, invalid
+	return usage, p
 }
 
 // The tables are additive and created on demand; user_version stays the same,
@@ -295,7 +312,7 @@ func SyncChannels(ctx context.Context, r *ArchiveReader, s *SQLiteStore) (bool, 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	key, err := r.newestChannels(ctx, after)
+	key, err := r.newestSnapshot(ctx, hkChannelsPrefix, after)
 	if err != nil || key == "" {
 		return false, err
 	}
@@ -314,10 +331,10 @@ func SyncChannels(ctx context.Context, r *ArchiveReader, s *SQLiteStore) (bool, 
 	return true, s.applyChannels(ctx, key, snap)
 }
 
-// newestChannels lists past the last applied object. Names start with the
+// newestSnapshot lists past the last applied object. Names start with the
 // zero-padded capture time, so the greatest name is the newest snapshot.
-func (r *ArchiveReader) newestChannels(ctx context.Context, after string) (string, error) {
-	in := &s3.ListObjectsV2Input{Bucket: aws.String(r.bucket), Prefix: aws.String(hkChannelsPrefix)}
+func (r *ArchiveReader) newestSnapshot(ctx context.Context, prefix, after string) (string, error) {
+	in := &s3.ListObjectsV2Input{Bucket: aws.String(r.bucket), Prefix: aws.String(prefix)}
 	if after != "" {
 		in.StartAfter = aws.String(after)
 	}

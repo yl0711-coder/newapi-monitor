@@ -43,7 +43,18 @@ func TestHKUsageReportUsesDollarsAndNamesItsSite(t *testing.T) {
 	if err := hkImportTurn(t.Context(), reader, store); err != nil {
 		t.Fatal(err)
 	}
+	sink, _ := siteusage.NewS3Archive(bucket, "example-bucket")
+	if err := sink.PutNames(t.Context(), siteusage.NameSnapshot{SchemaVersion: 1, Kind: siteusage.NamesKind, Site: siteusage.HongKongSite,
+		CapturedAt: now.Unix(), Users: []siteusage.SiteName{{ID: 7, Name: "alice"}, {ID: 9, Name: "no-usage"}}, Tokens: []siteusage.SiteName{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hkImportTurn(t.Context(), reader, store); err != nil {
+		t.Fatal(err)
+	}
 	code, body := call(serveHKUsageReport, "from=2026-12-09&to=2026-12-10")
+	if users := body["users"].(map[string]any); len(users) != 1 || users["7"] != "alice" {
+		t.Fatalf("users %v", users)
+	}
 	sum := body["summary"].(map[string]any)
 	if code != 200 || body["site"] != "aliyun-hk" || sum["quota"] != 24.0 || sum["cost_usd"] != 24.0/500000 || sum["tokens"] != 30.0 || len(body["days"].([]any)) != 2 {
 		t.Fatalf("report %d %v", code, body)
@@ -53,8 +64,8 @@ func TestHKUsageReportUsesDollarsAndNamesItsSite(t *testing.T) {
 			t.Fatalf("%s: %d", bad, code)
 		}
 	}
-	if code, _ := call(serveHKUsageStatus, ""); code != 200 {
-		t.Fatalf("status %d", code)
+	if code, body := call(serveHKUsageStatus, ""); code != 200 || body["names_at"] != float64(now.Unix()) {
+		t.Fatalf("status %d %v", code, body)
 	}
 }
 
@@ -66,16 +77,25 @@ func TestHKSyncViewWarnsWhenDataStops(t *testing.T) {
 		"bad":  {LastSuccessAt: at(21 * time.Minute), NewestRecordAt: at(time.Hour)},
 		"warn": {LastSuccessAt: at(time.Minute), NewestRecordAt: at(25 * time.Hour)},
 	} {
-		if v := hkSyncView(st, now); v.Level != want {
+		if v := hkSyncView(st, 0, now); v.Level != want {
 			t.Fatalf("want %s got %+v", want, v)
 		}
 	}
-	failed := hkSyncView(siteusage.SyncState{LastSuccessAt: at(time.Minute), NewestRecordAt: at(time.Minute), LastError: "bucket secret-name"}, now)
+	failed := hkSyncView(siteusage.SyncState{LastSuccessAt: at(time.Minute), NewestRecordAt: at(time.Minute), LastError: "bucket secret-name"}, 0, now)
 	if failed.Level != "warn" || strings.Contains(failed.Message, "secret-name") {
 		t.Fatalf("failed %+v", failed)
 	}
-	if v := hkSyncView(siteusage.SyncState{}, now); v.Level != "warn" {
+	if v := hkSyncView(siteusage.SyncState{}, 0, now); v.Level != "warn" {
 		t.Fatalf("never synced %+v", v)
+	}
+	// The hourly channel list tells a quiet site from a silent collector.
+	quiet := siteusage.SyncState{LastSuccessAt: at(time.Minute), NewestRecordAt: at(48 * time.Hour)}
+	if v := hkSyncView(quiet, at(time.Hour), now); v.Level != "ok" {
+		t.Fatalf("quiet site %+v", v)
+	}
+	busy := siteusage.SyncState{LastSuccessAt: at(time.Minute), NewestRecordAt: at(3 * time.Hour)}
+	if v := hkSyncView(busy, at(3*time.Hour), now); v.Level != "bad" {
+		t.Fatalf("silent source %+v", v)
 	}
 }
 

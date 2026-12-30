@@ -17,7 +17,7 @@ type Receiver struct {
 	Source     Source
 	Checkpoint ReaderCheckpoint
 	Archive    VerifiedArchive
-	Channels   ChannelSink // nil refuses pages that carry a channel snapshot
+	Snapshots  SnapshotSink // nil refuses pages that carry a snapshot
 }
 
 // ReceiveResult describes one step. Idle means SLS had nothing past the
@@ -28,6 +28,8 @@ type ReceiveResult struct {
 	SmokeExcluded int
 	Channels      int // channel snapshots stored from this page
 	BadChannels   int // unusable channel snapshots dropped from this page
+	Names         int // the same for name snapshots
+	BadNames      int
 	Idle          bool
 }
 
@@ -46,8 +48,8 @@ func (r Receiver) Step(ctx context.Context, binding Binding) (ReceiveResult, err
 	if err != nil {
 		return ReceiveResult{}, fmt.Errorf("pull page: %w", err)
 	}
-	usage, snaps, bad := splitChannels(binding.Site, page.Records)
-	if len(usage) != len(page.Records) && (r.Channels == nil || page.NextCursor == state.Cursor) {
+	usage, snaps := splitSnapshots(binding.Site, page.Records)
+	if len(usage) != len(page.Records) && (r.Snapshots == nil || page.NextCursor == state.Cursor) {
 		return ReceiveResult{}, fmt.Errorf("validate page: %w", ErrBatch)
 	}
 	b, err := Prepare(binding, state.Cursor, page.NextCursor, usage)
@@ -55,12 +57,18 @@ func (r Receiver) Step(ctx context.Context, binding Binding) (ReceiveResult, err
 		return ReceiveResult{}, fmt.Errorf("validate page: %w", err)
 	}
 	// Stored before the cursor moves; a replay finds the identical objects.
-	for _, s := range snaps {
-		if err := r.Channels.PutChannels(ctx, s); err != nil {
+	for _, s := range snaps.channels {
+		if err := r.Snapshots.PutChannels(ctx, s); err != nil {
 			return ReceiveResult{}, fmt.Errorf("archive channels: %w", err)
 		}
 	}
-	res := ReceiveResult{Channels: len(snaps), BadChannels: bad, Records: len(b.Records), SmokeExcluded: b.SmokeExcluded, Idle: b.FromCursor == b.ToCursor}
+	for _, s := range snaps.names {
+		if err := r.Snapshots.PutNames(ctx, s); err != nil {
+			return ReceiveResult{}, fmt.Errorf("archive names: %w", err)
+		}
+	}
+	res := ReceiveResult{Channels: len(snaps.channels), BadChannels: snaps.badLists, Names: len(snaps.names), BadNames: snaps.badNames,
+		Records: len(b.Records), SmokeExcluded: b.SmokeExcluded, Idle: b.FromCursor == b.ToCursor}
 	res.BatchID, err = Receive(ctx, readBackSink{r.Archive}, r.Checkpoint, state.Generation, b)
 	if err != nil {
 		return ReceiveResult{}, err

@@ -970,7 +970,11 @@ func (m *Monitor) removeCustomerGroup(ctx context.Context, groupID int64, meta u
 		if err := tx.Model(&TrackedUser{}).Where("group_id = ?", groupID).Count(&members).Error; err != nil {
 			return err
 		}
-		if members > 0 {
+		hkMembers, err := countHKCompanyMembers(tx, groupID)
+		if err != nil {
+			return err
+		}
+		if members+hkMembers > 0 {
 			return errCustomerGroupHasMembers
 		}
 		if strings.TrimSpace(group.PortalEmail) != "" || group.PortalPwAdmin != "" || group.PortalPwUser != "" {
@@ -1051,6 +1055,9 @@ func (m *Monitor) dissolveCustomerGroup(ctx context.Context, groupID int64, meta
 			if _, err := removeUsageMemberTx(tx, member.UserID, childMeta); err != nil {
 				return err
 			}
+		}
+		if err := removeHKCompanyMembers(tx, groupID, meta.Actor); err != nil {
+			return err
 		}
 		if result := tx.Delete(&CustomerGroup{}, groupID); result.Error != nil {
 			return result.Error

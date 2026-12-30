@@ -71,9 +71,31 @@ func TestHKUsageLogsUseTheirOwnStoreAndRefuseUnknownFields(t *testing.T) {
 			t.Fatalf("user %q: %v", q, d)
 		}
 	}
-	for _, q := range []string{"username=alice", "username=0", "token_name=key", "diagnostic_scope=issues", "message=x", "upstream_request_id=x", "model_name=%25%25"} {
+	for _, q := range []string{"username=0", "username=%25", "diagnostic_scope=issues", "message=x", "upstream_request_id=x", "model_name=%25%25"} {
 		if ok, msg, _ := call("list?" + q); ok || msg == "" {
 			t.Fatalf("%s was silently ignored", q)
+		}
+	}
+	if ok, _, d = call("count?username=alice"); !ok || d["total"] != 0.0 {
+		t.Fatalf("unknown name must match nothing, not everything: %v", d)
+	}
+	sink, _ := siteusage.NewS3Archive(bucket, "example-bucket")
+	if err := sink.PutNames(t.Context(), siteusage.NameSnapshot{SchemaVersion: 1, Kind: siteusage.NamesKind, Site: siteusage.HongKongSite,
+		CapturedAt: time.Now().Unix(), Users: []siteusage.SiteName{{ID: 7, Name: "Alice"}, {ID: 9, Name: "other"}},
+		Tokens: []siteusage.SiteName{{ID: 3, Name: "prod-key"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hkImportTurn(t.Context(), reader, store); err != nil {
+		t.Fatal(err)
+	}
+	_, _, d = call("list")
+	if it := d["items"].([]any)[0].(map[string]any); it["username"] != "Alice" || it["token_name"] != "prod-key" || it["user_id"] != 7.0 {
+		t.Fatalf("names not shown: %v", it)
+	}
+	for q, want := range map[string]float64{"username=alice": 3, "username=ali%25": 3, "username=7": 3, "username=other": 0, "token_name=prod%25": 3,
+		"token_name=%233": 3, "username=alice&token_name=none": 0, "username=none&token_name=prod-key": 0} {
+		if ok, msg, d := call("count?" + q); !ok || d["total"] != want {
+			t.Fatalf("%s: want %v got %v %s", q, want, d, msg)
 		}
 	}
 	if ok, _, _ := call("list?before_id=x&before_created_at=1"); ok {

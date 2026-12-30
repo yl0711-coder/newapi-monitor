@@ -25,18 +25,21 @@ var hkUsageJS []byte
 const (
 	hkUsageStale = 20 * time.Minute // several missed five-minute imports
 	hkUsageQuiet = 24 * time.Hour   // no new record at all; upstream may have stopped
+	hkSourceLate = 2 * time.Hour    // the channel list is resent hourly
 )
 
 var hkUsageParts = map[string]string{
 	`<!-- hk-usage-switch -->`: `<style>#usageSearch[hidden],#usageAnalysisEntry[hidden],#siteSwitch[hidden]{display:none!important}#siteSwitch{display:inline-flex;flex:none;margin-left:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden}#siteSwitch button{border:0;background:transparent;color:var(--text-muted);padding:7px 16px;font-size:13px;white-space:nowrap;cursor:pointer}#siteSwitch button[aria-pressed="true"]{background:var(--accent);color:#fff;font-weight:600}@media(max-width:640px){.monitor-page-heading{flex-wrap:wrap}#siteSwitch{margin-left:0}}</style><div id="siteSwitch" role="group" aria-label="站点" hidden><button type="button" data-site="main" aria-pressed="true">主站</button><button type="button" data-site="hk" aria-pressed="false">香港站</button></div>`,
-	`<!-- hk-usage-view -->`:   `<div id="usageViewHK" hidden></div>`,
+	`<!-- hk-usage-view -->`:   `<style>#usageHKAdmin .mx-main{display:none}</style><div id="usageHKTop" hidden></div><div id="usageViewHK" hidden></div><div id="usageHKAdmin" hidden></div>`,
+	`<!-- hk-user-site -->`:    `<select id="usrSite" class="uinput" aria-label="站点"><option value="main">主站用户</option><option value="hk">香港站用户</option></select>`,
+	`<!-- hk-user-sync -->`:    `<button class="btn" type="button" id="hkUserSync" title="按用户名把主站名单里的用户加入香港站名单，并归到同一公司；只更新 Monitor 里的名单，不会在香港站注册账号">关联香港站同名用户</button>`,
 	`<!-- hk-usage-sync -->`: `<section class="sync-section card"><div class="card-header">香港站用量同步 <span class="muted">只读本地状态；数据来自香港站，与主站分开保存</span></div>` +
 		`<div class="sync-kv" id="syncHKUsage"><div>加载中…</div></div></section>`,
 	`<!-- hk-channel-site -->`: `<style>.site-tag{display:inline-block;margin-right:7px;padding:2px 7px;border:1px solid var(--border);border-radius:6px;font-size:11px;font-weight:600;line-height:1.35;color:var(--text-muted);white-space:nowrap;vertical-align:middle}.site-tag.hk{border-color:var(--accent);color:var(--accent)}</style><label><span>站点</span><select id="cmSite"><option value="">全部站点</option><option value="main">主站</option><option value="hk">香港站</option></select></label>`,
 	// Rejected requests are not exported by the Hong Kong site. Without this an
 	// empty page would read as "no problems there".
 	`<!-- hk-alerts-note -->`:                  `<div class="lc-notes" id="alSiteNote">以下只统计主站。香港站的被拒请求暂未采集，这里没有记录不代表香港站没有问题。</div>`,
-	`<script src="/finance.js?v=59"></script>`: `<script src="/finance.js?v=59"></script><script src="/hk-usage.js?v=1"></script>`,
+	`<script src="/finance.js?v=59"></script>`: `<script src="/finance.js?v=59"></script><script src="/hk-usage.js?v=4"></script>`,
 }
 
 // hkUsagePage adds the site switch only where Hong Kong data is imported.
@@ -70,6 +73,7 @@ func (m *Monitor) registerHKUsageRoutes(r *gin.Engine, reports *gin.RouterGroup)
 		}
 	})
 	m.registerHKUsageLogRoutes(reports)
+	m.registerHKUserRoutes(r, reports)
 	reports.GET("/usage/sites/hk/status", func(c *gin.Context) { serveHKUsageStatus(c, m.hkUsageDB, time.Now()) })
 }
 
@@ -162,10 +166,24 @@ func serveHKUsageReport(c *gin.Context, path string, now time.Time) {
 		hkUsageUnavailable(c, err)
 		return
 	}
-	sync, err := store.ReadSync(ctx, siteusage.HongKongSite)
+	sync, err := readHKSync(ctx, store, now)
 	if err != nil {
 		hkUsageUnavailable(c, err)
 		return
+	}
+	names, err := store.ReadNames(ctx, siteusage.HongKongSite, siteusage.NameUser)
+	if err != nil {
+		hkUsageUnavailable(c, err)
+		return
+	}
+	users := map[int64]string{} // only those in this report
+	for _, d := range report.Days {
+		if name := names[d.UserID]; name != "" {
+			users[d.UserID] = name
+		}
+	}
+	if name := names[user]; name != "" {
+		users[user] = name
 	}
 	cells := make([]hkCell, 0, len(report.Days))
 	for _, d := range report.Days {
@@ -176,9 +194,9 @@ func serveHKUsageReport(c *gin.Context, path string, now time.Time) {
 		days = append(days, hkDay((ts+usageTZOffsetSec)/86400))
 	}
 	c.JSON(http.StatusOK, gin.H{"site": siteusage.HongKongSite, "from": days[len(days)-1], "to": days[0], "days": days,
-		"summary": hkMoney(report.Summary), "cells": cells, "by_group": hkDimensions(report.Groups),
+		"summary": hkMoney(report.Summary), "cells": cells, "users": users, "by_group": hkDimensions(report.Groups),
 		"by_model": hkDimensions(report.Models), "by_channel": hkDimensions(report.Channels),
-		"channel_tests": report.ChannelTests, "first_record_at": report.FirstRecordAt, "sync": hkSyncView(sync, now)})
+		"channel_tests": report.ChannelTests, "first_record_at": report.FirstRecordAt, "sync": sync})
 }
 
 func hkUsageUnavailable(c *gin.Context, err error) {
@@ -196,13 +214,27 @@ type hkSync struct {
 	PendingFailures int    `json:"pending_failures"`
 	Excluded        int    `json:"excluded"`
 	ChannelsAt      int64  `json:"channels_at"` // when the channel list was read at the source
+	NamesAt         int64  `json:"names_at"`    // the same for user and token names
 }
 
-// hkSyncView separates the two ways data can stop: Monitor failing to import,
-// and nothing new arriving. The archive holds no heartbeat, so the second can
-// also simply mean nobody used the site.
-func hkSyncView(st siteusage.SyncState, now time.Time) hkSync {
-	v := hkSync{Level: "ok", Message: "同步正常", LastSuccessAt: st.LastSuccessAt, NewestRecordAt: st.NewestRecordAt,
+func readHKSync(ctx context.Context, s *siteusage.SQLiteStore, now time.Time) (hkSync, error) {
+	st, err := s.ReadSync(ctx, siteusage.HongKongSite)
+	if err != nil {
+		return hkSync{}, err
+	}
+	_, at, err := s.ReadChannels(ctx, siteusage.HongKongSite)
+	if err != nil {
+		return hkSync{}, err
+	}
+	return hkSyncView(st, at, now), nil
+}
+
+// hkSyncView separates the ways data can stop: Monitor failing to import, the
+// source no longer reporting, and nobody using the site. The source sends its
+// channel list at least hourly, and only after a clean usage round, so that
+// list is its heartbeat. Without one, a quiet day is all there is to go by.
+func hkSyncView(st siteusage.SyncState, channelsAt int64, now time.Time) hkSync {
+	v := hkSync{ChannelsAt: channelsAt, Level: "ok", Message: "同步正常", LastSuccessAt: st.LastSuccessAt, NewestRecordAt: st.NewestRecordAt,
 		PendingFailures: st.PendingFailures, Excluded: st.Excluded}
 	switch {
 	case st.LastSuccessAt == 0:
@@ -211,7 +243,9 @@ func hkSyncView(st siteusage.SyncState, now time.Time) hkSync {
 		v.Level, v.Message = "bad", "同步已停滞，数据不是最新"
 	case st.LastError != "":
 		v.Level, v.Message = "warn", "上一轮同步未完成，正在自动重试"
-	case now.Sub(time.Unix(st.NewestRecordAt, 0)) > hkUsageQuiet:
+	case channelsAt > 0 && now.Sub(time.Unix(channelsAt, 0)) > hkSourceLate:
+		v.Level, v.Message = "bad", "超过 2 小时没有收到香港站的上报，数据可能不完整"
+	case channelsAt == 0 && now.Sub(time.Unix(st.NewestRecordAt, 0)) > hkUsageQuiet:
 		v.Level, v.Message = "warn", "超过 24 小时没有新记录，请确认香港站是否有调用、采集是否正常"
 	}
 	return v
@@ -226,15 +260,18 @@ func serveHKUsageStatus(c *gin.Context, path string, now time.Time) {
 		return
 	}
 	defer db.Close()
-	st, err := store.ReadSync(ctx, siteusage.HongKongSite)
+	view, err := readHKSync(ctx, store, now)
 	if err != nil {
 		hkUsageUnavailable(c, err)
 		return
 	}
-	view := hkSyncView(st, now)
-	if _, view.ChannelsAt, err = store.ReadChannels(ctx, siteusage.HongKongSite); err != nil {
+	if view.NamesAt, err = store.NamesAt(ctx, siteusage.HongKongSite); err != nil {
 		hkUsageUnavailable(c, err)
 		return
+	}
+	// Names are resent hourly as well, but can fail alone.
+	if view.Level == "ok" && view.NamesAt > 0 && now.Sub(time.Unix(view.NamesAt, 0)) > hkSourceLate {
+		view.Level, view.Message = "warn", "用量同步正常，但香港站用户名超过 2 小时没有更新，新注册的用户可能暂时只显示编号"
 	}
 	c.JSON(http.StatusOK, view)
 }

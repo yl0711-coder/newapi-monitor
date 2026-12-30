@@ -1671,7 +1671,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     </div>
 
     <!-- 客户分组管理 -->
-    <div class="card">
+    <div class="card" id="grpMgmtCard">
       <div class="card-header" id="grpMgmtHead" style="display:flex;align-items:center;gap:10px;cursor:pointer">
         <span id="grpMgmtChevron" style="font-size:12px;color:var(--text-muted)">▼</span>
         ⚙ 分组管理 <span id="grpMgmtCount" class="muted" style="font-weight:400"></span>
@@ -1691,17 +1691,17 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     </div>
 
     <!-- 用户名单管理 -->
-    <div class="card">
-      <div class="card-header" id="usrMgmtHead" style="display:flex;align-items:center;gap:10px;cursor:pointer">
+    <div class="card" id="usrMgmtCard">
+      <div class="card-header" id="usrMgmtHead" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;cursor:pointer">
         <span id="usrMgmtChevron" style="font-size:12px;color:var(--text-muted)">▼</span>
         👥 用户管理 <span id="usrMgmtCount" class="muted" style="font-weight:400"></span>
         <span class="muted" style="font-weight:400">· 添加要统计的 new-api 用户(名单只存监控本地,不动主站)</span>
       </div>
       <div id="usrMgmtBody" style="display:block;padding:14px 18px">
         <div id="usrAddRow" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-          <input id="usrInput" placeholder="用户ID / 用户名 / 邮箱" class="uinput" style="width:220px">
+          <!-- hk-user-site --><input id="usrInput" placeholder="用户ID / 用户名 / 邮箱" class="uinput" style="width:220px">
           <select id="usrGroupSel" class="uinput"><option value="0">未分组</option></select>
-          <button class="btn" id="usrAdd">添加</button>
+          <button class="btn" id="usrAdd">添加</button><!-- hk-user-sync -->
           <span class="muted" id="usrMsg" style="font-size:13px"></span>
           <input type="text" id="usrMgmtSearch" class="uinput" placeholder="搜索 用户ID / 用户名 / 邮箱 / 分组…" autocomplete="off" style="margin-left:auto;width:250px;padding:6px 10px;font-size:13px">
         </div>
@@ -1759,7 +1759,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/channel-pricing-observations.js?v=1"></script>
 <script src="/channel-management.js?v=23"></script>
 <script src="/logchain.js?v=22"></script>
-<script src="/usage-logs.js?v=11"></script>
+<script src="/usage-logs.js?v=12"></script>
 <script src="/customer-analysis.js?v=6"></script>
 <script src="/customer-health.js?v=7"></script>
 <script src="/alerts.js?v=4"></script>
@@ -2287,6 +2287,7 @@ async function loadMe(){
       document.getElementById('usrAddRow').innerHTML='<span class="muted" style="font-size:13px">仅超级管理员可增删用户;名单与统计管理员可看。</span>';
       const g=document.getElementById('grpAddRow');if(g)g.innerHTML='<span class="muted" style="font-size:13px">仅超级管理员可管理分组。</span>';
     }
+    window.MonitorHKUsage?.repaint();
     if(usageInited)renderUsageUsers(); // /me 慢于用量页首渲染时,补渲染出超管的「移除」链接
   }catch(e){}
 }
@@ -2848,6 +2849,7 @@ async function usageLoadUsers(){
     usageUsers=(await ru.json()).users||[];
     usageGroups=(await rg.json()).groups||[];
   }catch(e){usageUsers=[];usageGroups=[]}
+  if(window.MonitorHKUsage)await window.MonitorHKUsage.loadUsers();
   renderUsageUsers();renderGroupsManage();fillGroupSelects();
 }
 function groupOptions(sel){ // 分组下拉选项(含未分组)
@@ -2873,17 +2875,18 @@ function paginate(elId,rows,page,onGo){
   return {rows:rows.slice((p-1)*MGMT_PAGE_SIZE,p*MGMT_PAGE_SIZE),page:p};
 }
 function renderUsageUsers(){
-  const uc=document.getElementById('usrMgmtCount'); if(uc)uc.textContent=usageUsers.length?`· ${usageUsers.length} 人`:'';
-  document.getElementById('thUsr').innerHTML='<tr><th style="white-space:nowrap">用户ID</th><th>用户名</th><th>邮箱</th><th>分组</th><th>备注</th><th>添加时间</th><th class="right"></th></tr>';
+  const hk=window.MonitorHKUsage||null,hkUsers=hk?hk.users():[],all=!hk?usageUsers:hk.active()?hkUsers.concat(usageUsers):usageUsers.concat(hkUsers); // 当前站点的用户排在前面
+  const uc=document.getElementById('usrMgmtCount'); if(uc)uc.textContent=hk?`· 主站 ${usageUsers.length} 人 · 香港站 ${hk.userCount()}`:usageUsers.length?`· ${usageUsers.length} 人`:'';
+  document.getElementById('thUsr').innerHTML='<tr>'+(hk?'<th>站点</th>':'')+'<th style="white-space:nowrap">用户ID</th><th>用户名</th><th>邮箱</th><th>分组</th><th>备注</th><th>添加时间</th><th class="right"></th></tr>';
   const e=document.getElementById('tbUsr');
   // 搜索:用户ID / 用户名 / 邮箱 / 分组名
   const q=usrMgmtQuery;
-  const rows=q?usageUsers.filter(u=>String(u.user_id).includes(q)||(u.username||'').toLowerCase().includes(q)||(u.email||'').toLowerCase().includes(q)||(u.group_name||'').toLowerCase().includes(q)):usageUsers;
+  const rows=q?all.filter(u=>(hk&&(u.site==='hk'?'香港站':'主站').includes(q))||String(u.user_id).includes(q)||(u.username||'').toLowerCase().includes(q)||(u.email||'').toLowerCase().includes(q)||(u.group_name||'').toLowerCase().includes(q)):all;
   const up=paginate('usrPager',rows,usrMgmtPage,p=>{usrMgmtPage=p;renderUsageUsers()});
   usrMgmtPage=up.page; const pageRows=up.rows;
-  if(!rows.length){e.innerHTML=`<tr><td colspan="7" class="muted" style="text-align:center;padding:18px">${q?'没有匹配的用户':'名单为空——在上面输入 用户ID / 用户名 / 邮箱 添加'}</td></tr>`}
-  else e.innerHTML=pageRows.map(u=>`<tr>
-    <td class="num">#${u.user_id}</td><td>${esc(u.username||'—')}</td><td>${esc(u.email||'—')}</td>
+  if(!rows.length){e.innerHTML=`<tr><td colspan="${hk?8:7}" class="muted" style="text-align:center;padding:18px">${q?'没有匹配的用户':'名单为空——在上面输入 用户ID / 用户名 / 邮箱 添加'}</td></tr>`}
+  else e.innerHTML=pageRows.map(u=>u.site==='hk'?hk.userRow(u):`<tr>
+    ${hk?hk.tag('main'):''}<td class="num">#${u.user_id}</td><td>${esc(u.username||'—')}</td><td>${esc(u.email||'—')}</td>
     <td>${IS_ROOT?`<select class="uinput" style="padding:4px 8px;font-size:12px" onchange="usageSetUserGroup(${u.user_id},this.value,this)">${groupOptions(u.group_id)}</select>`:esc(u.group_name||'未分组')}</td>
     <td>${IS_ROOT?`<input class="uinput" style="padding:4px 8px;font-size:12px;width:200px" value="${esc(u.note||'')}" placeholder="备注(状态/联系人…)" onchange="usageSetUserNote(${u.user_id},this.value,this)">`:esc(u.note||'—')}</td>
     <td class="muted">${u.added_at?new Date(u.added_at*1000).toLocaleDateString():'—'}</td>
@@ -2892,6 +2895,7 @@ function renderUsageUsers(){
 // ---- 客户分组管理(新建/编辑/解散) ----
 // 从矩阵缓存按 group_id 求区间消耗(与汇总卡同源;矩阵未加载时返回 null)
 function groupSpendMap(){
+  if(hkViewOn())return window.MonitorHKUsage.groupSpend(); // 在哪个站点就显示哪个站点的消费
   // 范围消费只依赖每日矩阵；矩阵域不可用时必须返回 null，不能把未知值当 $0。
   if(!usageMxCache||usageMxCache._matrixAvailable===false||!usageMxCache.users)return null;
   const m={};
@@ -2917,13 +2921,19 @@ function groupBalanceMap(){
   }
   return {sums,known};
 }
+// 香港站成员只计人数：余额和消耗两站分开，不并入主站金额。
+const hkViewOn=()=>!!window.MonitorHKUsage?.active();
+const groupMembersText=g=>{
+  const hk=hkViewOn(),other=+(hk?g.members:g.hk_members)||0;
+  return fmtNum(+(hk?g.hk_members:g.members)||0)+(other?`<div class="muted" style="font-size:11px;white-space:nowrap">${hk?'主站':'香港站'}另有 ${fmtNum(other)}</div>`:'');
+};
 function renderGroupsManage(){
   const gc=document.getElementById('grpMgmtCount'); if(gc)gc.textContent=usageGroups.length?`· ${usageGroups.length} 家`:'';
   const spend=groupSpendMap();
-  const usedMap=groupUsedMap();
+  const usedMap=hkViewOn()?spend:groupUsedMap();
   const balances=groupBalanceMap();
   const agencyColumn=IS_ROOT&&document.documentElement.dataset.referralEnabled==='true'&&window.MonitorAgency;
-  document.getElementById('thGrp').innerHTML='<tr><th>分组名(公司)</th><th>客户账号</th><th>备注</th>'+(agencyColumn?'<th>代理商</th>':'')+'<th class="right">人数</th><th class="right">余额</th><th class="right">累计总消耗</th><th class="right">范围消耗</th><th class="right" style="width:120px"></th></tr>';
+  document.getElementById('thGrp').innerHTML='<tr><th>分组名(公司)</th><th>客户账号</th><th>备注</th>'+(agencyColumn?'<th>代理商</th>':'')+'<th class="right">人数</th><th class="right mx-main">余额</th><th class="right mx-main">累计总消耗</th><th class="right">范围消耗</th><th class="right" style="width:120px"></th></tr>';
   const e=document.getElementById('tbGrp');
   // 搜索(分组名)+ 分页(每页20)
   const rows=(grpMgmtQuery?usageGroups.filter(g=>(g.name||'').toLowerCase().includes(grpMgmtQuery)):usageGroups.slice())
@@ -2936,9 +2946,9 @@ function renderGroupsManage(){
     <td>${g.portal_set?`<span style="font-size:11px;color:rgb(var(--cr-0f1117));background:rgb(var(--crg-34d399));border-radius:5px;padding:2px 8px;font-weight:700" title="登录账号:${esc(g.portal_email)}">已开通</span>`:'<span class="muted" style="font-size:12px">未开通</span>'}</td>
     <td class="muted">${esc(g.note||'—')}</td>
     ${agencyColumn?'<td>'+window.MonitorAgency.groupCell(g.id)+'</td>':''}
-    <td class="right num">${fmtNum(g.members)}</td>
-    <td class="right num">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
-    <td class="right num">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
+    <td class="right num">${groupMembersText(g)}</td>
+    <td class="right num mx-main">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
+    <td class="right num mx-main">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${spend?fmtCost(spend[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right" style="white-space:nowrap">${IS_ROOT?`<a href="javascript:void 0" style="color:var(--accent);margin-right:12px" onclick="grpPortalEdit(${g.id})">客户账号</a><a href="javascript:void 0" style="color:var(--accent);margin-right:12px" onclick="usageGrpEdit(${g.id})">编辑</a><a href="javascript:void 0" class="danger-link" onclick="usageGrpDissolve(${g.id})">删除</a>`:''}</td>
   </tr>`).join('');
@@ -3011,7 +3021,7 @@ function usageGrpEdit(id){ // 行内编辑:只改名称/备注，与表头 8 列
   const g=usageGroups.find(x=>x.id===id); if(!g)return;
   const row=document.getElementById('grpRow'+id); if(!row)return;
   const spend=groupSpendMap();
-  const usedMap=groupUsedMap();
+  const usedMap=hkViewOn()?spend:groupUsedMap();
   const balances=groupBalanceMap();
   const agencyColumn=IS_ROOT&&document.documentElement.dataset.referralEnabled==='true'&&window.MonitorAgency;
   row.innerHTML=`
@@ -3019,9 +3029,9 @@ function usageGrpEdit(id){ // 行内编辑:只改名称/备注，与表头 8 列
     <td>${g.portal_set?`<span style="font-size:11px;color:rgb(var(--cr-0f1117));background:rgb(var(--crg-34d399));border-radius:5px;padding:2px 8px;font-weight:700">已开通</span>`:'<span class="muted" style="font-size:12px">未开通</span>'}</td>
     <td><input class="uinput" id="ge-note-${id}" value="${esc(g.note||'')}" placeholder="备注(选填)" style="width:100%;max-width:260px;padding:5px 10px;font-size:13px"></td>
     ${agencyColumn?'<td>'+window.MonitorAgency.groupCell(g.id)+'</td>':''}
-    <td class="right num">${fmtNum(g.members)}</td>
-    <td class="right num">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
-    <td class="right num">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
+    <td class="right num">${groupMembersText(g)}</td>
+    <td class="right num mx-main">${balances&&balances.known[g.id]?fmtCost(balances.sums[g.id]||0):'<span class="muted">—</span>'}</td>
+    <td class="right num mx-main">${usedMap?fmtCost(usedMap[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right num">${spend?fmtCost(spend[g.id]||0):'<span class="muted">—</span>'}</td>
     <td class="right"><a href="javascript:void 0" style="color:rgb(var(--cr-10b981));margin-right:12px" onclick="usageGrpSave(${id})">保存</a><a href="javascript:void 0" class="muted" onclick="renderGroupsManage()">取消</a></td>`;
   const nm=document.getElementById('ge-name-'+id); nm.focus(); nm.select();
@@ -3035,12 +3045,12 @@ async function usageGrpSave(id){
     const d=await res.json().catch(()=>({}));
     if(!res.ok||!d.ok){msg.textContent=(d&&d.error)||('保存失败 '+res.status);return}
     msg.textContent='';
-    await usageLoadUsers(); renderUsageList();
+    await usageLoadUsers(); renderUsageList(); loadFollowUps();
   }catch(e){msg.textContent='网络错误:'+e.message}
 }
 async function usageGrpDissolve(id){
   const g=usageGroups.find(x=>x.id===id); if(!g)return;
-  if(+g.members>0){alert(`不能删除公司「${g.name}」：仍有 ${g.members} 个成员。\n\n请先逐个“纠正所属公司”；系统不会把成员批量改成未分组。`);return}
+  if(+g.members>0||+g.hk_members>0){alert(`不能删除公司「${g.name}」：仍有 ${+g.members+(+g.hk_members||0)} 个成员${+g.hk_members?`（其中香港站 ${g.hk_members} 个）`:''}。\n\n请先逐个“纠正所属公司”；系统不会把成员批量改成未分组。`);return}
   if(g.portal_set){alert(`不能删除公司「${g.name}」：客户 Portal 仍已开通。\n\n请先在“客户账号”中关闭 Portal，确认旧会话失效后再删除。`);return}
   if(!confirm(`确认删除空公司「${g.name}」？\n\n这只用于删除误建的公司资料。该公司当前无成员且 Portal 已关闭，用量 facts 不会被删除。`))return;
   const msg=document.getElementById('grpMsg');
@@ -3132,6 +3142,7 @@ async function usageAddUser(){
   const inp=document.getElementById('usrInput'),msg=document.getElementById('usrMsg');
   const v=(inp.value||'').trim(); if(!v)return;
   msg.textContent='添加中…';
+  if(document.getElementById('usrSite')?.value==='hk')return window.MonitorHKUsage.addUser(v,+(document.getElementById('usrGroupSel')?.value||0));
   try{
     const gid=+(document.getElementById('usrGroupSel')?.value||0);
     const {res,data:d}=await usageMutationPost('/usage/users',{input:v,group_id:gid},`member-add:${v}:${gid}`);
@@ -3140,7 +3151,7 @@ async function usageAddUser(){
     if(!res.ok||!d.ok){msg.textContent=(d&&d.error)||('添加失败 '+res.status);return}
     msg.textContent='已添加:'+((d.user&&(d.user.username||d.user.email))||('#'+(d.user&&d.user.user_id||'')));
     inp.value='';
-    await usageLoadUsers(); usageRefresh();
+    await usageLoadUsers(); usageRefresh(); loadFollowUps();
   }catch(e){msg.textContent='网络错误:'+e.message+'；重试会复用同一幂等键'}
 }
 async function usageDelUser(id){
@@ -3153,7 +3164,7 @@ async function usageDelUser(id){
     if(!res.ok){msg.textContent=(d&&d.error)||('移除失败 '+res.status);return}
     msg.textContent='';
     if(usageDetail&&usageDetail.type==='user'&&usageDetail.id===id)usageDetail=null,usageShowView(); // 正看着的用户被移除→回列表
-    await usageLoadUsers(); usageRefresh();
+    await usageLoadUsers(); usageRefresh(); loadFollowUps();
   }catch(e){msg.textContent='网络错误:'+e.message+'；重试会复用同一幂等键'}
 }
 function usageRangeParams(forceFresh){
@@ -3303,7 +3314,7 @@ function usageVisibleUsers(){
   return us;
 }
 // ═══ 待跟进 ═══
-let followCompanies=[],followMemberTotal=0,followAvailable=false,followMessage='',followCoverage=null,usageSettings=null,followOpen=false;
+let followHKNote='',followCompanies=[],followMemberTotal=0,followAvailable=false,followMessage='',followCoverage=null,usageSettings=null,followOpen=false;
 let fuOpenCos=new Set(); // 展开中的公司 gid
 function toggleFollowBody(){
   followOpen=!followOpen;
@@ -3320,7 +3331,7 @@ async function loadFollowUps(){
     }else{
       if(d.enabled===false)return;
       followAvailable=d.available!==false;
-      followMessage=d.message||'';
+      followMessage=d.message||'';followHKNote=d.hk_note||'';
       followCoverage={availableDays:+d.available_days||0,requestedDays:+d.requested_days||(+d.window_days||30),from:d.coverage_from||'',to:d.coverage_to||''};
       followCompanies=d.companies||[]; followMemberTotal=d.member_total||0;
     }
@@ -3332,17 +3343,17 @@ function fuMemberHtml(m){
   const bal=m.balance_usd==null?'—':fmtCost(m.balance_usd);
   const last=m.last_follow_up?('上次跟进 '+new Date(m.last_follow_up*1000).toLocaleDateString()):'未跟进过';
   const reasons=(m.reasons||[]).map((r,i)=>`<div class="fu-r"><span class="r-why">${esc(r)}</span><span class="r-do">→ ${esc((m.actions||[])[i]||'')}</span></div>`).join('');
-  const who=m.username?esc(m.username):('#'+m.user_id);
+  const hk=m.site==='hk',who=(m.username?esc(m.username):('#'+m.user_id))+(hk?' <span class="site-tag hk">香港站</span>':'');
   return `<div class="fu-item">
     <div class="fu-left">${fuIcon(m.reasons)}</div>
     <div class="fu-body">
       <div class="fu-cust">${who}${m.email?` <span class="muted" style="font-weight:400;font-size:12px">${esc(m.email)}</span>`:''}</div>
-      <div class="fu-meta">30天消耗 ${fmtCost(m.spend_30d_usd)} · 余额 ${bal} · 空闲 ${m.days_idle} 天 · ${last}</div>
+      <div class="fu-meta">30天消耗 ${fmtCost(m.spend_30d_usd)}${!hk&&+m.hk_spend_30d_usd?`（其中香港站 ${fmtCost(m.hk_spend_30d_usd)}）`:''}${hk?'':` · 余额 ${bal}`} · 空闲 ${m.days_idle} 天${hk?'':` · ${last}`}</div>
       <div class="fu-reasons">${reasons}</div>
     </div>
     <div class="fu-act">
-      <a href="javascript:void 0" class="g-link" data-fu-action="usage" data-user-id="${m.user_id}">看消费 →</a>
-      ${IS_ROOT?`<a href="javascript:void 0" class="g-link" data-fu-action="follow" data-user-id="${m.user_id}">记跟进</a>`:''}
+      <a href="javascript:void 0" class="g-link" data-fu-action="usage" data-user-id="${m.user_id}" data-fu-site="${hk?'hk':'main'}">看消费 →</a>
+      ${IS_ROOT&&!hk?`<a href="javascript:void 0" class="g-link" data-fu-action="follow" data-user-id="${m.user_id}">记跟进</a>`:''}
     </div>
   </div>`;
 }
@@ -3356,8 +3367,8 @@ function scrollToMatrix(){
 // 长期沉默行:轻量单行(名字·公司·余额·沉默天数),灰显
 function fuSilentRow(m,co){
   const bal=m.balance_usd==null?'—':fmtCost(m.balance_usd);
-  const who=m.username||m.email||('#'+m.user_id);
-  return `<div class="fu-silent-row"><span class="sn">${esc(who)}</span><span>· ${esc(co.group_name||'未分组')}</span><span>余额 ${bal}</span><span>已沉默 ${m.days_idle}+ 天</span><a href="javascript:void 0" class="g-link" style="margin-left:auto" data-fu-action="usage" data-user-id="${m.user_id}">看消费 →</a><a href="javascript:void 0" class="g-link" data-fu-action="follow" data-user-id="${m.user_id}">记跟进</a></div>`;
+  const who=m.username||m.email||('#'+m.user_id),hk=m.site==='hk';
+  return `<div class="fu-silent-row"><span class="sn">${esc(who)}${hk?' <span class="site-tag hk">香港站</span>':''}</span><span>· ${esc(co.group_name||'未分组')}</span>${hk?'':`<span>余额 ${bal}</span>`}<span>已沉默 ${m.days_idle}+ 天</span><a href="javascript:void 0" class="g-link" style="margin-left:auto" data-fu-action="usage" data-user-id="${m.user_id}" data-fu-site="${hk?'hk':'main'}">看消费 →</a>${hk?'':`<a href="javascript:void 0" class="g-link" data-fu-action="follow" data-user-id="${m.user_id}">记跟进</a>`}</div>`;
 }
 function renderFollowUps(){
   const card=document.getElementById('followCard'),box=document.getElementById('followList'),badge=document.getElementById('followCount');
@@ -3379,9 +3390,10 @@ function renderFollowUps(){
   });
   const urgentCount=urgentCos.reduce((s,c)=>s+c.members.length,0);
   badge.textContent=urgentCount; badge.className='fu-badge'+(urgentCount?'':' zero');
+  const note=followHKNote?`<div class="muted" style="padding:8px;font-size:12px;color:rgb(var(--cr-fbbf24))">${esc(followHKNote)}</div>`:'';
   const silentHtml=silent.length?`<div class="fu-silent-head" onclick="toggleFuSilent()"><span style="font-size:12px;color:var(--text-muted)">${fuSilentOpen?'▼':'▶'}</span> 😴 长期沉默 · ${silent.length} 人 <span class="muted" style="font-size:12px;font-weight:400">· 30天无消费,低优先级,不计入红色徽章</span></div><div style="display:${fuSilentOpen?'':'none'}">${silent.map(s=>fuSilentRow(s.m,s.co)).join('')}</div>`:'';
-  if(!urgentCos.length&&!silent.length){box.innerHTML='<div class="muted" style="padding:14px 8px">暂无待跟进——所有客户消费状态正常 ✓</div>';return}
-  box.innerHTML=urgentCos.map(co=>{
+  if(!urgentCos.length&&!silent.length){box.innerHTML=note+'<div class="muted" style="padding:14px 8px">暂无待跟进——所有客户消费状态正常 ✓</div>';return}
+  box.innerHTML=note+urgentCos.map(co=>{
     const open=fuOpenCos.has(co.group_id);
     const coReasons=(co.company_reasons||[]).map(r=>`<div class="fu-r"><span class="r-why">${esc(r)}</span></div>`).join('');
     const members=(co.members||[]).map(fuMemberHtml).join('');
@@ -3406,7 +3418,7 @@ function toggleFuCo(gid){
 // HTML 属性上下文与 JavaScript 源码上下文，避免引号/反斜杠形成存储型 XSS。
 function followUpMemberName(uid){
   for(const co of followCompanies||[]){
-    const m=(co.members||[]).find(x=>Number(x.user_id)===uid);
+    const m=(co.members||[]).find(x=>x.site!=='hk'&&Number(x.user_id)===uid);
     if(m)return m.username||m.email||('#'+uid);
   }
   return '#'+uid;
@@ -3417,12 +3429,14 @@ document.getElementById('followList').addEventListener('click',e=>{
   e.preventDefault();
   const uid=Number(a.dataset.userId);
   if(!Number.isSafeInteger(uid)||uid<=0)return;
+  if(a.dataset.fuSite==='hk'){window.MonitorHKUsage?.openUser(uid);return} // 两站编号互不相干
   const name=followUpMemberName(uid);
   if(a.dataset.fuAction==='usage')usageOpenUserFrom(uid,name);
   else if(a.dataset.fuAction==='follow'&&IS_ROOT)openFuDrawer(uid,name);
 });
 // 从待跟进「看消费」进用户详情:范围设近30天(与跟进判断窗口一致),沉睡用户也看得到历史
 function usageOpenUserFrom(uid,name){
+  if(hkViewOn())window.monitorNavigate('usage',{site:'main'});
   usageRange='30d'; usageApplyPreset();
   usageOpenDetail('user',uid,name);
 }
@@ -3522,6 +3536,9 @@ function renderGrpCards(){
     a.n++; a.total+=(+u.total_usd||0);usageAccumulateProfile(a,u);
     agg.set(gid,a);
   }
+  // 分组两站共用：只有香港站用户的分组也要列出，不然看起来像分组不见了。
+  const hkCount=new Map(usageGroups.map(g=>[g.id,+g.hk_members||0]));
+  for(const g of usageGroups)if(hkCount.get(g.id)&&!agg.has(g.id))agg.set(g.id,{name:g.name,n:0,total:0,used:0,usedKnown:0,bal:0,balKnown:0});
   let groups=[...agg.entries()].filter(([gid])=>gid!==0).sort((x,y)=>y[1].used-x[1].used); // 按累计总消耗降序,与日期区间无关、顺序稳定
   if(agg.has(0))groups.push([0,agg.get(0)]); // 未分组永远排最后
   // 组多时默认只显一行(降序=大客户第一屏),其余折叠;当前筛选中的组永远可见
@@ -3538,9 +3555,15 @@ function renderGrpCards(){
   }
   const totalAll=all.reduce((s,u)=>s+(+u.total_usd||0),0);
   const card=(gid,a)=>{
+    const hk=hkCount.get(gid)||0;
+    if(!a.n)return `<div class="grpcard${usageFilterGid===gid?' active':''}" data-gid="${gid}">
+      <div class="g-top"><span class="g-ico">🏢</span><span class="g-nm" title="${esc(a.name)}">${esc(a.name)}</span></div>
+      <div class="g-sub">主站暂无用户</div>
+      <div class="g-sub">香港站 ${hk} 人，切换到香港站查看</div>
+    </div>`;
     return `<div class="grpcard${usageFilterGid===gid?' active':''}" data-gid="${gid}">
       <div class="g-top"><span class="g-ico">${gid===0?'📂':'🏢'}</span><span class="g-nm" title="${esc(a.name)}">${esc(a.name)}</span><a href="javascript:void 0" class="g-link" data-gdetail="${gid}" data-glabel="${esc(a.name)}">详情 →</a></div>
-      <div class="g-sub">${a.n} 人 · 总消耗 <b class="usage-profile-value" style="color:rgb(var(--cr-fbbf24))">${usageProfileAmount(a.used,a.usedKnown,a.n)}</b></div>
+      <div class="g-sub">${a.n} 人${hk?`（香港站另有 ${hk}）`:''} · 总消耗 <b class="usage-profile-value" style="color:rgb(var(--cr-fbbf24))">${usageProfileAmount(a.used,a.usedKnown,a.n)}</b></div>
       <div class="g-sub">余额 <span class="usage-profile-value" style="color:rgb(var(--cr-34d399))">${usageProfileAmount(a.bal,a.balKnown,a.n)}</span></div>
       <div class="g-sub">${rangePartial?'已展示范围消费':'范围消费'} <b>${matrixAvailable?fmtCost(a.total):'—'}</b></div>
     </div>`;};
@@ -3563,6 +3586,7 @@ function renderGrpCards(){
   });
 }
 function renderUsageList(){
+  if(hkViewOn()){renderGroupsManage();return} // 香港站页面有自己的消费表，不能写入主站的内容
   if(!usageMxCache)return;
   renderUsageSummary();
   renderGrpCards();

@@ -84,7 +84,6 @@ function applySite(){
   }
   // 这些元素的样式写了 display，会盖过 hidden 属性。常用用户存的是主站用户名。
   for(const id of['ulShortcuts','ulUpReq','ulMessage'])$(id).style.display=hk()?'none':'';
-  $('ulUser').placeholder=hk()?'用户编号':'用户名';$('ulToken').placeholder=hk()?'令牌编号':'令牌名称';
   for(const o of $('ulType').querySelectorAll('option'))o.disabled=hk()&&!['0','2','6'].includes(o.value);
 }
 // 香港站没有采集的列不显示，避免整列横线被当成没有数据。
@@ -849,7 +848,7 @@ function onTableClick(e){
   const t=e.target.closest('button,[data-copy]');if(!t)return;
   if(t.dataset.detail!=null)return openDetail(st.items[Number(t.dataset.detail)]);
   // 主站的用户资料接口按主站编号查询，香港站点用户只做筛选。
-  if(t.dataset.user!=null&&hk()){readDraftFromInputs();st.draft.username=t.dataset.user;st.expanded=true;writeInputs();return search()}
+  if(t.dataset.user!=null&&hk()){readDraftFromInputs();st.draft.username=(st.items.find(x=>String(x.user_id)===t.dataset.user)||{}).username||t.dataset.user;st.expanded=true;writeInputs();return search()}
   if(t.dataset.user!=null)return openUser(Number(t.dataset.user));
   if(t.dataset.chain!=null){const it=st.items[Number(t.dataset.chain)];const a=admin(parseOther(it))||{};return openModal('重试链路',`<div class="ul-chainlist">${(a.use_channel||[]).map((c,k,arr)=>`<span class="ul-chan" style="${chanStyle(c)}">#${esc(c)}</span>${k<arr.length-1?'<span class="muted">→</span>':''}`).join('')}</div><div class="ul-sec-sub">按尝试顺序排列，最后一个为最终使用的渠道。</div>`)}
   if(t.dataset.model!=null){const it=st.items[Number(t.dataset.model)],o=parseOther(it),info=responseModelInfo(it,o);return openModal(info&&info.rm?'响应模型':'模型映射',modelRows(it,o)||kvCopy('请求模型',it.model_name))}

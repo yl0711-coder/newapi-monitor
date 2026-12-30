@@ -11,9 +11,6 @@ import (
 	"github.com/yl0711-coder/newapi-monitor/internal/siteusage"
 )
 
-// hkChannelsStale is several missed hourly channel lists.
-const hkChannelsStale = 3 * time.Hour
-
 const (
 	hkStatusUnknown   = -1
 	hkUnmatchedKey    = "hk:unmatched"
@@ -87,14 +84,11 @@ func (m *Monitor) addHKChannels(ctx context.Context, report *ChannelManagementRe
 }
 
 func hkChannelMessage(f hkChannelFacts, now time.Time) string {
-	if v := hkSyncView(f.sync, now); v.Level != "ok" {
+	if v := hkSyncView(f.sync, f.at, now); v.Level != "ok" {
 		return "香港站用量：" + v.Message
 	}
 	if f.at == 0 {
 		return "香港站渠道的状态和上游地址尚未同步，暂时无法归到对应上游"
-	}
-	if now.Sub(time.Unix(f.at, 0)) > hkChannelsStale {
-		return "香港站渠道的状态和上游地址超过 3 小时没有更新，可能不是最新"
 	}
 	return ""
 }

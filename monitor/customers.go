@@ -203,6 +203,7 @@ func (m *Monitor) listGroups(c *gin.Context) {
 	type row struct {
 		CustomerGroup
 		Members         int64 `json:"members"`
+		HKMembers       int64 `json:"hk_members"`
 		PortalSet       bool  `json:"portal_set"`         // 已开通客户端账号
 		PortalUserPwSet bool  `json:"portal_user_pw_set"` // 客户自改过密码
 	}
@@ -210,7 +211,12 @@ func (m *Monitor) listGroups(c *gin.Context) {
 	for _, g := range gs {
 		var n int64
 		m.storeDB.Model(&TrackedUser{}).Where("group_id = ?", g.ID).Count(&n)
-		out = append(out, row{CustomerGroup: g, Members: n, PortalSet: g.PortalEmail != "", PortalUserPwSet: g.PortalPwUser != ""})
+		hk, err := countHKCompanyMembers(m.storeDB, g.ID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取分组失败,请重试"})
+			return
+		}
+		out = append(out, row{CustomerGroup: g, Members: n, HKMembers: hk, PortalSet: g.PortalEmail != "", PortalUserPwSet: g.PortalPwUser != ""})
 	}
 	c.JSON(http.StatusOK, gin.H{"groups": out})
 }

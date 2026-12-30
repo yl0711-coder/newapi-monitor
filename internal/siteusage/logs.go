@@ -11,11 +11,12 @@ const maxLogPage = 100
 // LogFilter selects imported records. Zero values mean "any"; both time bounds
 // are inclusive, like the main site's usage log.
 type LogFilter struct {
-	EventType                  string
-	Start, End                 int64
-	UserID, TokenID, ChannelID int64
-	Model, Group, RequestID    string
-	ModelLike                  bool // Model is a LIKE pattern escaped with '!'
+	EventType               string
+	Start, End              int64
+	UserIDs, TokenIDs       []int64
+	ChannelID               int64
+	Model, Group, RequestID string
+	ModelLike               bool // Model is a LIKE pattern escaped with '!'
 }
 
 type LogCursor struct{ CreatedAt, ID int64 }
@@ -43,14 +44,30 @@ AND NOT EXISTS (SELECT 1 FROM site_usage_excluded x WHERE x.site_id=e.site_id AN
 	add(f.EventType != "", "e.event_type=?", f.EventType)
 	add(f.Start != 0, "e.created_at>=?", f.Start)
 	add(f.End != 0, "e.created_at<=?", f.End)
-	add(f.UserID != 0, "e.user_id=?", f.UserID)
-	add(f.TokenID != 0, "e.token_id=?", f.TokenID)
+	for _, ids := range []struct {
+		column string
+		list   []int64
+	}{{"e.user_id", f.UserIDs}, {"e.token_id", f.TokenIDs}} {
+		if len(ids.list) > 0 {
+			clause, in := idClause(ids.column, ids.list)
+			q.WriteString(" AND " + clause)
+			args = append(args, in...)
+		}
+	}
 	add(f.ChannelID != 0, "e.channel_id=?", f.ChannelID)
 	add(f.Model != "" && !f.ModelLike, "e.model=?", f.Model)
 	add(f.Model != "" && f.ModelLike, "e.model LIKE ? ESCAPE '!'", f.Model)
 	add(f.Group != "", "e.group_name=?", f.Group)
 	add(f.RequestID != "", "e.request_id=?", f.RequestID)
 	return q.String(), args
+}
+
+func idClause(column string, ids []int64) (string, []any) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return column + " IN (?" + strings.Repeat(",?", len(ids)-1) + ")", args
 }
 
 // ReadLogs returns newest records first and whether more follow. A cursor
