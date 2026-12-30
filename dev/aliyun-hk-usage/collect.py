@@ -45,6 +45,21 @@ SELECT /*+ MAX_EXECUTION_TIME(3000) */ id,name,status,base_url
 FROM newapi.channels ORDER BY id LIMIT %s
 """
 
+# Names of all users, so one can be picked before the first call, and of the
+# tokens that have usage: no key, e-mail or balance.
+# Newest first, because Monitor keeps names it has already seen.
+MAX_NAMES = 5000
+NAMES_SQL = {
+    "users": """
+SELECT /*+ MAX_EXECUTION_TIME(3000) */ u.id,u.username AS name FROM newapi.users AS u
+ORDER BY u.id DESC LIMIT %s
+""",
+    "tokens": """
+SELECT /*+ MAX_EXECUTION_TIME(3000) */ t.id,t.name FROM newapi.tokens AS t
+WHERE EXISTS (SELECT 1 FROM newapi.logs AS l WHERE l.token_id=t.id)
+ORDER BY t.id DESC LIMIT %s
+"""}
+
 
 def required(name):
     value = os.environ.get(name, "")
@@ -105,6 +120,17 @@ class Adapters:
 
     def send_channels(self, body):
         self.post_group([body], "channels")
+
+    def read_names(self):
+        out = {}
+        for kind, sql in NAMES_SQL.items():
+            with self.connection().cursor() as cursor:
+                cursor.execute(sql, (MAX_NAMES,))
+                out[kind] = list(cursor.fetchall())
+        return out
+
+    def send_names(self, body):
+        self.post_group([body], "names")
 
     def post_group(self, bodies, kind="usage"):
         from aliyun.log import LogClient, LogItem, PutLogsRequest
@@ -202,6 +228,8 @@ def main():
                               partition=adapter.partition)
                 if os.environ.get("HK_USAGE_CHANNELS") == "1":
                     report["channels"] = channel_round(state, adapter.read_channels, adapter.send_channels, deadline)
+                if os.environ.get("HK_USAGE_NAMES") == "1":
+                    report["names"] = name_round(state, adapter.read_names, adapter.send_names, deadline)
         print(json.dumps({"mode": args.mode, **report}))
         return 0
     except RunDeadline:
@@ -291,19 +319,52 @@ def channel_list(rows):
 
 
 def channel_round(state, read, send, deadline, *, now=time.time, clock=time.monotonic):
-    """Send the channel list when it changed or an hour passed.
+    """Send the channel list when it changed or an hour passed."""
+    return snapshot_round(state, "channels", lambda: {"channels": channel_list(read())}, send, deadline, now, clock)
 
-    Runs after usage and never fails it: the result is only a word in the
+
+def name_list(rows):
+    out, last = [], 0
+    for row in reversed(rows):
+        if type(row["id"]) is not int or row["id"] <= last:
+            raise StateError("invalid source name")
+        last = row["id"]
+        name = row["name"] or ""
+        if isinstance(name, str) and len(name.encode("utf-8")) <= 2048:
+            out.append({"id": last, "name": name})
+    return out
+
+
+def name_lists(rows):
+    names = {kind: name_list(rows[kind]) for kind in NAMES_SQL}
+    while escaped_size(names) + 512 > CHANNELS_BYTES:
+        longest = max(names, key=lambda kind: escaped_size(names[kind]))
+        names[longest] = names[longest][len(names[longest]) // 10 + 1:]  # drop the oldest
+    return names
+
+
+def escaped_size(value):
+    # Fully escaped is the longest form the receiver can store.
+    text = json.dumps(value)
+    return len(text) + 5 * sum(text.count(c) for c in "&<>")
+
+
+def name_round(state, read, send, deadline, *, now=time.time, clock=time.monotonic):
+    return snapshot_round(state, "names", lambda: name_lists(read()), send, deadline, now, clock)
+
+
+def snapshot_round(state, kind, content, send, deadline, now, clock):
+    """Runs after usage and never fails it: the result is only a word in the
     report, and Monitor shows how old its newest list is.
     """
     if clock() + IO_RESERVE >= deadline:
         return "deferred"
     try:
-        channels = channel_list(read())
+        lists = content()
         at = int(now())
-        digest = hashlib.sha256(json.dumps(channels, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(lists, sort_keys=True).encode()).hexdigest()
         with state.locked():
-            path = state.root / "channels.json"
+            path = state.root / (kind + ".json")
             try:
                 sent = json.loads(state._small(path, 512) or b"{}")
                 fresh = sent.get("digest") == digest and 0 <= at - sent.get("sent_at", 0) < CHANNELS_REPEAT
@@ -311,11 +372,10 @@ def channel_round(state, read, send, deadline, *, now=time.time, clock=time.mono
                 fresh = False  # Only a repeat marker: losing it costs one extra send.
             if fresh:
                 return "unchanged"
-            body = json.dumps({"schema_version": 1, "record_kind": "channels", "site_id": SITE,
-                               "captured_at": at, "channels": channels}, ensure_ascii=False, separators=(",", ":"))
-            # Fully escaped is the longest form the receiver can store.
-            if len(json.dumps(channels)) + 512 > CHANNELS_BYTES or len(body.encode("utf-8")) > CHANNELS_BYTES:
-                raise StateError("channel list exceeds receiver contract")
+            body = json.dumps({"schema_version": 1, "record_kind": kind, "site_id": SITE,
+                               "captured_at": at, **lists}, ensure_ascii=False, separators=(",", ":"))
+            if escaped_size(lists) + 512 > CHANNELS_BYTES:
+                raise StateError("list exceeds receiver contract")
             send(body)
             state._atomic(path, json.dumps({"digest": digest, "sent_at": at}).encode() + b"\n")
         return "sent"

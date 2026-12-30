@@ -123,6 +123,12 @@ The reader needs `SELECT (id,name,status,base_url)` on `newapi.channels`. Switch
 this on only after the AWS receiver that knows the `channels` kind is deployed:
 an older receiver stops at the record, usage included.
 
+With `HK_USAGE_NAMES=1` (off by default) it likewise sends one record of kind
+`names`: ID and name of every user, and of the tokens that appear in `logs`. The reader
+needs `SELECT (id,username)` on `newapi.users` and `SELECT (id,name)` on
+`newapi.tokens`; never grant the token key, passwords or e-mail. The same
+receiver-first order applies.
+
 ## Uninstalled service candidates
 
 `deploy/` contains reviewed candidates, not an installer. The service retains the

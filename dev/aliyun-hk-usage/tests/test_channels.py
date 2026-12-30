@@ -72,5 +72,48 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual([c.strip() for c in columns.split(",")], ["id", "name", "status", "base_url"])
 
 
+class NameTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="hk-names-")
+        self.addCleanup(folder.cleanup)
+        self.state, self.sent, self.at = Files(folder.name, "b"), [], 10000
+        self.rows = {"users": [{"id": 6, "name": "b<c"}, {"id": 4, "name": "用户"}], "tokens": [{"id": 8, "name": None}]}
+
+    def round(self, send=None):
+        return collect.name_round(self.state, lambda: self.rows, send or self.sent.append, 45,
+                                  now=lambda: self.at, clock=lambda: 0)
+
+    def test_sends_ids_and_names_once_until_changed(self):
+        self.assertEqual(self.round(), "sent")
+        self.assertEqual(json.loads(self.sent[0]), {
+            "schema_version": 1, "record_kind": "names", "site_id": "aliyun-hk", "captured_at": 10000,
+            "users": [{"id": 4, "name": "用户"}, {"id": 6, "name": "b<c"}], "tokens": [{"id": 8, "name": ""}]})
+        self.assertEqual(self.round(), "unchanged")
+        self.rows["users"][0]["name"] = "renamed"
+        self.assertEqual(self.round(), "sent")
+        self.assertTrue((self.state.root / "names.json").exists())
+        self.assertFalse((self.state.root / "channels.json").exists())
+
+    def test_failure_is_reported_without_raising(self):
+        def broken(_body):
+            raise OSError("host=private")
+        self.assertEqual(self.round(broken), "failed:OSError")
+        self.rows["users"].reverse()
+        self.assertEqual(self.round(), "failed:StateError")
+
+    def test_oversized_lists_drop_the_oldest_names(self):
+        self.rows["tokens"] = [{"id": i, "name": "&" * 60} for i in range(5000, 0, -1)]
+        self.assertEqual(self.round(), "sent")
+        sent = json.loads(self.sent[0])
+        self.assertEqual(sent["tokens"][-1]["id"], 5000)
+        self.assertEqual(len(sent["users"]), 2)
+        escaped = self.sent[0].replace("&", "\\u0026").replace("<", "\\u003c")
+        self.assertLessEqual(len(escaped.encode()), collect.CHANNELS_BYTES)
+
+    def test_queries_read_only_id_and_name(self):
+        columns = [sql.split("*/")[1].split("FROM")[0].strip() for sql in collect.NAMES_SQL.values()]
+        self.assertEqual(columns, ["u.id,u.username AS name", "t.id,t.name"])
+
+
 if __name__ == "__main__":
     unittest.main()
