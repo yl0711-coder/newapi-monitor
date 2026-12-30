@@ -110,6 +110,19 @@ uses the separate explicit job tool below. `--from-time` on sync/adopt is reject
 were backfill. Deployment, service configuration, recovery and activation require the
 separate operational acceptance and approval.
 
+## Channel list
+
+With `HK_USAGE_CHANNELS=1` (off by default), `sync` also reads `id`, `name`,
+`status` and `base_url` of every channel after the usage round. Only the host
+name of `base_url` is sent; the key column is neither read nor granted. The list
+is one record of kind `channels`, sent when it changed and otherwise about once
+an hour. `channels.json` in the state directory only avoids repeats and may be
+lost. A failure is reported as `failed:<type>` and never fails or delays usage.
+
+The reader needs `SELECT (id,name,status,base_url)` on `newapi.channels`. Switch
+this on only after the AWS receiver that knows the `channels` kind is deployed:
+an older receiver stops at the record, usage included.
+
 ## Uninstalled service candidates
 
 `deploy/` contains reviewed candidates, not an installer. The service retains the

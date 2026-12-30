@@ -11,9 +11,10 @@ import signal
 import ssl
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 
-from resume import Files, RunDeadline, RUN_SECONDS, StateError, sync
+from resume import Files, IO_RESERVE, RunDeadline, RUN_SECONDS, StateError, sync
 
 SITE = "aliyun-hk"
 LOGSTORE = "hk-usage"
@@ -32,6 +33,16 @@ FROM newapi.logs AS l LEFT JOIN newapi.channels AS c ON c.id=l.channel_id
 WHERE l.created_at >= %s AND l.created_at < %s AND l.type IN (2,6)
   AND (l.created_at > %s OR (l.created_at = %s AND l.id > %s))
 ORDER BY l.created_at,l.id LIMIT %s
+"""
+
+# The whole channel list, never the key or any other column. base_url is only
+# reduced to its host name here and does not leave this process.
+MAX_CHANNELS = 1000
+CHANNELS_BYTES = 256 * 1024
+CHANNELS_REPEAT = 3300  # Resend an unchanged list hourly, as proof it is current.
+CHANNELS_SQL = """
+SELECT /*+ MAX_EXECUTION_TIME(3000) */ id,name,status,base_url
+FROM newapi.channels ORDER BY id LIMIT %s
 """
 
 
@@ -87,7 +98,15 @@ class Adapters:
             # unexpected return types must still fail transport validation.
             return list(rows) if isinstance(rows, tuple) else rows
 
-    def post_group(self, bodies):
+    def read_channels(self):
+        with self.connection().cursor() as cursor:
+            cursor.execute(CHANNELS_SQL, (MAX_CHANNELS + 1,))
+            return list(cursor.fetchall())
+
+    def send_channels(self, body):
+        self.post_group([body], "channels")
+
+    def post_group(self, bodies, kind="usage"):
         from aliyun.log import LogClient, LogItem, PutLogsRequest
         if self.client is None:
             credentials = role_credentials(self.cfg)
@@ -102,7 +121,7 @@ class Adapters:
         for body in bodies:
             item = LogItem()
             item.set_time(arrived)
-            item.set_contents([("record_kind", "usage"), ("usage_json", body)])
+            item.set_contents([("record_kind", kind), ("usage_json", body)])
             items.append(item)
         request = PutLogsRequest(self.cfg["project"], LOGSTORE, "hk-usage", SITE, items)
         return self.client.put_logs(request).get_request_id()
@@ -181,6 +200,8 @@ def main():
                 adapter = Adapters(cfg)
                 report = sync(state, adapter.read_page, adapter.send_page, deadline=deadline,
                               partition=adapter.partition)
+                if os.environ.get("HK_USAGE_CHANNELS") == "1":
+                    report["channels"] = channel_round(state, adapter.read_channels, adapter.send_channels, deadline)
         print(json.dumps({"mode": args.mode, **report}))
         return 0
     except RunDeadline:
@@ -236,6 +257,70 @@ def event(row):
             "quota": row["quota"], "prompt_tokens": row["prompt_tokens"],
             "completion_tokens": row["completion_tokens"],
             "cache_read_tokens": number(row["cache_read"]), "cache_write_tokens": write}
+
+
+def channel_host(raw):
+    """Host name only: no scheme, port, path, query or user information."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif "://" not in raw:
+        raw = "https://" + raw
+    try:
+        host = (urllib.parse.urlsplit(raw).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+    return host if re.fullmatch(r"[a-z0-9._:-]{1,253}", host) else ""
+
+
+def channel_list(rows):
+    # An empty or cut-off list would mark live channels as deleted downstream.
+    if not 0 < len(rows) <= MAX_CHANNELS:
+        raise StateError("unexpected channel list size")
+    out, last = [], 0
+    for row in rows:
+        name = row["name"] or ""
+        if (type(row["id"]) is not int or row["id"] <= last or type(row["status"]) is not int
+                or not 0 <= row["status"] <= 99 or not isinstance(name, str) or len(name.encode("utf-8")) > 2048):
+            raise StateError("invalid source channel")
+        last = row["id"]
+        out.append({"id": last, "name": name, "status": row["status"], "host": channel_host(row["base_url"])})
+    return out
+
+
+def channel_round(state, read, send, deadline, *, now=time.time, clock=time.monotonic):
+    """Send the channel list when it changed or an hour passed.
+
+    Runs after usage and never fails it: the result is only a word in the
+    report, and Monitor shows how old its newest list is.
+    """
+    if clock() + IO_RESERVE >= deadline:
+        return "deferred"
+    try:
+        channels = channel_list(read())
+        at = int(now())
+        digest = hashlib.sha256(json.dumps(channels, sort_keys=True).encode()).hexdigest()
+        with state.locked():
+            path = state.root / "channels.json"
+            try:
+                sent = json.loads(state._small(path, 512) or b"{}")
+                fresh = sent.get("digest") == digest and 0 <= at - sent.get("sent_at", 0) < CHANNELS_REPEAT
+            except (ValueError, AttributeError, TypeError):
+                fresh = False  # Only a repeat marker: losing it costs one extra send.
+            if fresh:
+                return "unchanged"
+            body = json.dumps({"schema_version": 1, "record_kind": "channels", "site_id": SITE,
+                               "captured_at": at, "channels": channels}, ensure_ascii=False, separators=(",", ":"))
+            # Fully escaped is the longest form the receiver can store.
+            if len(json.dumps(channels)) + 512 > CHANNELS_BYTES or len(body.encode("utf-8")) > CHANNELS_BYTES:
+                raise StateError("channel list exceeds receiver contract")
+            send(body)
+            state._atomic(path, json.dumps({"digest": digest, "sent_at": at}).encode() + b"\n")
+        return "sent"
+    except Exception as error:
+        return "failed:" + type(error).__name__
 
 
 def encoded_event(row):
