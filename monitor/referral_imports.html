@@ -1,0 +1,5 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>对账导入 · Monitor</title><link rel="stylesheet" href="/referral/admin.css"><script src="/referral/imports.js" defer></script></head>
+<body class="referral-admin-page"><header><a href="/referral">← 代理商管理</a><h1>对账导入</h1><p>仅显示为当前人员批准的对账来源和月份。导入完成不代表客户已关联、允许对外展示或可以结算；来源身份、版本及授权须先核对。</p></header>
+<p id="import-state" role="status">正在读取获准来源…</p><main><form id="import-form"><label>来源月份<select id="import-source" required disabled></select></label><label>操作原因<input id="import-reason" required maxlength="500" autocomplete="off"></label><button id="import-submit" hidden disabled>提交导入</button></form>
+<section id="import-job" hidden><h2>任务进度</h2><p id="import-job-state"></p><button id="import-refresh" type="button">刷新进度</button><p>刷新只查状态，不重新导入。进程重启后若任务未完成，需重新登录并在相同来源下重新发起，经授权核对后继续；待核查的任务不自动重跑。</p></section></main></body></html>

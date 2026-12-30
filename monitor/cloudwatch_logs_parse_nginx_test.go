@@ -106,7 +106,7 @@ func TestCloudWatchNewAPIRealProductionLineOrdering(t *testing.T) {
 		// ★ GIN 行第二段是固定标签 relay，Request ID 在第三段 ★
 		// 2026-09-15 端到端实测：原实现把 relay 当成 Request ID，整行判为解析失败，
 		// 同一请求的两条日志里丢了一条，页面显示成"有事件但格式无法识别"。
-		{`[GIN] 2026/09/14 - 13:55:20 | relay | 202609140555209510180168268d9d6qt5ZSRym | 503 | 5.861246ms | 14.103.173.216 | POST /v1/responses`, "request_completed", ""},
+		{`[GIN] 2026/09/14 - 13:55:20 | relay | 202609140555209510180168268d9d6qt5ZSRym | 503 | 5.861246ms | 198.51.100.216 | POST /v1/responses`, "request_completed", ""},
 		{`[INFO] 2026/09/15 - 09:54:07 | rid | record consume log: userId=102, params={}`, "billing_recorded", ""},
 		// 流读取故障保持 unknown：与既有 logchain_fault.go 一致，不猜责任方。
 		{`[ERR] 2026/09/14 - 13:55:13 | rid | scanner error: http2: response body closed`, "stream_error", "unknown"},
@@ -126,7 +126,7 @@ func TestCloudWatchNewAPIRealProductionLineOrdering(t *testing.T) {
 	// 无法归到一起，页面上会显示成两个不相关的证据。
 	const realRID = "202609140555209510180168268d9d6qt5ZSRym"
 	errLine := `[ERR] 2026/09/14 - 13:55:20 | ` + realRID + ` | user 102 | No available channel for model gpt-5.6-luna under group codex-0.7x`
-	ginLine := `[GIN] 2026/09/14 - 13:55:20 | relay | ` + realRID + ` | 503 | 5.861246ms | 14.103.173.216 | POST /v1/responses`
+	ginLine := `[GIN] 2026/09/14 - 13:55:20 | relay | ` + realRID + ` | 503 | 5.861246ms | 198.51.100.216 | POST /v1/responses`
 	errEv, err := parser.parse(cloudWatchEvidenceInput{Source: cwSourceWorkerNewAPI, TimestampMS: 1789365320000, Message: errLine})
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +140,7 @@ func TestCloudWatchNewAPIRealProductionLineOrdering(t *testing.T) {
 		t.Fatalf("同一请求两种日志形态的 HMAC 不一致: err=%s gin=%s want=%s", errEv.OneAPIIDHMAC, ginEv.OneAPIIDHMAC, want)
 	}
 	// relay、状态码、IP 不得被当成标识或业务字段带出。
-	assertCloudWatchEvidenceOmits(t, ginEv, realRID, "relay", "14.103.173.216", "5.861246ms")
+	assertCloudWatchEvidenceOmits(t, ginEv, realRID, "relay", "198.51.100.216", "5.861246ms")
 	if ginEv.UserID != nil {
 		t.Fatalf("GIN 行没有 user 段，不得凭空给出 user_id: %+v", ginEv.UserID)
 	}

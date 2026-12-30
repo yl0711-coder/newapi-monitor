@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -16,6 +17,7 @@ import (
 func TestFinancePairingSealedSourceInventory(t *testing.T) {
 	path := os.Getenv("MONITOR_FINANCE_GAP_AUDIT_DB")
 	reportPath := os.Getenv("MONITOR_FINANCE_PAIRING_AUDIT_REPORT")
+	wantBilled, wantRequests := os.Getenv("MONITOR_FINANCE_PAIRING_AUDIT_BILLED"), os.Getenv("MONITOR_FINANCE_PAIRING_AUDIT_REQUESTS")
 	if path == "" || reportPath == "" {
 		t.Skip("requires explicit sealed local database and accepted report")
 	}
@@ -118,7 +120,7 @@ func TestFinancePairingSealedSourceInventory(t *testing.T) {
 		}
 		results = append(results, entry)
 	}
-	if billed != 20_963_642_434 || requests != 190721 || !reflect.DeepEqual(counts, map[string]int{"configured_unique": 13, "configured_partial": 1, "configured_ambiguous": 1, "no_configured_match": 9}) {
+	if strconv.FormatInt(billed, 10) != wantBilled || strconv.FormatInt(requests, 10) != wantRequests || !reflect.DeepEqual(counts, map[string]int{"configured_unique": 13, "configured_partial": 1, "configured_ambiguous": 1, "no_configured_match": 9}) {
 		t.Fatal("control totals changed", billed, requests, counts)
 	}
 	var bindings int64

@@ -15,9 +15,11 @@ import secrets
 import subprocess
 import tempfile
 
-from ecs_acceptance_template import template
+from ecs_acceptance_template import OPERATOR, template
 
-ACCOUNT = "842806122225"
+# Real account and operator come from the environment. The placeholders never match
+# a real caller, so identity() refuses to run until both are set.
+ACCOUNT = os.environ.get("ECS_ACCEPTANCE_ACCOUNT", "123456789012")
 REGION = "us-west-2"
 SERVICE = "synthetic-collector-test"
 AWS = "/opt/homebrew/bin/aws"
@@ -33,7 +35,7 @@ def aws_env():
     login = subprocess.run([AWS, "configure", "export-credentials", "--profile", "default", "--format", "process"],
                            capture_output=True, text=True, env=env, timeout=30)
     if login.returncode:
-        raise RuntimeError("default console login unavailable; renew yanglei session")
+        raise RuntimeError("default console login unavailable; renew the operator session")
     credentials = json.loads(login.stdout)
     env.update({"AWS_ACCESS_KEY_ID": credentials["AccessKeyId"], "AWS_SECRET_ACCESS_KEY": credentials["SecretAccessKey"],
                 "AWS_SESSION_TOKEN": credentials["SessionToken"]})
@@ -59,8 +61,8 @@ def write(path, value):
 
 def identity():
     who = aws("sts", "get-caller-identity")
-    if who["Account"] != ACCOUNT or who["Arn"] != f"arn:aws:iam::{ACCOUNT}:user/yanglei":
-        raise RuntimeError("explicitly authorized yanglei identity required")
+    if who["Account"] != ACCOUNT or who["Arn"] != f"arn:aws:iam::{ACCOUNT}:user/{OPERATOR}":
+        raise RuntimeError("authorized operator identity required; set ECS_ACCEPTANCE_ACCOUNT and ECS_ACCEPTANCE_OPERATOR")
 
 
 def baseline():

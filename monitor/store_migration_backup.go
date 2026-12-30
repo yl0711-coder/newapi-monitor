@@ -683,9 +683,10 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 	snapshotDir := filepath.Join(dir, reference.SnapshotDir)
 	sources := preMigrationSources(mainPath, factsPath)
 	var manifest preMigrationSnapshotManifest
+	var offloaded bool
 	err = timer.snapshotOperation(ctx, "pinned_snapshot_verification", "pair", func() error {
 		var err error
-		manifest, _, err = loadPreMigrationSnapshot(ctx, snapshotDir, reference.ManifestSHA256)
+		manifest, offloaded, err = loadStartupPinnedSnapshot(ctx, snapshotDir, reference.ManifestSHA256)
 		return err
 	})
 	if err != nil {
@@ -697,14 +698,14 @@ func reusePreMigrationPlanSnapshotWithWindow(ctx context.Context, dir, mainPath,
 	// A pinned snapshot whose deferred logical check never completed (for
 	// example a restart within minutes of a release) is re-queued in the
 	// background; the pinned digest above already proved its bytes.
-	if manifest.IntegrityVerification == snapshotIntegrityDeferred &&
+	if !offloaded && manifest.IntegrityVerification == snapshotIntegrityDeferred &&
 		!snapshotVerificationPassed(dir, reference.SnapshotDir) {
 		result.pendingVerify = snapshotDir
 	}
 	manifestStores := make(map[string]preMigrationSnapshotStore, len(manifest.Stores))
 	for _, store := range manifest.Stores {
 		manifestStores[store.Role] = store
-		if store.Present {
+		if store.Present && !offloaded {
 			releaseStartupSQLiteCache(ctx, filepath.Join(snapshotDir, store.SnapshotFile), timer, store.Role)
 		}
 	}
@@ -1214,14 +1215,14 @@ func loadPinnedPreMigrationSnapshotControl(ctx context.Context, snapshotDir, man
 	if len(manifestHash) != sha256.Size*2 {
 		return preMigrationSnapshotManifest{}, "", errors.New("固定快照 manifest hash 无效")
 	}
-	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, manifestHash, false)
+	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, manifestHash, snapshotFilesSized)
 }
 
 func verifyPreMigrationSnapshot(ctx context.Context, snapshotDir, pinnedManifestHash string) (preMigrationSnapshotManifest, string, error) {
-	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, pinnedManifestHash, true)
+	return verifyPreMigrationSnapshotMode(ctx, snapshotDir, pinnedManifestHash, snapshotFilesVerified)
 }
 
-func verifyPreMigrationSnapshotMode(ctx context.Context, snapshotDir, pinnedManifestHash string, verifyFiles bool) (preMigrationSnapshotManifest, string, error) {
+func verifyPreMigrationSnapshotMode(ctx context.Context, snapshotDir, pinnedManifestHash string, files snapshotFileCheck) (preMigrationSnapshotManifest, string, error) {
 	if err := ctx.Err(); err != nil {
 		return preMigrationSnapshotManifest{}, "", err
 	}
@@ -1287,14 +1288,17 @@ func verifyPreMigrationSnapshotMode(ctx context.Context, snapshotDir, pinnedMani
 		if store.SizeBytes <= 0 || len(store.FileSHA256) != sha256.Size*2 || len(store.SchemaSHA256) != sha256.Size*2 || store.TableRows == nil {
 			return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s store manifest 校验字段不完整", store.Role)
 		}
+		if files == snapshotFilesOffloaded {
+			continue
+		}
 		path := filepath.Join(snapshotDir, store.SnapshotFile)
 		if store.Encoding != "" {
-			if err := verifyCompressedMigrationSnapshot(ctx, path, store, verifyFiles, pinnedManifestHash != ""); err != nil {
+			if err := verifyCompressedMigrationSnapshot(ctx, path, store, files == snapshotFilesVerified, pinnedManifestHash != ""); err != nil {
 				return preMigrationSnapshotManifest{}, "", err
 			}
 			continue
 		}
-		if verifyFiles {
+		if files == snapshotFilesVerified {
 			if err := verifyPreMigrationSnapshotMember(ctx, path, store, pinnedManifestHash != ""); err != nil {
 				return preMigrationSnapshotManifest{}, "", fmt.Errorf("%s 快照验证失败: %w", store.Role, err)
 			}
@@ -1442,7 +1446,7 @@ func RestorePreMigrationSnapshot(parent context.Context, snapshotDir, targetDir 
 	parent = storeOperationContext(parent, "offline_restore")
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
-	manifest, manifestHash, err := verifyPreMigrationSnapshotMode(ctx, snapshotDir, "", false)
+	manifest, manifestHash, err := verifyPreMigrationSnapshotMode(ctx, snapshotDir, "", snapshotFilesSized)
 	if err != nil {
 		return err
 	}

@@ -29,29 +29,35 @@ func clearUsageResumeTx(tx *gorm.DB, domain string) error {
 }
 
 func (m *Monitor) resumeUsageReview(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, s *UsageReviewSegment, now int64, pacer *upstreamUsageRequestPacer) error {
-	const step = int64(newAPIBackfillAdaptiveSegment / time.Second)
+	const maxStep = int64(newAPIBackfillAdaptiveSegment / time.Second)
 	end := s.HourFrom + 3600
-	if s.HourFrom%3600 != 0 || s.Next < s.HourFrom || s.Next > end || (s.Next-s.HourFrom)%step != 0 {
+	if s.HourFrom%3600 != 0 || s.Next < s.HourFrom || s.Next > end {
 		return fmt.Errorf("上游复核断点无效")
 	}
-	for s.Next < end {
-		part, err := m.syncNewAPIUsage(ctx, row, cred, s.Next, s.Next+step, pacer)
+	for step := maxStep; s.Next < end; {
+		to := min(end, s.Next+step)
+		part, err := m.readUsageReviewStep(ctx, row, cred, s.Next, to, pacer)
+		if newAPIUsageWindowTooDense(err) && to-s.Next > 1 {
+			// Save shorter steps, so a very dense span still advances each round.
+			step = (to - s.Next) / 2
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		for _, h := range part.Hours {
-			if h.HourTs != s.HourFrom {
-				return fmt.Errorf("上游复核子窗口越界")
-			}
-			s.Requests += h.Requests
-			s.Tokens += h.Tokens
-			s.Quota += h.Quota
-		}
-		s.Next += step
-		if err := m.queuedWriteStore().WithContext(ctx).Save(s).Error; err != nil {
-			s.Next -= step
+		next := *s
+		next.Next = to
+		next.Requests += part.Requests
+		next.Tokens += part.Tokens
+		next.Quota += part.Quota
+		if err := m.queuedWriteStore().WithContext(ctx).Save(&next).Error; err != nil {
 			return err
 		}
+		*s = next
+		step = min(maxStep, step*2)
+	}
+	if err := m.verifyReviewedHourQuota(ctx, row, cred, s, pacer); err != nil {
+		return err
 	}
 	unit := row.BalanceUnit
 	if unit <= 0 {
@@ -135,8 +141,10 @@ func (m *Monitor) reviewNewAPIOverlap(ctx context.Context, row ChannelUpstreamAc
 }
 
 // A regular whole-hour page attempt remains the default. Only a closed hour
-// that exhausted both the page and split strategies creates this marker.
-func (m *Monitor) resumeSlowForwardHour(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, hour, now int64, pacer *upstreamUsageRequestPacer) (bool, bool, error) {
+// that exhausted both the page and split strategies, or reached the source's
+// row cap, creates this marker. published means that this round already
+// published an earlier hour, so running out of budget here is still progress.
+func (m *Monitor) resumeSlowForwardHour(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, hour, now int64, published bool, pacer *upstreamUsageRequestPacer) (bool, bool, error) {
 	var part UsageReviewSegment
 	if err := m.storeDB.WithContext(ctx).Where("domain = ? AND hour_from = ?", row.Domain, hour).Limit(1).Find(&part).Error; err != nil {
 		return false, false, err
@@ -146,7 +154,7 @@ func (m *Monitor) resumeSlowForwardHour(ctx context.Context, row ChannelUpstream
 	}
 	start := part.Next
 	err := m.resumeUsageReview(ctx, row, cred, &part, now, pacer)
-	if err != nil && part.Next > start && (upstreamUsageRunBudgetWasExhausted(err) || errors.Is(err, context.DeadlineExceeded) || isUpstreamLocalQueueTimeout(err)) {
+	if err != nil && (published || part.Next > start) && (upstreamUsageRunBudgetWasExhausted(err) || errors.Is(err, context.DeadlineExceeded) || isUpstreamLocalQueueTimeout(err)) {
 		return true, true, nil
 	}
 	return true, false, err

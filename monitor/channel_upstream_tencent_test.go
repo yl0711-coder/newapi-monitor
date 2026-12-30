@@ -443,7 +443,7 @@ func TestTencentSyncPlan(t *testing.T) {
 	for cursor, want := range map[int64]int64{day(10, 15): day(11, 1), day(11, 1): day(12, 1), day(12, 1): today} {
 		row.UsageBackfillCursor = cursor
 		plan := planUpstreamUsageSync(row, now, 90)
-		if plan.tailFrom != today-2*86400 || plan.tailTo != now || plan.backfillFrom != cursor || plan.backfillTo != want {
+		if plan.tailFrom != day(12, 1) || plan.tailTo != now || plan.backfillFrom != cursor || plan.backfillTo != want {
 			t.Errorf("cursor %d: %+v", cursor, plan)
 		}
 	}
@@ -478,6 +478,67 @@ func TestTencentSyncPlan(t *testing.T) {
 	resumed := planUpstreamUsageSync(row, today+8*3600, 90)
 	if resumed.backfillFrom != plan.backfillTo || resumed.backfillTo != today {
 		t.Errorf("history would not resume the previous day: %+v", resumed)
+	}
+}
+
+func TestTencentTailCoversTheBillMonth(t *testing.T) {
+	at := func(month time.Month, d int) int64 { return time.Date(2026, month, d, 0, 0, 0, 0, cstLocation).Unix() }
+	for today, want := range map[int64]int64{at(12, 30): at(12, 1), at(12, 3): at(12, 1), at(12, 2): at(11, 1), at(12, 1): at(11, 1)} {
+		if got := tencentTailFrom(today); got != want {
+			t.Errorf("today %d: tail from %d, want %d", today, got, want)
+		}
+	}
+}
+
+// adjusted returns the two rows Tencent adds when it reprices one row.
+func adjusted(old tencentBillItem, cost string) (reversal, reissue tencentBillItem) {
+	part := old.Components[0]
+	reversal, reissue = old, old
+	reversal.ID, reversal.PayModeName, reversal.ActionType = old.ID+"-reversal", "按量计费", "调账补偿"
+	reversal.Components = []tencentBillComponent{{RealCost: "-" + part.RealCost, UsedAmount: "-" + part.UsedAmount, UsedAmountUnit: part.UsedAmountUnit}}
+	reissue.ID, reissue.PayModeName, reissue.ActionType = old.ID+"-reissue", "按量计费", "调账扣费"
+	reissue.Components = []tencentBillComponent{{RealCost: cost, UsedAmount: part.UsedAmount, UsedAmountUnit: part.UsedAmountUnit}}
+	return reversal, reissue
+}
+
+func TestTencentAdjustmentReplacesTheOldPrice(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, cstLocation)
+	from := time.Date(2026, 11, 18, 5, 0, 0, 0, cstLocation).Unix()
+	minute, hour := tencentMinuteRow("m", "2026-11-18 05:59:00", "7", "3"), tencentRow("h", "2026-11-18 06:00:00", "5", "2")
+	untouched := tencentMinuteRow("n", "2026-11-18 05:10:00", "1", "1")
+	mr, mi := adjusted(minute, "2.03")
+	hr, hi := adjusted(hour, "4")
+	positiveUsage := mr
+	positiveUsage.Components = []tencentBillComponent{{RealCost: "-7", UsedAmount: "3", UsedAmountUnit: "1000token"}}
+	run := func(items ...tencentBillItem) (upstreamUsageResult, error) {
+		_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{"2026-11": items})
+		return fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, from, from+7200, nil)
+	}
+	for name, items := range map[string][]tencentBillItem{
+		"originals first":         {minute, untouched, hour, mr, mi, hr, hi},
+		"adjustments first":       {hi, mi, hr, mr, hour, untouched, minute},
+		"reversal without a sign": {minute, untouched, hour, positiveUsage, mi, hr, hi},
+	} {
+		got, err := run(items...)
+		if err != nil || len(got.Hours) != 2 || got.Hours[0].CostUSD != 3.03 || got.Hours[0].Tokens != 4000 || got.Hours[1].CostUSD != 4 || got.Hours[1].Tokens != 2000 {
+			t.Errorf("%s: %+v err=%v", name, got.Hours, err)
+		}
+	}
+	wrongSign, prepaid, unaligned := mr, mi, mi
+	wrongSign.Components = []tencentBillComponent{{RealCost: "7", UsedAmount: "-3", UsedAmountUnit: "1000token"}}
+	prepaid.PayModeName = "包年包月"
+	unaligned.FeeBeginTime = "2026-11-18 05:59:01"
+	for name, items := range map[string][]tencentBillItem{
+		"only the reversal":  {minute, hour, mr},
+		"only the reissue":   {minute, hour, mi},
+		"missing original":   {hour, mr, mi},
+		"reversal is a cost": {minute, hour, wrongSign, mi},
+		"other pay mode":     {minute, hour, mr, prepaid},
+		"unaligned time":     {minute, hour, mr, unaligned},
+	} {
+		if got, err := run(items...); err == nil || got.Hours != nil || got.DataUntil != 0 {
+			t.Errorf("%s published: %+v err=%v", name, got.Hours, err)
+		}
 	}
 }
 

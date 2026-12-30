@@ -6,7 +6,7 @@
 #
 # 默认模式（采集并读取已经原子发布的本地快照）：
 #   MONITOR_ACCEPTANCE_IMAGE=newapi-monitor:local-acceptance \
-#   docker compose --env-file /Users/yl/.config/newapi-monitor/local-acceptance.env \
+#   docker compose --env-file $HOME/.config/newapi-monitor/local-acceptance.env \
 #     -f docker-compose.local-acceptance.yml \
 #     -f docker-compose.local-facts-acceptance.yml \
 #     up -d --force-recreate local-newapi-mysql redis monitor

@@ -18,7 +18,7 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 	if _, err := m.prodDB.Exec("CREATE TABLE channels (id INTEGER PRIMARY KEY,name TEXT,type INTEGER,status INTEGER,`group` TEXT,models TEXT,base_url TEXT)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.prodDB.Exec("INSERT INTO channels (id,name,type,status,`group`,models,base_url) VALUES (250,'rkshadow-claude',60,1,'claude','claude-opus','http://148.163.65.162')"); err != nil {
+	if _, err := m.prodDB.Exec("INSERT INTO channels (id,name,type,status,`group`,models,base_url) VALUES (250,'rkshadow-claude',60,1,'claude','claude-opus','http://198.51.100.162')"); err != nil {
 		t.Fatal(err)
 	}
 	m.refreshChannels()
@@ -30,7 +30,7 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 		}
 		return s
 	}
-	if got := snap(); got.BaseDomain != "148.163.65.162" {
+	if got := snap(); got.BaseDomain != "198.51.100.162" {
 		t.Fatalf("unaliased domain=%q", got.BaseDomain)
 	}
 	router := gin.New()
@@ -39,7 +39,7 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 		w := upstreamRouteRequest(t, m, router, roleRoot, http.MethodPost, "/channels/domain-alias", channelDomainAliasInput{Alias: alias, Domain: domain})
 		return w.Code, w.Body.String()
 	}
-	if code, body := post("148.163.65.162", "rkshadow.com"); code == http.StatusOK || !strings.Contains(body, "尚未配置上游账户") {
+	if code, body := post("198.51.100.162", "rkshadow.com"); code == http.StatusOK || !strings.Contains(body, "尚未配置上游账户") {
 		t.Fatalf("target without an upstream account must be refused: %d %s", code, body)
 	}
 	if err := m.storeDB.Create(&ChannelUpstreamAccount{Domain: "rkshadow.com", Provider: upstreamProviderSub2API, BaseURL: "https://sub.rkshadow.com", Enabled: true}).Error; err != nil {
@@ -58,14 +58,14 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 	if code, body := post("unknown.example", "rkshadow.com"); code == http.StatusOK || !strings.Contains(body, "不是当前任何渠道") {
 		t.Fatalf("an address no channel uses must be refused: %d %s", code, body)
 	}
-	if code, body := post("148.163.65.162", "rkshadow.com"); code != http.StatusOK {
+	if code, body := post("198.51.100.162", "rkshadow.com"); code != http.StatusOK {
 		t.Fatalf("alias refused: %d %s", code, body)
 	}
 	if code, body := post("rkshadow.com", "other.example"); code == http.StatusOK {
 		t.Fatalf("chained alias must be refused: %d %s", code, body)
 	}
 	m.refreshChannels()
-	if got := snap(); got.BaseDomain != "rkshadow.com" || got.BaseHost != "148.163.65.162" {
+	if got := snap(); got.BaseDomain != "rkshadow.com" || got.BaseHost != "198.51.100.162" {
 		t.Fatalf("aliased channel=%+v", got)
 	}
 	report, err := m.buildChannelManagementReport(context.Background(), stabilityScope{FromTs: hour, ToTs: hour + 3600}, hour+7200, false)
@@ -74,21 +74,21 @@ func TestChannelDomainAliasAttributesOriginIPChannel(t *testing.T) {
 	}
 	found := false
 	for _, d := range report.Domains {
-		if d.Domain == "rkshadow.com" && len(d.Aliases) == 1 && d.Aliases[0] == "148.163.65.162" {
+		if d.Domain == "rkshadow.com" && len(d.Aliases) == 1 && d.Aliases[0] == "198.51.100.162" {
 			found = true
 		}
-		if d.Domain == "148.163.65.162" {
+		if d.Domain == "198.51.100.162" {
 			t.Fatal("aliased address must not remain a separate supplier")
 		}
 	}
 	if !found {
 		t.Fatalf("target domain must list its alias: %+v", report.Domains)
 	}
-	if code, body := post("148.163.65.162", ""); code != http.StatusOK {
+	if code, body := post("198.51.100.162", ""); code != http.StatusOK {
 		t.Fatalf("remove alias: %d %s", code, body)
 	}
 	m.refreshChannels()
-	if got := snap(); got.BaseDomain != "148.163.65.162" {
+	if got := snap(); got.BaseDomain != "198.51.100.162" {
 		t.Fatalf("removed alias must restore the raw address: %q", got.BaseDomain)
 	}
 }

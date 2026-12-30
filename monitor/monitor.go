@@ -40,6 +40,7 @@ const minSample = 20
 // Monitor 是一个监控实例:持有配置、生产库只读连接、本地采样库与采样心跳。
 // 用 New 创建,Start 启动后台采样,RegisterRoutes 挂载页面与接口。零包级全局,可多实例、易测。
 type Monitor struct {
+	referralAuth          *referralAuth
 	tokenMeterLifecycle   tokenMeterLifecycle
 	ecsLogPolicies        []ECSLogPolicy
 	ecsLogOwnershipActive atomic.Bool
@@ -914,6 +915,8 @@ func (m *Monitor) Start(ctx context.Context) {
 			m.goSupervised(ctx, "ecs_archive_recovery", m.startECSArchiveRecovery)
 		}
 	}
+	// 香港站用量只读 S3 归档、写独立 SQLite；未配置时不启动。
+	m.startHKUsageImport(ctx)
 	m.startSourceSupervisor(ctx)
 }
 

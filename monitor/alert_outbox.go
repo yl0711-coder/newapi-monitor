@@ -81,6 +81,7 @@ func (m *Monitor) startAlertOutbox(ctx context.Context) {
 		}
 	})
 	m.goSupervised(ctx, "sampler_watchdog", m.runSamplerWatchdog)
+	m.goSupervised(ctx, "storage_watchdog", m.runStorageWatchdog)
 }
 
 // enqueueAlert hands a message to the delivery goroutine. A full queue (SMTP

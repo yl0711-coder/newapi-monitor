@@ -172,7 +172,12 @@ func sqlAuditReplicaIdentity(ctx context.Context, db *sql.DB) error {
 }
 
 func openSQLAuditReplica() (*sql.DB, error) {
-	env, err := os.ReadFile("/Users/yl/.config/newapi-monitor/local-acceptance.env")
+	// Deployment-specific values stay out of the repository.
+	envFile, endpoint := os.Getenv("SQL_AUDIT_ENV_FILE"), os.Getenv("SQL_AUDIT_REPLICA_ENDPOINT")
+	if envFile == "" || endpoint == "" {
+		return nil, fmt.Errorf("SQL_AUDIT_ENV_FILE and SQL_AUDIT_REPLICA_ENDPOINT are required")
+	}
+	env, err := os.ReadFile(envFile)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +195,6 @@ func openSQLAuditReplica() (*sql.DB, error) {
 	if cfg.User != "monitor_ro" || cfg.DBName != "nexusapi" || cfg.Addr != "host.docker.internal:13316" {
 		return nil, fmt.Errorf("unexpected source")
 	}
-	const endpoint = "nexusapi-mysql-read-01.clisguyaiw4j.us-west-2.rds.amazonaws.com"
 	response, err := (&http.Client{Timeout: 8 * time.Second}).Get("https://truststore.pki.rds.amazonaws.com/us-west-2/us-west-2-bundle.pem")
 	if err != nil {
 		return nil, err

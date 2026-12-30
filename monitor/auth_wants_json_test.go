@@ -24,7 +24,8 @@ func TestRequireRoleRedirectsOnlyPageNavigations(t *testing.T) {
 	}{
 		{"page navigation", http.MethodGet, "text/html", "document", http.StatusFound},
 		{"old browser navigation", http.MethodGet, "", "", http.StatusFound},
-		{"fetch GET without Accept", http.MethodGet, "", "empty", http.StatusUnauthorized},
+		// Page scripts must not see 401: the browser would drop the access password.
+		{"fetch GET without Accept", http.MethodGet, "", "empty", http.StatusForbidden},
 		{"fetch GET with JSON Accept", http.MethodGet, "application/json", "", http.StatusUnauthorized},
 		{"POST without Accept", http.MethodPost, "", "", http.StatusUnauthorized},
 		{"PUT without Accept", http.MethodPut, "*/*", "", http.StatusUnauthorized},
@@ -44,8 +45,8 @@ func TestRequireRoleRedirectsOnlyPageNavigations(t *testing.T) {
 		if w.Code != tc.want {
 			t.Errorf("%s: status %d, want %d", tc.name, w.Code, tc.want)
 		}
-		if tc.want == http.StatusUnauthorized && tc.method != http.MethodHead && !strings.Contains(w.Body.String(), "login_required") {
-			t.Errorf("%s: JSON 401 body missing login_required: %s", tc.name, w.Body.String())
+		if tc.want >= http.StatusBadRequest && tc.method != http.MethodHead && !strings.Contains(w.Body.String(), "login_required") {
+			t.Errorf("%s: JSON body missing login_required: %s", tc.name, w.Body.String())
 		}
 	}
 }

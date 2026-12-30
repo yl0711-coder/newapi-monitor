@@ -400,8 +400,9 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	r.POST("/internal/nginx-source/v2/heartbeat", m.nginxSourceHeartbeatHTTPV2)
 	r.GET("/login", m.loginPage)
 	r.POST("/login", m.loginSubmit)
-	r.GET("/logout", logout)
-	r.POST("/logout", logout)
+	r.GET("/logout", m.referralLogout)
+	r.POST("/logout", m.referralLogout)
+	m.registerReferralAuth(r)
 
 	// 需登录(管理员及以上):看监控
 	view := r.Group("/", m.requireRole(roleAdmin))
@@ -893,6 +894,14 @@ func (m *Monitor) testAlertHandler(c *gin.Context) {
 
 func (m *Monitor) servePage(c *gin.Context) {
 	page := pageHTML
+	if m.referralAuth != nil {
+		page = strings.Replace(page, `<html`, `<html data-referral-enabled="true"`, 1)
+		page = strings.Replace(page, `<!-- referral-desktop-navigation -->`, `<div class="tab" data-tab="referral" title="代理商管理"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12a22 22 0 0 0 18 0M10 14h4"/></svg></span><span class="monitor-nav-label">代理商管理</span></div>`, 1)
+		page = strings.Replace(page, `<!-- referral-mobile-navigation -->`, `<div class="tab" data-tab="referral">代理商管理</div>`, 1)
+		page = strings.Replace(page, `<!-- referral-management-pane -->`, referralManagementHTML, 1)
+		page = strings.Replace(page, `</head>`, `<link rel="stylesheet" href="/referral/management.css"></head>`, 1)
+		page = strings.Replace(page, `<script src="/finance.js?v=59"></script>`, `<script src="/finance.js?v=59"></script><script src="/referral/management.js"></script>`, 1)
+	}
 	if m.cfg.LogChainOnDemandOnly {
 		page = strings.Replace(page, `data-logchain-on-demand-minutes="0"`,
 			`data-logchain-on-demand-minutes="`+strconv.Itoa(logChainOnDemandMaxMinutes)+`"`, 1)

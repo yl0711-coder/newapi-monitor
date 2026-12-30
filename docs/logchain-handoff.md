@@ -237,7 +237,7 @@ created_at > ? OR (created_at = ? AND id > ?)
 
 | 显示 | 含义 |
 |---|---|
-| `AWS-CH1 → 208.98.41.154` | 正常 |
+| `AWS-CH1 → <上游IP>` | 正常 |
 | `⚠ 渠道快照缺失` | 本地快照查不到该渠道，**不等于没有上游** |
 | `未打到渠道` | `channel_id=0`，请求在选渠道前就失败了 |
 
@@ -481,7 +481,7 @@ SUM 跳过该行
 ```bash
 MSYS_NO_PATHCONV=1 docker run --rm --tmpfs /tmp:rw,exec,size=6g \
   -v "//d/monitorcode/newapi-monitor://src" \
-  -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
   golang:1.25 go test ./... 
 ```
@@ -527,7 +527,7 @@ fixture 目录 `.local-test-kit/logchain-fixture/`（不入库）：
 ```bash
 # 1. 编二进制
 MSYS_NO_PATHCONV=1 docker run --rm --tmpfs /tmp:rw,exec,size=4g \
-  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
   golang:1.25 sh -c 'CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o .local-test-kit/logchain-fixture/monitor-bin .'
 

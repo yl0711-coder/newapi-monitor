@@ -184,6 +184,9 @@ func (m *Monitor) normalizeSLOWindow(c *AlertConfig) {
 
 // inCooldown 判断 (kind,target) 是否在冷却期内(冷却内不重发)。
 func (m *Monitor) inCooldown(kind, target string, cooldownMin int, now int64) bool {
+	if alertCategory(kind) == "storage" {
+		return m.storageInCooldown(kind, target, now)
+	}
 	var cnt int64
 	m.storeDB.Model(&AlertLog{}).
 		Where("kind IN ? AND target = ? AND ts > ?", []string{kind, kind + "_FAILED"}, target, now-int64(cooldownMin)*60).
@@ -362,6 +365,8 @@ func alertCategory(kind string) string {
 	switch {
 	case strings.HasPrefix(kind, "infra_"):
 		return "server"
+	case strings.HasPrefix(kind, storageAlertPrefix):
+		return "storage"
 	case strings.HasPrefix(kind, "anomaly_"):
 		return "anomaly"
 	case strings.HasPrefix(kind, "upstream_balance"):
@@ -376,6 +381,8 @@ func categoryEmailEnabled(c AlertConfig, kind string) bool {
 	switch alertCategory(kind) {
 	case "server":
 		return c.ServerAlertsEnabled
+	case "storage":
+		return true // 磁盘与备份：只受总开关控制（storage_alert.go）
 	case "anomaly":
 		return c.AnomalyAlertsEnabled
 	case "upstream":

@@ -49,6 +49,7 @@ type Settings struct {
 	StoreBackupDailyAt       string // MONITOR_STORE_BACKUP_DAILY_AT，"HH:MM"(UTC)；设置后每天固定时刻备份，重启不改变时刻；空=按间隔
 	StoreBackupRetention     int    // MONITOR_STORE_BACKUP_RETENTION，默认 7
 	StoreBackupRetentionDays int    // MONITOR_STORE_BACKUP_RETENTION_DAYS，0 保留旧计数策略；正数按北京时间日期保留
+	StorageLimitPercent      int    // MONITOR_STORAGE_LIMIT_PERCENT，默认 70；在线备份后磁盘用量不得超过它，达到即发邮件；0 关闭
 	// 迁移前成套快照不受 StoreBackupEnabled 影响，独立限量保留，避免与日备份
 	// 叠加后无提示占满数据卷。
 	StoreMigrationBackupRetention int // MONITOR_STORE_MIGRATION_BACKUP_RETENTION，默认 3
@@ -387,6 +388,7 @@ func LoadSettings() Settings {
 		StoreBackupDailyAt:                       strings.TrimSpace(env("MONITOR_STORE_BACKUP_DAILY_AT", "")),
 		StoreBackupRetention:                     envInt("MONITOR_STORE_BACKUP_RETENTION", 7),
 		StoreBackupRetentionDays:                 envInt("MONITOR_STORE_BACKUP_RETENTION_DAYS", 0),
+		StorageLimitPercent:                      envInt("MONITOR_STORAGE_LIMIT_PERCENT", 70),
 		StoreMigrationBackupRetention:            envInt("MONITOR_STORE_MIGRATION_BACKUP_RETENTION", 3),
 		LocalSnapshotOnly:                        env("MONITOR_LOCAL_SNAPSHOT_ONLY", "false") == "true",
 		UpstreamDiagnosticsLocalEnabled:          env("MONITOR_UPSTREAM_DIAGNOSTICS_LOCAL_ENABLED", "false") == "true",

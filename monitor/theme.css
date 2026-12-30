@@ -1,6 +1,7 @@
 /* Theme button and settings panel. The preview cards use fixed colors on
    purpose: each one shows what that choice looks like, whatever is active. */
 .monitor-head-actions{display:flex;align-items:center;gap:14px}
+.monitor-logout{color:var(--text-muted);font-size:12px;white-space:nowrap;text-decoration:none}.monitor-logout:hover{color:var(--text)}
 .monitor-theme-btn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:8px;
   border:1px solid var(--border);background:var(--surface);color:var(--text-muted);cursor:pointer;padding:0}
 .monitor-theme-btn:hover{color:var(--text);border-color:var(--accent)}

@@ -543,7 +543,7 @@ bucket.CostUSD = bucket.Quota / unit
    不得与域名级账目混在一张表里当同等证据。
 2. **对账只在域名级做**（见第 8 节）。分摊在客户级**无独立控制量**，无法自证。
    域名级差异超阈值时，其下客户级数字一并压掉不显示。
-3. **无上游账号的域名摊不出成本。** 如 `aicodewith.com` 收入 $4,346 但
+3. **无上游账号的域名摊不出成本。** 如 `aicodewith.com` 收入 （金额略） 但
    `upstream.configured = false`，其下所有客户必须标 `cost_missing`，
    **不得按 0 成本算出 100% 毛利率。**
 
@@ -576,7 +576,7 @@ bucket.CostUSD = bucket.Quota / unit
 
 ```
 16 个域名 / 69 渠道（29 启用）/ 149,604 请求
-下游收入合计 = $15,987.37
+下游收入合计 = （金额略）
 上游成本合计 = $0.00   ← 全部 16 个域名 upstream_usage.available = false
 ```
 
@@ -586,7 +586,7 @@ bucket.CostUSD = bucket.Quota / unit
 
 已知数据缺陷，实现时必须处理：
 
-- **10/16 域名配了上游账号，6 个没配。** `aicodewith.com` 下游收入 $4,346 却
+- **10/16 域名配了上游账号，6 个没配。** `aicodewith.com` 下游收入 （金额略） 却
   `upstream.configured = false` —— 这个域名注定算不出成本。
   必须标 `cost_missing`，**不得按 0 成本算出 100% 毛利率**。
 - `bigsnake.xyz` 等域名 `recharge_paid/credit` 为空（表中显示 `-`），换算系数缺失同样要标记。
@@ -861,7 +861,7 @@ GET /logchain/filters         # 同上；下拉取值，只读本地 channel_sna
 ```bash
 MSYS_NO_PATHCONV=1 docker run --rm \
   -v "//d/monitorcode/newapi-monitor://src" \
-  -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src \
   -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
   golang:1.25 go test ./monitor/ -run 'LogChain' -v
@@ -1023,7 +1023,7 @@ rm monitor/logchain.go monitor/logchain.js monitor/logchain_test.go monitor/logc
 分页 limit=4     两页无重复、无缺行、跨页边界正确、翻页后仍倒序
 半个游标         HTTP 400「before_ts 与 before_id 必须同时提供」
 中文原文         渠道 CQ-CC-Kiro-1 (#8) 返回错误：status_code=529 …（正常显示）
-三态             AWS-CH1→208.98.41.154 / [快照缺失 #999] / [未打到渠道]
+三态             AWS-CH1→<上游IP> / [快照缺失 #999] / [未打到渠道]
 ```
 
 #### 13.8.1 两个坑（都在 fixture 侧，不是产品代码）
@@ -1056,7 +1056,7 @@ Docker Hub 不可达（与把 `GOPROXY` 换成 `goproxy.cn` 同一个网络原�
 # 1. 编二进制（挂宿主 GOMODCACHE + GOPROXY=off）
 MSYS_NO_PATHCONV=1 docker run --rm --tmpfs /tmp:rw,exec,size=4g \
   -v "//d/monitorcode/newapi-monitor://src" \
-  -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
   golang:1.25 sh -c 'CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o .local-test-kit/logchain-fixture/monitor-bin .'
 
@@ -1706,7 +1706,7 @@ by_channel.other_items: 3     other_count: 6
 ```bash
 # 1. 交叉编译（挂宿主 GOMODCACHE，GOPROXY=off）
 docker run --rm --tmpfs /tmp:rw,exec,size=4g \
-  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off golang:1.25 \
   sh -c 'CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
          -o .local-test-kit/prod-readonly/monitor-bin .'

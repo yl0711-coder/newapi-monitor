@@ -83,6 +83,24 @@ func (m *Monitor) reconcileUsageFactJobProgress(tx *gorm.DB, state UsageFactMemb
 	return changed, nil
 }
 
+// usageFactResumeCollection hands a job back to Tail when verification has
+// nothing left to check but collection has not reached the target. Verifying
+// again cannot move either cursor, so staying queued as Verify would reclaim
+// the same job forever. Collection restarts at the last hour it signed.
+func usageFactResumeCollection(job *UsageFactJob, state UsageFactMemberState) {
+	if state.TailThroughHour != nil && *state.TailThroughHour >= job.FromTs {
+		job.NextHour = min(job.NextHour, *state.TailThroughHour)
+	}
+	if job.NextHour >= job.ThroughTs {
+		return
+	}
+	job.CompletedHours = max(job.NextHour-job.FromTs, 0) / usageFactHourSeconds
+	job.Kind = usageFactHistoryKindTail
+	if usageFactDayStart(job.NextHour) == job.NextHour && job.NextHour < usageFactDayStart(job.ThroughTs) {
+		job.Kind = usageFactHistoryKindBackfill
+	}
+}
+
 func (m *Monitor) auditUsageFactClaimedMember(ctx context.Context, db *gorm.DB, claim usageFactHistoryClaim, claimed UsageFactJob, revision int64, epoch string) usageFactVerificationResult {
 	id := *claimed.UserID
 	if currentErr := m.usageFactJobRevisionCurrent(ctx, claimed); currentErr != nil {

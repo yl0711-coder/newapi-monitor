@@ -89,7 +89,7 @@ func TestSyncStatusPageRendersBothStabilityMigrationsWithCorrectFields(t *testin
 
 func TestSyncStatusPageAllowsHashNavigation(t *testing.T) {
 	// 完整校验可直达的标签页，避免误删现有入口或恢复已下线的 server。
-	if !strings.Contains(pageHTML, `/^(sync|model|capacity|model-statistics|anomalies|usage|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/`) {
+	if !strings.Contains(pageHTML, `/^(sync|model|capacity|model-statistics|anomalies|usage|referral|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/`) {
 		t.Fatal("页面 hash 导航白名单与预期不符，请核对所有标签页（含 sync）")
 	}
 	if !strings.Contains(string(stabilityJS), `sync:{title:'数据同步状态'`) {

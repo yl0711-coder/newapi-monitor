@@ -1257,7 +1257,7 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 		return upstreamUsageResult{}, "", false, loadErr
 	}
 	hasCheckpoint := loadErr == nil
-	if hasCheckpoint && (checkpoint.WindowFrom != from || checkpoint.WindowTo != to || checkpoint.NextPage < 2 || checkpoint.Total < 0 || checkpoint.SourceRows < 0 || checkpoint.SourceRows > checkpoint.Total || len(checkpoint.FirstPageFingerprint) != 64) {
+	if hasCheckpoint && !usableNewAPIUsageCheckpoint(checkpoint, from, to) {
 		if err := m.storeDB.WithContext(ctx).Exec("DELETE FROM "+table+" WHERE domain = ?", row.Domain).Error; err != nil {
 			return upstreamUsageResult{}, "", false, err
 		}
@@ -1307,12 +1307,8 @@ func (m *Monitor) syncNewAPIUsagePagedWindow(ctx context.Context, table string, 
 			}
 			first = page
 		}
-		expectedFirst := int(first.Total)
-		if expectedFirst > upstreamUsagePageSize {
-			expectedFirst = upstreamUsagePageSize
-		}
-		if len(first.Items) != expectedFirst {
-			return upstreamUsageResult{}, "", false, fmt.Errorf("NewAPI 使用日志首页数量异常（got=%d want=%d）", len(first.Items), expectedFirst)
+		if err := validateNewAPILogFirstPage(first.Total, len(first.Items)); err != nil {
+			return upstreamUsageResult{}, "", false, err
 		}
 		checkpoint = NewAPIUsageBackfillCheckpoint{
 			Domain: row.Domain, WindowFrom: from, WindowTo: to, NextPage: 2,
@@ -1475,6 +1471,13 @@ func (m *Monitor) ensureNewAPIUsageBackfillSegmentPlan(ctx context.Context, doma
 				}
 			}
 		}
+		// A child finished by a version that did not know the source's total cap
+		// may be truncated; read it again.
+		if err := tx.Model(&NewAPIUsageBackfillSegment{}).
+			Where("domain = ? AND hour_from = ? AND status = ? AND total >= ?", domain, from, newAPIBackfillSegmentComplete, newAPILogTotalCap).
+			Update("status", newAPIBackfillSegmentPending).Error; err != nil {
+			return err
+		}
 		// Switching topology and discarding an unfinished parent accumulation is
 		// one SQLite commit. A child-page checkpoint is deliberately retained.
 		return tx.Where("domain = ? AND window_from = ? AND window_to = ?", domain, from, to).
@@ -1498,6 +1501,10 @@ func (m *Monitor) splitNewAPIUsageBackfillSegment(ctx context.Context, segment N
 	if step == 0 {
 		return fmt.Errorf("NewAPI 历史补数最小子窗口仍然超时")
 	}
+	return m.splitNewAPIUsageBackfillSegmentInto(ctx, segment, step)
+}
+
+func (m *Monitor) splitNewAPIUsageBackfillSegmentInto(ctx context.Context, segment NewAPIUsageBackfillSegment, step int64) error {
 	return m.queuedWriteStore().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		result := tx.Where("domain = ? AND hour_from = ? AND segment_from = ? AND status = ?", segment.Domain, segment.HourFrom, segment.SegmentFrom, newAPIBackfillSegmentPending).
 			Delete(&NewAPIUsageBackfillSegment{})
@@ -1580,6 +1587,12 @@ func (m *Monitor) syncNewAPIUsageBackfillWindowSegmented(ctx context.Context, ro
 				}
 				return upstreamUsageResult{}, newAPIBackfillSegmentProgress(from, completed, len(stored), "子窗口再次超时，已持久降档"), false, nil
 			}
+			if newAPIUsageWindowTooDense(err) {
+				if splitErr := m.splitDenseNewAPIUsageBackfillSegment(ctx, segment); splitErr != nil {
+					return upstreamUsageResult{}, "", false, splitErr
+				}
+				return upstreamUsageResult{}, newAPIBackfillSegmentProgress(from, completed, len(stored), "子窗口达到上游条数上限，已持久细分"), false, nil
+			}
 			return upstreamUsageResult{}, "", false, err
 		}
 		if !complete {
@@ -1607,7 +1620,9 @@ func (m *Monitor) syncNewAPIUsageBackfillWindowSegmented(ctx context.Context, ro
 		return upstreamUsageResult{}, "", false, err
 	}
 	hour := ChannelUpstreamUsageHour{Domain: row.Domain, HourTs: from, BucketSeconds: to - from, Provider: row.Provider}
+	var sourceRows int64
 	for _, segment := range stored {
+		sourceRows += segment.SourceRows
 		hour.Requests += segment.Requests
 		hour.Tokens += segment.Tokens
 		hour.Quota += segment.Quota
@@ -1618,6 +1633,14 @@ func (m *Monitor) syncNewAPIUsageBackfillWindowSegmented(ctx context.Context, ro
 	}
 	hour.CostUSD = hour.Quota / unit
 	hour.UnitPerUSD = unit
+	if sourceRows >= newAPILogTotalCap {
+		if err := m.verifyNewAPIBackfillHourQuota(ctx, row, cred, from, to, hour.Quota, pacer); err != nil {
+			if upstreamUsageRunBudgetWasExhausted(err) {
+				return upstreamUsageResult{}, newAPIBackfillSegmentProgress(from, completed, len(stored), "等待下一轮核对金额"), false, nil
+			}
+			return upstreamUsageResult{}, "", false, err
+		}
+	}
 	return upstreamUsageResult{Hours: []ChannelUpstreamUsageHour{hour}, DataUntil: to, Adapter: upstreamUsageAdapterNewAPILog}, "", true, nil
 }
 
@@ -1643,13 +1666,16 @@ func (m *Monitor) syncNewAPIUsageBackfillWindow(ctx context.Context, row Channel
 	if err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || isUpstreamLocalQueueTimeout(err)) {
 		return newAPIBackfillOperationBudgetYield(ctx, from, 0, 1)
 	}
-	if !isNewAPIBackfillTimeout(err) {
+	reason := "整小时查询超时，已持久降档"
+	if newAPIUsageWindowTooDense(err) {
+		reason = "整小时达到上游条数上限，已持久细分"
+	} else if !isNewAPIBackfillTimeout(err) {
 		return result, progress, complete, err
 	}
 	if planErr := m.ensureNewAPIUsageBackfillSegmentPlan(ctx, row.Domain, from, to); planErr != nil {
 		return upstreamUsageResult{}, "", false, planErr
 	}
-	return upstreamUsageResult{}, newAPIBackfillSegmentProgress(from, 0, int((to-from)/int64(newAPIBackfillAdaptiveSegment/time.Second)), "整小时查询超时，已持久降档"), false, nil
+	return upstreamUsageResult{}, newAPIBackfillSegmentProgress(from, 0, int((to-from)/int64(newAPIBackfillAdaptiveSegment/time.Second)), reason), false, nil
 }
 
 func (m *Monitor) syncNewAPIUsage(ctx context.Context, row ChannelUpstreamAccount, cred newAPICredential, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
@@ -1686,7 +1712,7 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 		pagedHour := closedHour && m.newAPITailUsesPagedHour(ctx, row, cursor, windowTo)
 		var pagedErr error
 		if pagedHour {
-			resumed, yield, err := m.resumeSlowForwardHour(ctx, row, cred, cursor, now, pacer)
+			resumed, yield, err := m.resumeSlowForwardHour(ctx, row, cred, cursor, now, completedForward, pacer)
 			if err != nil || yield {
 				return result, yield, false, err
 			}
@@ -1708,14 +1734,17 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 				// pages are durable. Resume soon only if this round actually moved
 				// the cursor; otherwise report the real outcome so a stuck hour is
 				// visible and backs off instead of looping or looking healthy.
-				progressed := completedForward || m.newAPITailCheckpointPage(context.WithoutCancel(ctx), row.Domain, cursor, windowTo) > pageBefore
-				if progressed {
+				if completedForward {
 					return result, true, false, nil
 				}
-				if err == nil {
-					err = fmt.Errorf("上游使用日志单小时分页本轮未推进（%s）", time.Unix(cursor, 0).In(cstLocation).Format("2006-01-02 15:00"))
+				stalled := m.newAPITailPagedStall(ctx, row.Domain, cursor, windowTo, pageBefore, err)
+				return result, stalled == nil, false, stalled
+			case newAPIUsageWindowTooDense(err):
+				// Capped total: read this hour in durable short steps instead.
+				if err := m.planSlowForwardHour(ctx, row.Domain, cursor); err != nil {
+					return result, false, false, err
 				}
-				return result, false, false, err
+				continue
 			case ctx.Err() == nil && isNewAPIBackfillTimeout(err):
 				// A whole-hour page query timed out on a slow source. Fall back to
 				// the single-read path for this round, which splits slow windows.
@@ -1778,9 +1807,7 @@ func (m *Monitor) syncNewAPITailIncremental(ctx context.Context, row ChannelUpst
 			}
 		}
 		completedForward = true
-		if windowTo > result.DataUntil {
-			result.DataUntil = windowTo
-		}
+		result.DataUntil = max(result.DataUntil, windowTo)
 		cursor = windowTo
 	}
 
@@ -1802,6 +1829,18 @@ func (m *Monitor) newAPITailUsesPagedHour(ctx context.Context, row ChannelUpstre
 		return false
 	}
 	return count > 0
+}
+
+// newAPITailPagedStall returns nil when this round moved the durable page
+// cursor past pageBefore, otherwise the outcome to report.
+func (m *Monitor) newAPITailPagedStall(ctx context.Context, domain string, from, to int64, pageBefore int, err error) error {
+	if m.newAPITailCheckpointPage(context.WithoutCancel(ctx), domain, from, to) > pageBefore {
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("上游使用日志单小时分页本轮未推进（%s）", time.Unix(from, 0).In(cstLocation).Format("2006-01-02 15:00"))
+	}
+	return err
 }
 
 // newAPITailCheckpointPage returns the next page of the live-lane cursor for
@@ -3008,7 +3047,7 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			plan.tailFrom = today - volcengineTailDays*86400
 		}
 		if row.Provider == upstreamProviderTencent {
-			plan.tailFrom = today - tencentTailDays*86400
+			plan.tailFrom = tencentTailFrom(today)
 		}
 		if row.Provider == upstreamProviderOrion && plan.tailTo-plan.tailFrom > orionTailMaxSeconds {
 			// Cursor pages are capped per run; a busy day read from midnight
