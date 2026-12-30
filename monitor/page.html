@@ -721,6 +721,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <div class="monitor-page-heading">
         <div class="monitor-page-icon" id="monitorPageIcon" aria-hidden="true"></div>
         <div><h1 id="monitorPageTitle">用户用量</h1><p id="monitorPageSubtitle">客户余额、每日消费、成员矩阵与用量明细</p></div>
+        <!-- hk-usage-switch -->
       </div>
       <div class="monitor-head-actions">
         <div class="monitor-head-meta"><i></i><span>Monitor 管理端</span></div>
@@ -771,6 +772,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <div class="card-header">⚙️ 采集服务与本地存储 <span class="muted">来源 worker、租约、SQLite 完整性和备份集</span></div>
     <div class="sync-kv" id="syncRuntime"><div>加载中…</div></div>
   </section>
+
+  <!-- hk-usage-sync -->
 
   <section class="sync-section card" id="syncECSLogs" hidden><div class="card-header">ECS 日志采集 <span class="muted" style="font-weight:400">· 按服务汇总；展开查看具体任务</span></div><div id="ecsLogSources" style="padding:14px 18px">加载中…</div></section>
 
@@ -1626,6 +1629,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <button type="button" class="btn ca-entry" id="usageAnalysisEntry" title="对比昨日和上周，查看小时、分钟用量及忙闲趋势"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 3v14h14M7 13V9m4 4V5m4 8v-3"/></svg><span>用量分析</span></button>
   </div>
 
+  <!-- hk-usage-view -->
+
   <!-- 视图一:列表页 = 分组汇总 + 消费矩阵(行=用户 × 列=日期,格=当日费用) -->
   <div id="usageViewList">
     <!-- 全局总账:关注客户累计总消耗等汇总(日期选择器正下方) -->
@@ -1749,7 +1754,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/channel-pricing-observations.js?v=1"></script>
 <script src="/channel-management.js?v=22"></script>
 <script src="/logchain.js?v=22"></script>
-<script src="/usage-logs.js?v=10"></script>
+<script src="/usage-logs.js?v=11"></script>
 <script src="/customer-analysis.js?v=6"></script>
 <script src="/customer-health.js?v=7"></script>
 <script src="/alerts.js?v=4"></script>
@@ -2302,6 +2307,7 @@ function switchTab(name,preserveHash){
   // 普通点击侧栏代表进入该页默认视图；必须先清掉旧跨页筛选，再执行页面激活。
   // 跨页按钮会先写入新 hash 并传 preserveHash=true，因此不会走这里。
   if(!preserveHash)history.replaceState(null,'',location.pathname+location.search+'#tab='+name);
+  window.MonitorSite?.enter(name); // 必须在页面激活前确定站点，各页据此选择数据来源
   document.querySelectorAll('.tabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
   document.getElementById('tab-sync').hidden=(name!=='sync');
   document.getElementById('tab-model').hidden=(name!=='model');
@@ -2319,8 +2325,9 @@ function switchTab(name,preserveHash){
 document.getElementById('tab-alerts').hidden=(name!=='alerts');
   document.getElementById('tab-customer-health').hidden=(name!=='customer-health');
   if(window.monitorShellSetTab)window.monitorShellSetTab(name);
+  window.MonitorSite?.paint(name);
   if(name==='sync')syncActivate();else syncDeactivate();
-  if(name==='usage')usageInit();
+  if(name==='usage'){usageInit();window.MonitorHKUsage?.apply()}
   if(name==='referral'&&window.MonitorAgency)window.MonitorAgency.activate();
   else if(window.MonitorAgency)window.MonitorAgency.deactivate();
   if(name==='usage-logs'&&window.usageLogsActivate)window.usageLogsActivate();
@@ -2623,6 +2630,7 @@ function syncRender(data){
   const stabilityLevel=syncSectionError(stability,'稳定性采样','syncStability')?'warn':syncRenderStability(health);
   document.getElementById('syncECSLogs').hidden=!data.ecs_logs_enabled;
   if(data.ecs_logs_enabled)window.MonitorECSLogSources?.load();
+  window.MonitorHKUsage?.loadStatus();
   const readiness=ready.status==='ready'&&!(ready.degraded_reasons||[]).length?'ok':(ready.status==='not_ready'?'bad':'warn');
   document.getElementById('syncOverview').innerHTML=[
     syncCard(readiness,'服务就绪',ready.status==='ready'?'本地服务可用':(ready.status||'不可用'),(ready.degraded_reasons||[]).join('、')||'本地状态已检查'),
@@ -2697,7 +2705,7 @@ function usageApplyPreset(){ // 预设写进范围选择器
   if(usageFp)usageFp.setDate([p.start(),p.end()],false); // 不触发 onChange,由调用方决定何时查询
 }
 // 按当前视图刷新:列表=矩阵,详情=该用户四路聚合
-function usageRefresh(forceFresh){ usageDetail?usageLoadDetail(!!forceFresh):usageLoadMatrix(!!forceFresh); }
+function usageRefresh(forceFresh){ if(window.MonitorHKUsage&&window.MonitorHKUsage.active()){window.MonitorHKUsage.load();return} usageDetail?usageLoadDetail(!!forceFresh):usageLoadMatrix(!!forceFresh); }
 function usageShowView(){
   document.getElementById('usageViewList').hidden=!!usageDetail;
   document.getElementById('usageViewDetail').hidden=!usageDetail;
@@ -2822,7 +2830,7 @@ async function usageInit(){
   mkToggle('usrMgmtHead','usrMgmtBody','usrMgmtChevron');
   usageApplyPreset();
   await usageLoadUsers();
-  usageLoadMatrix();
+  usageRefresh();
   loadFollowUps();
 }
 async function usageLoadUsers(){

@@ -763,3 +763,20 @@ test('deleting a shortcut needs a second confirming click',async()=>{
   v.onShortcutModalClick(ev);await new Promise(r=>setImmediate(r));
   assert.deepEqual(posts,['/usage-logs/shortcuts/1/delete']);assert.equal(v.st.shortcuts.length,1);
 });
+
+test('Hong Kong logs use their own endpoints and never ask the main site',async()=>{
+  const v=fixture(url=>ok(url.includes('/meta')?{quota_per_unit:500000,quota_display_type:'USD',groups:[],sync:{level:'ok',last_success_at:1794500000}}:url.includes('/stat')?{quota:500000,sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:{items:[{...row,other:'{"cache_tokens":3}'}],total:1,total_pending:false}),'#tab=usage-logs&site=hk');
+  v.context.window.MonitorSite={current:()=>'hk'};
+  await v.activate();await new Promise(r=>setImmediate(r));
+  const urls=v.calls.map(c=>c.url).filter(u=>!u.includes('/shortcuts'));
+  assert.ok(urls.length>=3);assert.ok(urls.every(u=>u.startsWith('/usage-logs/sites/hk/')),urls.join());
+  assert.match(v.location.hash,/site=hk/);
+  assert.match(v.el('ulStats').innerHTML,/\$1/);assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
+  assert.match(v.el('ulTableWrap').innerHTML,/香港站暂未采集/);
+});
+test('returning to the main site drops the other site\'s settings and rows',async()=>{
+  const v=fixture(()=>ok({items:[],total:0,total_pending:false}),'#tab=usage-logs');
+  v.st.site='hk';v.st.meta={quota_per_unit:1};v.st.items=[row];
+  v.context.window.MonitorSite={current:()=>'main'};await v.activate();
+  assert.equal(v.st.site,'main');assert.ok(v.calls.some(c=>c.url==='/usage-logs/meta'));assert.ok(!v.calls.some(c=>c.url.includes('/sites/hk/')));
+});

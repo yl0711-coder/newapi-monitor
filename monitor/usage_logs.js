@@ -73,6 +73,21 @@ function fmtSeconds(s){
 }
 
 // ---------- 金额 ----------
+// 香港站是独立的数据来源：编号与主站无关，接口、筛选含义和可用字段都不同。
+function hk(){return st.site==='hk'}
+function logsURL(name){return(hk()?'/usage-logs/sites/hk/':'/usage-logs/')+name}
+function applySite(){
+  const site=window.MonitorSite?.current()==='hk'?'hk':'main';
+  if(st.site!==site){
+    st.site=site;st.meta=null;st.items=[];st.total=0;st.totalKnown=false;st.hasMore=false;st.stat=null;st.rates=null;st.ratesKey=null;
+    st.statSuppressed='';st.consumeEvidence=null;st.scanWork=null;st.scanPending=false;st.scanError='';st.countError='';
+  }
+  // 这些元素的样式写了 display，会盖过 hidden 属性。常用用户存的是主站用户名。
+  for(const id of['ulShortcuts','ulUpReq','ulMessage'])$(id).style.display=hk()?'none':'';
+  $('ulUser').placeholder=hk()?'用户编号':'用户名';$('ulToken').placeholder=hk()?'令牌编号':'令牌名称';
+  for(const o of $('ulType').querySelectorAll('option'))o.disabled=hk()&&!['0','2','6'].includes(o.value);
+}
+const hkMissing='<span class="muted" title="香港站暂未采集">—</span>';
 function meta(){return st.meta||{quota_per_unit:500000,quota_display_type:'USD',usd_exchange_rate:7.3,custom_currency_symbol:'¤',custom_currency_exchange_rate:1,groups:[],has_enabled_subscription_plans:false}}
 function currency(forPrice){
   const m=meta();let t=String(m.quota_display_type||'USD').toUpperCase();
@@ -155,7 +170,7 @@ function detailSegments(it){
   const o=parseOther(it),segs=[],a=admin(o);
   if(a&&a.quota_saturation)segs.push({text:'额度已钳制',tone:'danger'});
   const t=it.type;
-  if(t===6){segs.push({text:'异步任务退款'});return segs}
+  if(t===6){segs.push({text:hk()?'退款':'异步任务退款'});return segs}
   if(t===1||t===3||t===7){const txt=contentText(it);if(txt)segs.push({text:txt});return segs}
   if(t!==2)return segs;
   if(!o)return segs;
@@ -354,7 +369,7 @@ function readHash(q=window.monitorHashParams?window.monitorHashParams():new URLS
   return out;
 }
 function writeHash(){
-  const q=new URLSearchParams();q.set('tab','usage-logs');const a=st.applied;
+  const q=new URLSearchParams();q.set('tab','usage-logs');if(hk())q.set('site','hk');const a=st.applied;
   for(const k of FILTER_KEYS){const v=a[k];if(v&&v!=='0')q.set(k,String(v))}
   if(st.page>1)q.set('page',String(st.page));
   if(st.pageSize)q.set('pageSize',String(st.pageSize));
@@ -400,7 +415,7 @@ async function fetchDiagnosticPage(q,ctrl,continuing){
       const params=new URLSearchParams(q);params.set('bounded_search','1');params.set('page_size',String(remaining));
       params.delete('before_id');params.delete('before_created_at');
       if(cursor){params.set('before_id',String(cursor.id));params.set('before_created_at',String(cursor.created_at))}
-      const d=await getJSON('/usage-logs/list?'+params,ctrl.signal);
+      const d=await getJSON(logsURL('list?')+params,ctrl.signal);
       if(ctrl.signal.aborted)throw Object.assign(new Error('已取消检索'),{name:'AbortError'});
       if(!d.bounded_search||!Array.isArray(d.items)||d.items.length>remaining||!Number.isSafeInteger(d.scanned)||d.scanned<0||d.scanned>40000||d.has_more&&d.scan_pending)throw new Error('分批检索响应无效，请重新搜索');
       const older=(a,b)=>a.created_at<b.created_at||(a.created_at===b.created_at&&a.id<b.id);
@@ -502,7 +517,7 @@ async function getJSON(url,signal){
 async function loadMeta(signal){
   const activation=st.activationSeq;
   try{
-    const m=await getJSON('/usage-logs/meta',signal);
+    const m=await getJSON(logsURL('meta'),signal);
     if(signal?.aborted||activation!==st.activationSeq)return false;
     if(!m)throw new Error('站点设置为空');
     st.meta=m;
@@ -527,7 +542,7 @@ async function loadList(continuing=false){
     st.scanError='';
     const bounded=boundedDiagnosticSearch();
     if(!bounded)st.scanPending=false;
-    const d=bounded?await fetchDiagnosticPage(q,ctrl,continuing):await getJSON('/usage-logs/list?'+q,ctrl.signal);
+    const d=bounded?await fetchDiagnosticPage(q,ctrl,continuing):await getJSON(logsURL('list?')+q,ctrl.signal);
     if(seq!==st.seq)return;
     if(bounded)applyScan(d);
     st.items=d.items||[];st.hasMore=!!d.has_more;st.pageSize=d.page_size||st.pageSize;
@@ -562,7 +577,7 @@ async function loadCount(seq){
   const q=queryParams(false),key=q.toString();let task=st.countTask;
   if(!task||task.key!==key){
     if(task)task.ctrl.abort();const ctrl=new AbortController();
-    task={key,ctrl,promise:getJSON('/usage-logs/count?'+q,ctrl.signal)};st.countTask=task;
+    task={key,ctrl,promise:getJSON(logsURL('count?')+q,ctrl.signal)};st.countTask=task;
   }
   updateQueryControls();
   try{
@@ -595,7 +610,8 @@ function cancelQueries(){
 // slow query of this page. Above this span it waits for an explicit click;
 // the default range (today 00:00 to now+1h, at most 25h) still loads by itself.
 const STAT_AUTO_SPAN_MS=26*3600*1000;
-function statWide(){const r=rangeOf(st.applied||{});return r.end-r.start>STAT_AUTO_SPAN_MS}
+function statWide(){if(hk())return false; // 香港站读本地库，直接计算
+  const r=rangeOf(st.applied||{});return r.end-r.start>STAT_AUTO_SPAN_MS}
 function statQuery(force){
   // These three fields are ignored by new-api statistics. Changing only
   // them must not cancel and restart an identical expensive aggregation.
@@ -620,15 +636,15 @@ async function loadStat(force){
   const result={quota:null,quota_pending:sum,quota_skipped:!sum,rates_pending:!previous,...(previous?{rpm:previous.rpm,tpm:previous.tpm}:{})};
   const publish=()=>{if(seq!==st.statSeq||ctrl.signal.aborted)return;st.stat={...result};renderStats()};
   const rateQuery=new URLSearchParams(q);rateQuery.delete('quota_only');rateQuery.set('skip_quota','1');
-  const rates=getJSON('/usage-logs/stat?'+rateQuery,ctrl.signal).then(d=>{
+  const rates=hk()?Promise.resolve():getJSON('/usage-logs/stat?'+rateQuery,ctrl.signal).then(d=>{
     if(seq!==st.statSeq||ctrl.signal.aborted)return;
     result.rpm=d.rpm;result.tpm=d.tpm;result.rates_pending=false;
     st.rates={quota:null,quota_skipped:true,rpm:d.rpm,tpm:d.tpm};st.ratesKey=scope;publish();
   }).catch(e=>{if(seq!==st.statSeq||ctrl.signal.aborted)return;result.rates_pending=false;result.rate_error=e.message;publish()});
   const tasks=[rates];
   if(sum){const quotaQuery=new URLSearchParams(q);quotaQuery.delete('skip_quota');quotaQuery.set('quota_only','1');
-    tasks.push(getJSON('/usage-logs/stat?'+quotaQuery,ctrl.signal).then(d=>{
-      if(seq!==st.statSeq||ctrl.signal.aborted)return;result.quota=d.quota;result.quota_pending=false;publish();
+    tasks.push(getJSON(logsURL('stat?')+quotaQuery,ctrl.signal).then(d=>{
+      if(seq!==st.statSeq||ctrl.signal.aborted)return;result.quota=d.quota;result.quota_pending=false;if(d.sync&&st.meta)st.meta.sync=d.sync;publish();
     }).catch(e=>{if(seq!==st.statSeq||ctrl.signal.aborted)return;result.quota_pending=false;result.quota_error=e.message;publish()}));
   }
   try{await Promise.all(tasks)}
@@ -637,7 +653,7 @@ async function loadStat(force){
 function renderStats(loading){
   if(st.statSuppressed){$('ulStats').innerHTML=`<span class="muted ul-stat-note">${esc(st.statSuppressed)}</span>`;return}
   const s=st.stat;
-  if(loading||!s){$('ulStats').innerHTML='<span class="ul-pill sky skeleton">用量 <i class="ul-skel"></i></span><span class="ul-pill rose skeleton">RPM <i class="ul-skel"></i></span><span class="ul-pill slate skeleton">TPM <i class="ul-skel"></i></span>';return}
+  if(loading||!s){$('ulStats').innerHTML=hk()?'<span class="ul-pill sky skeleton">用量 <i class="ul-skel"></i></span>':'<span class="ul-pill sky skeleton">用量 <i class="ul-skel"></i></span><span class="ul-pill rose skeleton">RPM <i class="ul-skel"></i></span><span class="ul-pill slate skeleton">TPM <i class="ul-skel"></i></span>';return}
   const skeleton=(label,color)=>`<span class="ul-pill ${color} skeleton">${label} <i class="ul-skel"></i></span>`;
   const quotaPill=s.quota_pending?skeleton('用量','sky'):s.quota_error
     ?`<button type="button" class="ul-pill sky ul-quota-calc ul-stat-err" data-quota-calc title="${esc(s.quota_error)}">用量计算失败 · 重试</button>`:s.quota_skipped
@@ -646,7 +662,8 @@ function renderStats(loading){
   const ratePills=s.rates_pending?skeleton('RPM','rose')+skeleton('TPM','slate'):s.rate_error
     ?`<span class="ul-pill rose" title="${esc(s.rate_error)}">RPM 暂不可用</span><span class="ul-pill slate" title="${esc(s.rate_error)}">TPM 暂不可用</span>`
     :`<span class="ul-pill rose" title="服务器最近 60 秒的消耗请求数，与所选日期范围无关。">RPM <b>${fmtInt(s.rpm)}</b></span><span class="ul-pill slate" title="服务器最近 60 秒的输入与输出 Token 总数，与所选日期范围无关。">TPM <b>${fmtInt(s.tpm)}</b></span>`;
-  $('ulStats').innerHTML=quotaPill+ratePills;
+  const sync=meta().sync;
+  $('ulStats').innerHTML=hk()?quotaPill+(sync?`<span class="${sync.level==='ok'?'muted':'ul-err'}">${sync.level==='ok'?'':esc(sync.message)+' · '}最近同步 ${sync.last_success_at?esc(fmtDT(sync.last_success_at*1000)):'—'}</span>`:''):quotaPill+ratePills;
 }
 
 function rowClass(it){const o=parseOther(it);if(admin(o)&&admin(o).quota_saturation)return'ul-row-amber';if(it.type===5)return'ul-row-rose';if(it.type===6)return'ul-row-blue';if(it.type===2&&rejectionReason(it))return'ul-row-amber';return''}
@@ -719,11 +736,13 @@ function requestProtocolInfo(it){
   return{path,label:path?(labels[path]||'其他接口'):'未记录',converted:chain.length>1,conversion};
 }
 function cellProtocol(it){
+  if(hk())return hkMissing;
   if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
   const p=requestProtocolInfo(it),tip=[p.path,p.conversion].filter(Boolean).join('\n');
   return`<div class="ul-protocol-line" title="${esc(tip)}"><span class="${p.path?'ul-badge grey':'muted'}">${esc(p.label)}</span>${p.converted?'<span class="ul-badge grey">有转换</span>':''}</div>${p.path?`<div class="ul-sub ul-mono ul-protocol-path" title="${esc(p.path)}">${esc(p.path)}</div>`:''}`;
 }
 function cellReasoning(it){
+  if(hk())return hkMissing;
   if(!DISPLAYABLE.has(it.type)||it.type===6)return'<span class="muted">—</span>';
   const raw=(parseOther(it)||{}).reasoning_effort;
   const value=typeof raw==='string'?raw.trim():'';
@@ -734,6 +753,7 @@ function cellReasoning(it){
   return`<span class="ul-badge grey ul-mono ul-reasoning-value" title="${esc(text)} · 日志记录值，不代表上游一定接受或执行该强度">${esc(text)}</span>`;
 }
 function cellStream(it){
+  if(hk())return hkMissing;
   if(!TIMING.has(it.type))return'';
   const o=parseOther(it)||{};let l1;
   if(o.is_task)l1=`<span class="muted">${o.task_sync?'同步':'异步'}</span>`;
@@ -765,6 +785,7 @@ function cellCost(it){
   return`<div class="ul-line"><span class="ul-cost">${icon}${esc(fmtQuota(amount))}</span>${hasSurcharge(o)?`<span class="ul-surcharge" title="包含工具调用附加费">${svg(ICON.wrench)}+</span>`:''}</div>`;
 }
 function cellTime2(it){
+  if(hk())return hkMissing;
   if(!TIMING.has(it.type))return'';
   const o=parseOther(it)||{},tc=totalClass(it);let rows='',bar='';
   if(it.is_stream){const f=Number(o.frt)>0?Number(o.frt)/1000:null;const fc=f==null?'n':frtClass(f);rows+=`<div><span class="ul-tl">首字</span><span class="ul-mono ${f==null?'muted':greenAmberRed(fc)}">${f==null?'不适用':fmtSeconds(f)}</span></div>`;bar=`<span class="ul-bar2"><i class="${f==null?'ul-n':greenAmberRed(fc)}"></i><i class="${greenAmberRed(tc)}"></i></span>`}
@@ -780,6 +801,7 @@ function cellDetail(it,i){
   return`<button type="button" class="ul-detail" data-detail="${i}" title="点击查看详细信息">${inner}</button>`;
 }
 function cellRejection(it,i){
+  if(hk())return hkMissing;
   const reason=rejectionReason(it);if(!reason)return'<span class="muted">—</span>';
   const refusal=/(?:^|[\s;,])claude_stop_reason\s*=\s*refusal(?:$|[\s;,])/.test(reason);
   return`<button type="button" class="ul-rejection" data-detail="${i}" title="${esc(reason)}"><span class="ul-badge orange">${refusal?'模型拒答':'拒绝记录'}</span><span class="ul-ellip">${esc(reason)}</span></button>`;
@@ -824,6 +846,8 @@ function onPagerClick(e){if(e.target.closest('[data-scan-continue]')){if(!st.loa
 function onTableClick(e){
   const t=e.target.closest('button,[data-copy]');if(!t)return;
   if(t.dataset.detail!=null)return openDetail(st.items[Number(t.dataset.detail)]);
+  // 主站的用户资料接口按主站编号查询，香港站点用户只做筛选。
+  if(t.dataset.user!=null&&hk()){readDraftFromInputs();st.draft.username=t.dataset.user;st.expanded=true;writeInputs();return search()}
   if(t.dataset.user!=null)return openUser(Number(t.dataset.user));
   if(t.dataset.chain!=null){const it=st.items[Number(t.dataset.chain)];const a=admin(parseOther(it))||{};return openModal('重试链路',`<div class="ul-chainlist">${(a.use_channel||[]).map((c,k,arr)=>`<span class="ul-chan" style="${chanStyle(c)}">#${esc(c)}</span>${k<arr.length-1?'<span class="muted">→</span>':''}`).join('')}</div><div class="ul-sec-sub">按尝试顺序排列，最后一个为最终使用的渠道。</div>`)}
   if(t.dataset.model!=null){const it=st.items[Number(t.dataset.model)],o=parseOther(it),info=responseModelInfo(it,o);return openModal(info&&info.rm?'响应模型':'模型映射',modelRows(it,o)||kvCopy('请求模型',it.model_name))}
@@ -1048,7 +1072,7 @@ function openDetail(it){
   if(ct)html+=section('内容',`<div class="ul-content">${esc(ct)}</div><div class="ul-copyrow"><button type="button" class="ul-btn sm" data-copytext="1">${svg(ICON.copy)}复制</button></div>`);
   // Keep unrecognized historical/new fields inspectable, without interpreting
   // them as a price formula. Preserve other verbatim (including large integers).
-  const raw={...it};delete raw._o;delete raw.other;
+  const raw={...it};delete raw._o;delete raw.other;if(hk())for(const k of['use_time','is_stream','ip','content'])delete raw[k];
   html+=`<details class="ul-raw"><summary>原始日志数据</summary><pre class="ul-pre">${esc(JSON.stringify(raw,null,2))}</pre>${it.other?`<div class="ul-sec-sub">other（原始记录）</div><pre class="ul-pre">${esc(it.other)}</pre>`:''}</details>`;
   openModal(`日志详情 <span class="ul-type ${TYPE_CLASS[t]||'grey'}">${TYPE_LABELS[t]||'未知'}</span>`,html||'<div class="muted">无详情</div>','',o.billing_mode==='tiered_expr');
   const cb=$('ulModalBody').querySelector('[data-copytext]');if(cb)cb.addEventListener('click',()=>copy(ct));
@@ -1107,6 +1131,7 @@ async function activate(){
     st.inited=true;shell();loadShortcuts();
     if(!st.pageSize)st.pageSize=preferredPageSize();
   }
+  applySite();
   const params=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1));
   const fromHash=readHash(params);
   // Pin the default range to the displayed selection. Otherwise each page
