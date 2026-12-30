@@ -503,7 +503,7 @@ func TestChannelManagementSummaryUsesTwoBalancedRows(t *testing.T) {
 		`.cm-kpis{display:grid;grid-template-columns:repeat(var(--cm-kpi-columns,5),minmax(0,1fr))`,
 		`.cm-kpis[data-count="9"] article:nth-child(-n+5){grid-column:span 4}`,
 		`.cm-kpis[data-count="9"] article:nth-child(n+6){grid-column:span 5}`,
-		`.cm-kpis,.cm-kpis[data-count="9"]{grid-template-columns:1fr 1fr}`,
+		`.cm-kpis,.cm-kpis[data-count="9"]{grid-template-columns:repeat(2,minmax(0,1fr))}`,
 	} {
 		if !strings.Contains(js, marker) && !strings.Contains(css, marker) {
 			t.Fatalf("渠道概览两行布局缺少 %q", marker)
