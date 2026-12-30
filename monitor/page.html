@@ -6,6 +6,9 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📈%3C/text%3E%3C/svg%3E">
 <title>new-api 上游监控</title>
 <script>
+// The server answers an expired login with 403 plus this mark, because a 401
+// makes the browser forget the site's access password and ask for it again.
+(()=>{const send=window.fetch;window.fetch=async(...args)=>{const r=await send.apply(window,args);return r.status===403&&r.headers.get('X-Monitor-Login')==='required'?new Response(r.body,{status:401,headers:r.headers}):r;};})();
 // Apply the saved theme before first paint (per browser; light / dark / follow system).
 (function(){var p='dark';try{var v=localStorage.getItem('monitor-theme');if(v==='light'||v==='dark'||v==='system')p=v}catch(e){}
 var d=p==='dark'||(p==='system'&&!!(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches));

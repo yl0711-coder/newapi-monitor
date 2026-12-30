@@ -80,10 +80,13 @@
   const actionButton=(label,fn)=>{const b=node('button',label);b.type='button';b.className='partner-text-button';b.addEventListener('click',fn);return b;};
   const request=async(path,body,key,base='/api/referral/v1/management')=>{
     let response,value;
-    const csrf=document.cookie.split('; ').find(v=>v.startsWith('__Host-monitor_referral_csrf='))?.split('=')[1]||'';
+    const readCSRF=()=>document.cookie.split('; ').find(v=>v.startsWith('__Host-monitor_referral_csrf='))?.split('=')[1]||'';
+    // A page left open for hours: any read continues the access of this login.
+    if(body&&!readCSRF()){try{await fetch('/api/referral/v1/session',{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});}catch{throw Error('网络异常，内容尚未提交，请稍后再试');}}
+    const csrf=readCSRF();
     try{response=await fetch(base+path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:body?{'Content-Type':'application/json','X-Referral-CSRF':csrf,'Idempotency-Key':key}:{},body:body?JSON.stringify(body):undefined});value=await response.json();}
     catch{if(body)uncertain=true;throw Error(body?'保存结果暂无法确认，请勿重复提交。操作号：'+key:'读取失败，请稍后刷新');}
-    if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((response.status===401?'代理商管理的登录已过期或尚未授权，请点右上角“退出登录”后重新登录':value.code==='STALE'?'内容刚被更新过，请关闭窗口、刷新后再改':value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;throw error;}return value;
+    if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((response.status===401?'登录已过期，请重新登录':value.code==='AUTH_REQUIRED'||!body&&value.code==='DENIED'?'当前账号没有开通代理商管理。如果之前可以使用，请点右上角“退出登录”后重新登录':value.code==='STALE'?'内容刚被更新过，请关闭窗口、刷新后再改':value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;if(response.status===401&&!body)location.href='/login';throw error;}return value;
   };
   function draw(){
     if(!active||!cache)return;
@@ -138,7 +141,7 @@
       cache=value;message();draw();mountPickers();
       if(detail){const current=value.agencies.find(a=>a.id===detail.id);if(current)showDetail(current);else closeDetail();}
       return value;
-    }catch(e){if(active&&n===sequence){cache=null;el('partner-total').textContent='—';el('partner-customers').textContent='—';el('partner-income').textContent='—';el('partner-share').textContent='—';el('partner-rows').replaceChildren();message(e.message);closeDetail();closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){if([401,403,404].includes(e.status)){host.replaceChildren(node('span','请重新核验权限'));}else{for(const input of host.querySelectorAll('input,button'))input.disabled=true;const note=host.querySelector('.partner-picker-status');if(note)note.textContent='本次读取失败，已显示的关联未被清空；暂不允许保存';}}}return null;}
+    }catch(e){if(active&&n===sequence){cache=null;el('partner-total').textContent='—';el('partner-customers').textContent='—';el('partner-income').textContent='—';el('partner-share').textContent='—';el('partner-rows').replaceChildren();message(e.message);closeDetail();closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){if([401,403,404].includes(e.status)){host.replaceChildren(node('span','—'));}else{for(const input of host.querySelectorAll('input,button'))input.disabled=true;const note=host.querySelector('.partner-picker-status');if(note)note.textContent='本次读取失败，已显示的关联未被清空；暂不允许保存';}}}return null;}
     finally{if(loading?.generation===n)loading=null;}})();
     loading={key,promise,generation:n};return promise;
   }

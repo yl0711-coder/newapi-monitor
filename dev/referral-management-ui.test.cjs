@@ -150,7 +150,7 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
  const bare=listOf(base);bare.agencies[0].logins='';f=await fixture({list:bare});f.button('partner-rows','编辑').emit('click');await submit(f);assert.equal(f.posts()[0].body.login,'','an agency without a login can still be edited');
  const several=listOf(base);several.agencies[0].logins='partner-a、partner-b';f=await fixture({list:several});f.button('partner-rows','编辑').emit('click');assert.equal(f.el('partner-login-fields').hidden,true);await submit(f);assert.equal(f.posts()[0].body.login,'');
  f=await fixture({post:()=>({status:409,body:{code:'STALE',error:'版本冲突'}})});f.button('partner-rows','编辑').emit('click');await submit(f);assert.match(f.text('partner-form-error'),/刷新后再改/);
- f=await fixture({post:()=>({status:401,body:{code:'AUTH_REQUIRED',error:'请重新登录'}})});f.button('partner-rows','编辑').emit('click');await submit(f);assert.match(f.text('partner-form-error'),/退出登录.*重新登录/);
+ f=await fixture({post:()=>({status:403,body:{code:'AUTH_REQUIRED',error:'x'}})});f.button('partner-rows','编辑').emit('click');await submit(f);assert.match(f.text('partner-form-error'),/退出登录.*重新登录/);
 
  // A losing customer has a share of 0, which is a known amount.
  const zero={...base,estimate_fen:'0',customers:1,pending:0};f=await fixture({list:listOf(zero),detail:detailOf(zero,{items:[{group_id:'11',name:'甲公司',revenue_micro:'100000000',cost_micro:'150000000',profit_micro:'-50000000',estimate_fen:'0',cost_status:'confirmed'}]})});assert.equal(f.text('partner-share'),'¥0.00');await f.open();assert.match(f.text('partner-detail-rows'),/甲公司¥100\.00¥150\.00-¥50\.00-50\.00%¥0\.00/);

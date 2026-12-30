@@ -19,6 +19,8 @@ type StaffLogin struct {
 	MonitorToken                   string
 	MonitorExpiresAt               time.Time
 	PreviousMonitor, PreviousToken string
+	// renew continues the access of the same Monitor login; only Renew sets it.
+	renew bool
 }
 
 // StaffSessions binds independent sessions to one unique Monitor login.
@@ -88,10 +90,13 @@ func (s *Store) RevokeStaffBound(ctx context.Context, monitorToken, token string
 
 // InvalidateStaffBound records a confirmed source invalidation separately from
 // user logout. Only the trusted runtime calls it after source qualification.
+// It ends all sessions of that Monitor login, otherwise a second one could be
+// used to renew access from before the change.
 func (s *Store) InvalidateStaffBound(ctx context.Context, monitorToken, token string) error {
-	return s.write(ctx, func(c *sql.Conn) error {
-		return revokeStaffPairAction(ctx, c, monitorToken, token, time.Now().Unix(), "staff.source.invalidated")
-	})
+	if !validDigest(token) {
+		return ident.ErrUnauthenticated
+	}
+	return s.revokeStaffLogin(ctx, monitorToken, "staff.source.invalidated")
 }
 
 // Issue validates the credential-check version against the current source. A
@@ -121,10 +126,16 @@ func (a *StaffSessions) Issue(ctx context.Context, in StaffLogin) (SessionDelive
 	deadline, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	q, e := a.authority.Qualify(deadline, in.Subject)
+	if in.renew && (errors.Is(e, ident.ErrUnauthenticated) || errors.Is(e, ident.ErrForbidden)) {
+		return SessionDelivery{}, errors.Join(ident.ErrForbidden, ident.ErrCredentialRevoked)
+	}
 	if e != nil || deadline.Err() != nil {
 		return SessionDelivery{}, ident.ErrAuthorityUnavailable
 	}
 	checked := a.now()
+	if in.renew && (!q.Enabled || q.AuthVersion != in.SourceVersion) {
+		return SessionDelivery{}, errors.Join(ident.ErrForbidden, ident.ErrCredentialRevoked)
+	}
 	if q.Subject != in.Subject || !q.Enabled || q.Role != in.Role || q.AuthVersion != in.SourceVersion {
 		return SessionDelivery{}, ident.ErrForbidden
 	}
@@ -164,6 +175,13 @@ func (a *StaffSessions) Issue(ctx context.Context, in StaffLogin) (SessionDelive
 		if e = revokeStaffPair(ctx, c, in.PreviousMonitor, in.PreviousToken, now.Unix()); e != nil {
 			return e
 		}
+		action := "staff.login"
+		if in.renew {
+			action = "staff.renew"
+			if e = replaceExpiredStaff(ctx, c, in, p, now.Unix()); e != nil {
+				return e
+			}
+		}
 		// Keep at most eight sessions. A ninth sign-in ends the oldest one: closed
 		// browsers never log out, so refusing here would lock the manager out.
 		if _, e = c.ExecContext(ctx, `DELETE FROM ref_session WHERE token_digest IN (SELECT token_digest FROM ref_session
@@ -177,7 +195,7 @@ func (a *StaffSessions) Issue(ctx context.Context, in StaffLogin) (SessionDelive
 		if e != nil {
 			return e
 		}
-		return auditIdentity(ctx, c, p.ID, "staff.login", id, now.Unix())
+		return auditIdentity(ctx, c, p.ID, action, id, now.Unix())
 	})
 	if e != nil {
 		return SessionDelivery{}, e

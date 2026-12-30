@@ -41,6 +41,7 @@ type referralHTTPFixture struct {
 	runtime      *referral.Runtime
 	authority    *referralAuthorityFixture
 	setupMandate string
+	directory    string
 }
 
 func referralHTTP(t *testing.T, caps ...ident.Capability) *referralHTTPFixture {
@@ -156,7 +157,7 @@ func referralHTTPWithSetup(t *testing.T, setup bool, caps ...ident.Capability) *
 	r := gin.New()
 	m.RegisterRoutes(r)
 	r.GET("/legacy-protected", m.requireRole(roleRoot), func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
-	return &referralHTTPFixture{m: m, router: r, runtime: runtime, authority: authority, setupMandate: setupMandate}
+	return &referralHTTPFixture{m: m, router: r, runtime: runtime, authority: authority, setupMandate: setupMandate, directory: opts.Directory}
 }
 
 func (f *referralHTTPFixture) request(method, path, body string, cookies map[string]*http.Cookie, mutate func(*http.Request)) *httptest.ResponseRecorder {
@@ -364,4 +365,35 @@ func TestReferralHTTPOptionalMetadataDoesNotBreakLegacyLogin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// endAgencySessions puts the stored sessions into the past, as if the browser
+// had been open for more than eight hours.
+func (f *referralHTTPFixture) endAgencySessions(t *testing.T) {
+	t.Helper()
+	db := f.referralDB(t)
+	var trigger string
+	if e := db.QueryRow("SELECT sql FROM sqlite_master WHERE name='ref_session_issued_immutable'").Scan(&trigger); e != nil {
+		t.Fatal(e)
+	}
+	now := time.Now().Unix()
+	for _, q := range []string{"DROP TRIGGER ref_session_issued_immutable", "UPDATE ref_session SET issued_at=issued_at-30000,expires_at=expires_at-30000", trigger} {
+		if _, e := db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var running int
+	if e := db.QueryRow("SELECT count(*) FROM ref_session WHERE expires_at>?", now).Scan(&running); e != nil || running != 0 {
+		t.Fatal("sessions still running", running, e)
+	}
+}
+
+func (f *referralHTTPFixture) referralDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, e := sql.Open("sqlite", filepath.Join(f.directory, "referral.sqlite")+"?_pragma=busy_timeout(5000)")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
