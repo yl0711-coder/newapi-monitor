@@ -118,8 +118,10 @@ type audit struct {
 
 var auditFields = []string{"schema_version", "month", "computed_at", "currency", "units_per_yuan", "cost_basis", "usage", "usage_final", "actual_bills_complete", "costs_attributed", "sampling_status", "exact_request_matching", "adjustment_trace_available", "facts_sha256", "closed", "users", "suppliers", "possible_shared_bill_sources", "confirmed_shared_bill_sources", "company", "checks", "limitations", "evidence_gaps", "bill_progress", "cost_evidence_assessment"}
 
-// Recon v0.1.19 adds these diagnostic lists. They do not carry amounts used here.
-var auditOptional = []string{"purchase_rate_gaps", "unpriced_usage"}
+// Later Recon versions add these lists: v0.1.19 the first two, v0.1.20 the
+// registered bill corrections. They only explain amounts; the corrected costs
+// are already part of the user rows, which are checked against the export.
+var auditOptional = []string{"purchase_rate_gaps", "unpriced_usage", "bill_corrections"}
 
 func parseAudit(b []byte) (audit, error) {
 	var a audit
