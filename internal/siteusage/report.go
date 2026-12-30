@@ -143,3 +143,35 @@ func readDimension(ctx context.Context, tx *sql.Tx, expr string, args []any) ([]
 	}
 	return out, rows.Err()
 }
+
+// ChannelUsage is one channel and group within a time range, by the same rules
+// as ReadReport: internal records and channel tests are left out.
+type ChannelUsage struct {
+	ChannelID int64
+	Name      string // newest name seen in the log, for channels never listed
+	Group     string
+	Totals
+}
+
+func (s *SQLiteStore) ReadChannelUsage(ctx context.Context, site string, start, end int64) ([]ChannelUsage, error) {
+	if !ValidSite(site) || start < 0 || end <= start {
+		return nil, ErrMetricRange
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT e.channel_id, COALESCE((SELECT n.channel_name FROM site_usage_events n
+WHERE n.site_id=e.site_id AND n.channel_id=e.channel_id AND n.channel_name IS NOT NULL
+ORDER BY n.source_log_id DESC LIMIT 1),''), e.group_name,`+reportSums+reportFrom+
+		" GROUP BY e.channel_id, e.group_name ORDER BY e.channel_id, e.group_name", site, start, end, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChannelUsage
+	for rows.Next() {
+		var u ChannelUsage
+		if err := rows.Scan(append([]any{&u.ChannelID, &u.Name, &u.Group}, u.fields()...)...); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}

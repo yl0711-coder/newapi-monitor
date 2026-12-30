@@ -103,7 +103,7 @@ async function loadStatus(){
   const el=document.getElementById('syncHKUsage');if(!el)return;
   try{
     const d=await syncFetchJSON('/usage/sites/hk/status');
-    el.innerHTML=syncKV('状态',d.message)+syncKV('最近成功同步',at(d.last_success_at))+syncKV('最新一条记录',at(d.newest_record_at))+syncKV('待重试批次',N(d.pending_failures))+syncKV('不计入汇总的内部记录',N(d.excluded));
+    el.innerHTML=syncKV('状态',d.message)+syncKV('最近成功同步',at(d.last_success_at))+syncKV('最新一条记录',at(d.newest_record_at))+syncKV('渠道信息更新时间',at(d.channels_at))+syncKV('待重试批次',N(d.pending_failures))+syncKV('不计入汇总的内部记录',N(d.excluded));
     el.classList.toggle('warn',d.level!=='ok');
   }catch(e){el.innerHTML='<div>香港站同步状态暂时无法读取</div>'}
 }

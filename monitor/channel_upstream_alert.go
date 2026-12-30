@@ -479,6 +479,11 @@ func (m *Monitor) evaluateUpstreamBalanceAlerts(c AlertConfig, now int64) {
 		slog.Warn("读取手动禁用渠道状态失败", "err", err)
 		manuallyDisabled = map[string]bool{}
 	}
+	// A shared account still pays for the Hong Kong site after the main site
+	// disabled its own channels, so its balance alert must stay on.
+	for domain := range m.hkActiveUpstreamDomains(ctx) {
+		delete(manuallyDisabled, domain)
+	}
 	retirements, err := m.loadChannelUpstreamRetirements(ctx)
 	if err != nil {
 		// An unreadable operator decision must not silently suppress a real

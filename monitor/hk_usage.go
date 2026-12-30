@@ -32,6 +32,7 @@ var hkUsageParts = map[string]string{
 	`<!-- hk-usage-view -->`:   `<div id="usageViewHK" hidden></div>`,
 	`<!-- hk-usage-sync -->`: `<section class="sync-section card"><div class="card-header">香港站用量同步 <span class="muted">只读本地状态；数据来自香港站，与主站分开保存</span></div>` +
 		`<div class="sync-kv" id="syncHKUsage"><div>加载中…</div></div></section>`,
+	`<!-- hk-channel-site -->`: `<style>.site-tag{display:inline-block;margin-right:7px;padding:2px 7px;border:1px solid var(--border);border-radius:6px;font-size:11px;font-weight:600;line-height:1.35;color:var(--text-muted);white-space:nowrap;vertical-align:middle}.site-tag.hk{border-color:var(--accent);color:var(--accent)}</style><label><span>站点</span><select id="cmSite"><option value="">全部站点</option><option value="main">主站</option><option value="hk">香港站</option></select></label>`,
 	// Rejected requests are not exported by the Hong Kong site. Without this an
 	// empty page would read as "no problems there".
 	`<!-- hk-alerts-note -->`:                  `<div class="lc-notes" id="alSiteNote">以下只统计主站。香港站的被拒请求暂未采集，这里没有记录不代表香港站没有问题。</div>`,
@@ -194,6 +195,7 @@ type hkSync struct {
 	NewestRecordAt  int64  `json:"newest_record_at"`
 	PendingFailures int    `json:"pending_failures"`
 	Excluded        int    `json:"excluded"`
+	ChannelsAt      int64  `json:"channels_at"` // when the channel list was read at the source
 }
 
 // hkSyncView separates the two ways data can stop: Monitor failing to import,
@@ -229,5 +231,10 @@ func serveHKUsageStatus(c *gin.Context, path string, now time.Time) {
 		hkUsageUnavailable(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, hkSyncView(st, now))
+	view := hkSyncView(st, now)
+	if _, view.ChannelsAt, err = store.ReadChannels(ctx, siteusage.HongKongSite); err != nil {
+		hkUsageUnavailable(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, view)
 }

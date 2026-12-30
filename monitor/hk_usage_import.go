@@ -170,6 +170,11 @@ func hkImportTurn(ctx context.Context, reader *siteusage.ArchiveReader, store *s
 	}
 	attrs := []any{"listed", rep.Listed, "new_batches", rep.New, "imported", rep.Imported, "duplicate", rep.Duplicate,
 		"smoke", rep.Smoke, "ms", time.Since(started).Milliseconds()}
+	// The channel list is separate: its failure never holds back usage, and the
+	// channel page shows how old the last list is.
+	if _, chErr := siteusage.SyncChannels(ctx, reader, store); chErr != nil {
+		slog.Warn("香港站渠道信息同步失败，下轮重试", "err", chErr)
+	}
 	if err != nil {
 		slog.Warn("香港站用量导入未全部完成，失败批次下轮重试", append(attrs, "failed", rep.Failed, "unexpected", rep.Foreign, "err", err)...)
 		return err

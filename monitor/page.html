@@ -678,7 +678,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   .tabs .tab.active{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
   .tabpane[hidden]{display:none}
 </style>
-<link rel="stylesheet" href="/stability.css?v=20">
+<link rel="stylesheet" href="/stability.css?v=21">
 <link rel="stylesheet" href="/capacity.css?v=3">
 <link rel="stylesheet" href="/group-governance.css?v=2">
 <link rel="stylesheet" href="/usage-logs.css?v=7">
@@ -1237,6 +1237,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
     <label class="cm-search"><span>搜索</span><input id="cmSearch" type="search" placeholder="主域名、具体域名、渠道名或渠道 ID" autocomplete="off"></label>
     <label><span>主域名</span><select id="cmDomain"><option value="">全部主域名</option></select></label>
     <label><span>服务分组</span><select id="cmGroup"><option value="">全部服务分组</option></select></label>
+    <!-- hk-channel-site -->
     <label><span>状态</span><select id="cmStatus"><option value="">全部状态</option><option value="enabled">当前启用</option><option value="disabled">当前停用</option><option value="historical">历史渠道</option></select></label>
     <button type="button" class="cm-reset" id="cmReset">重置</button>
   </div>
@@ -1756,7 +1757,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/stability.js?v=10"></script>
 <script src="/channel-data-status.js?v=4"></script>
 <script src="/channel-pricing-observations.js?v=1"></script>
-<script src="/channel-management.js?v=22"></script>
+<script src="/channel-management.js?v=23"></script>
 <script src="/logchain.js?v=22"></script>
 <script src="/usage-logs.js?v=11"></script>
 <script src="/customer-analysis.js?v=6"></script>
