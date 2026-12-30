@@ -50,6 +50,8 @@ func (f *fakeBucket) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input,
 	start := 0
 	if in.ContinuationToken != nil {
 		start = sort.SearchStrings(keys, *in.ContinuationToken)
+	} else if in.StartAfter != nil {
+		start = sort.Search(len(keys), func(i int) bool { return keys[i] > *in.StartAfter })
 	}
 	end := min(start+f.pageSize, len(keys))
 	out := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(end < len(keys))}

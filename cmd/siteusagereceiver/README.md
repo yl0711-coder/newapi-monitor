@@ -23,6 +23,20 @@ failure leaves the cursor in place and the next run pulls the same page; a
 replay finds the identical object. An invalid record stops the shard rather
 than being skipped; the error alarm fires after three failed runs.
 
+## Channel lists
+
+A record of kind `channels` is the site's complete channel list: ID, name,
+status and upstream host name, never a full address or key. It is stored
+create-only under `site-usage/v1/site=aliyun-hk/channels/at=<time>-<sha256>.json`
+before the cursor moves; the existing role already covers that prefix. A list
+that fails validation is counted (`channel_lists_dropped`) and dropped, because
+it carries no usage and the next one replaces it.
+
+Deploy this version before the collector starts sending lists
+(`HK_USAGE_CHANNELS=1`): an older receiver stops at the unknown record. For the
+same reason, going back to an older receiver needs the collector switched off
+first and every list already received.
+
 ## Actions
 
 The scheduled event (no `action`) receives. Two manual actions:

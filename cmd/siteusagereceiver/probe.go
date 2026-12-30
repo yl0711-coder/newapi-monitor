@@ -15,6 +15,7 @@ type ProbeResult struct {
 	Pages    int            `json:"pages"`
 	Usage    int            `json:"usage"`
 	Smoke    int            `json:"smoke"`
+	Channels int            `json:"channel_lists"`
 	Invalid  int            `json:"invalid"`
 	CaughtUp bool           `json:"caught_up"`
 	Expected *ExpectedCheck `json:"expected,omitempty"`
@@ -66,6 +67,14 @@ func probe(ctx context.Context, d deps, ev Event) (any, error) {
 }
 
 func (p *ProbeResult) count(e siteusage.Envelope) {
+	if e.Kind == siteusage.ChannelsKind {
+		if _, err := siteusage.DecodeChannels(siteusage.HongKongSite, e.Body); err != nil {
+			p.Invalid++
+		} else {
+			p.Channels++
+		}
+		return
+	}
 	_, smoke, err := siteusage.Decode(siteusage.HongKongSite, e.Kind, e.Body)
 	switch {
 	case err != nil:

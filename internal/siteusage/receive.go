@@ -17,6 +17,7 @@ type Receiver struct {
 	Source     Source
 	Checkpoint ReaderCheckpoint
 	Archive    VerifiedArchive
+	Channels   ChannelSink // nil refuses pages that carry a channel snapshot
 }
 
 // ReceiveResult describes one step. Idle means SLS had nothing past the
@@ -25,6 +26,8 @@ type ReceiveResult struct {
 	BatchID       string
 	Records       int
 	SmokeExcluded int
+	Channels      int // channel snapshots stored from this page
+	BadChannels   int // unusable channel snapshots dropped from this page
 	Idle          bool
 }
 
@@ -43,11 +46,21 @@ func (r Receiver) Step(ctx context.Context, binding Binding) (ReceiveResult, err
 	if err != nil {
 		return ReceiveResult{}, fmt.Errorf("pull page: %w", err)
 	}
-	b, err := Prepare(binding, state.Cursor, page.NextCursor, page.Records)
+	usage, snaps, bad := splitChannels(binding.Site, page.Records)
+	if len(usage) != len(page.Records) && (r.Channels == nil || page.NextCursor == state.Cursor) {
+		return ReceiveResult{}, fmt.Errorf("validate page: %w", ErrBatch)
+	}
+	b, err := Prepare(binding, state.Cursor, page.NextCursor, usage)
 	if err != nil {
 		return ReceiveResult{}, fmt.Errorf("validate page: %w", err)
 	}
-	res := ReceiveResult{Records: len(b.Records), SmokeExcluded: b.SmokeExcluded, Idle: b.FromCursor == b.ToCursor}
+	// Stored before the cursor moves; a replay finds the identical objects.
+	for _, s := range snaps {
+		if err := r.Channels.PutChannels(ctx, s); err != nil {
+			return ReceiveResult{}, fmt.Errorf("archive channels: %w", err)
+		}
+	}
+	res := ReceiveResult{Channels: len(snaps), BadChannels: bad, Records: len(b.Records), SmokeExcluded: b.SmokeExcluded, Idle: b.FromCursor == b.ToCursor}
 	res.BatchID, err = Receive(ctx, readBackSink{r.Archive}, r.Checkpoint, state.Generation, b)
 	if err != nil {
 		return ReceiveResult{}, err
