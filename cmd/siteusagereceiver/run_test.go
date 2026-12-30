@@ -193,7 +193,15 @@ func TestLoadSettingsRequiresEveryValue(t *testing.T) {
 	}
 }
 
-type memChannels struct{ lists []siteusage.ChannelSnapshot }
+type memChannels struct {
+	lists []siteusage.ChannelSnapshot
+	names []siteusage.NameSnapshot
+}
+
+func (m *memChannels) PutNames(_ context.Context, s siteusage.NameSnapshot) error {
+	m.names = append(m.names, s)
+	return nil
+}
 
 func (m *memChannels) PutChannels(_ context.Context, s siteusage.ChannelSnapshot) error {
 	m.lists = append(m.lists, s)
@@ -203,19 +211,20 @@ func (m *memChannels) PutChannels(_ context.Context, s siteusage.ChannelSnapshot
 func TestChannelListsAreStoredAndCountedApartFromUsage(t *testing.T) {
 	d, src, cur, arc := fixture()
 	sink := &memChannels{}
-	d.channels = sink
+	d.snapshots = sink
+	names := siteusage.Envelope{Kind: "names", Body: []byte(`{"schema_version":1,"record_kind":"names","site_id":"aliyun-hk","captured_at":5,"users":[{"id":4,"name":"u"}],"tokens":[]}`)}
 	list := siteusage.Envelope{Kind: "channels", Body: []byte(`{"schema_version":1,"record_kind":"channels","site_id":"aliyun-hk","captured_at":5,"channels":[{"id":1,"name":"a","status":1,"host":"api.example.com"}]}`)}
-	src.pages = map[string]siteusage.Page{"start": {NextCursor: "p2", Records: []siteusage.Envelope{usage(1, "usage"), list, {Kind: "channels", Body: []byte(`{}`)}}}}
+	src.pages = map[string]siteusage.Page{"start": {NextCursor: "p2", Records: []siteusage.Envelope{usage(1, "usage"), list, {Kind: "channels", Body: []byte(`{}`)}, names, {Kind: "names", Body: []byte(`{}`)}}}}
 	cur.state[0], cur.state[1] = &siteusage.CursorState{Cursor: "start"}, &siteusage.CursorState{Cursor: "x"}
 	out, err := handle(t.Context(), json.RawMessage(`{"action":"probe","shard_id":0,"from":1000}`), d)
-	if res, ok := out.(ProbeResult); err != nil || !ok || res.Channels != 1 || res.Invalid != 1 || res.Usage != 1 || len(sink.lists) != 0 {
+	if res, ok := out.(ProbeResult); err != nil || !ok || res.Channels != 1 || res.Names != 1 || res.Invalid != 2 || res.Usage != 1 || len(sink.lists)+len(sink.names) != 0 {
 		t.Fatalf("probe %+v %v", out, err)
 	}
 	out, err = handle(t.Context(), nil, d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res := out.([]ShardResult)[0]; res.Records != 1 || res.Channels != 1 || res.BadLists != 1 || !res.CaughtUp || len(sink.lists) != 1 || len(arc.objects) != 1 {
+	if res := out.([]ShardResult)[0]; res.Records != 1 || res.Channels != 1 || res.BadLists != 1 || res.Names != 1 || res.BadNames != 1 || len(sink.names) != 1 || !res.CaughtUp || len(sink.lists) != 1 || len(arc.objects) != 1 {
 		t.Fatalf("receive %+v", res)
 	}
 }

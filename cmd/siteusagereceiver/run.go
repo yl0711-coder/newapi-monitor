@@ -40,12 +40,12 @@ type checkpoint interface {
 }
 
 type deps struct {
-	project  string
-	source   source
-	cursor   checkpoint
-	archive  siteusage.VerifiedArchive
-	channels siteusage.ChannelSink
-	now      func() time.Time
+	project   string
+	source    source
+	cursor    checkpoint
+	archive   siteusage.VerifiedArchive
+	snapshots siteusage.SnapshotSink
+	now       func() time.Time
 }
 
 func (d deps) binding(shard int64) siteusage.Binding {
@@ -60,6 +60,8 @@ type ShardResult struct {
 	Smoke    int    `json:"smoke_excluded"`
 	Channels int    `json:"channel_lists"`
 	BadLists int    `json:"channel_lists_dropped,omitempty"`
+	Names    int    `json:"name_lists"`
+	BadNames int    `json:"name_lists_dropped,omitempty"`
 	CaughtUp bool   `json:"caught_up"`
 	Error    string `json:"error,omitempty"`
 }
@@ -87,7 +89,7 @@ func receiveAll(ctx context.Context, d deps) ([]ShardResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list shards: %w", err)
 	}
-	r := siteusage.Receiver{Source: d.source, Checkpoint: d.cursor, Archive: d.archive, Channels: d.channels}
+	r := siteusage.Receiver{Source: d.source, Checkpoint: d.cursor, Archive: d.archive, Snapshots: d.snapshots}
 	out := make([]ShardResult, 0, len(shards))
 	failed := false
 	for _, id := range shards {
@@ -121,6 +123,8 @@ func receiveShard(ctx context.Context, r siteusage.Receiver, b siteusage.Binding
 		res.Smoke += step.SmokeExcluded
 		res.Channels += step.Channels
 		res.BadLists += step.BadChannels
+		res.Names += step.Names
+		res.BadNames += step.BadNames
 	}
 	return res
 }

@@ -84,7 +84,7 @@ func build(ctx context.Context, s settings) (deps, error) {
 	if err != nil {
 		return deps{}, err
 	}
-	return deps{project: s.project, source: src, cursor: cur, archive: arc, channels: arc, now: time.Now}, nil
+	return deps{project: s.project, source: src, cursor: cur, archive: arc, snapshots: arc, now: time.Now}, nil
 }
 
 func invoke(ctx context.Context, raw json.RawMessage) (any, error) {

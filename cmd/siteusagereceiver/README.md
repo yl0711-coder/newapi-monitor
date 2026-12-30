@@ -82,3 +82,10 @@ Batches still under investigation must be copied to `hold/` before
 go test -race ./...
 golangci-lint run --config ../../.golangci.yml ./...
 ```
+
+## Name lists
+
+A record of kind `names` holds the ID and name of the users and of the tokens that
+have usage, nothing else about them. It is stored the same way under
+`site-usage/v1/site=aliyun-hk/names/at=<time>-<sha256>.json`; an unusable one is
+counted as `name_lists_dropped` and never blocks usage.
