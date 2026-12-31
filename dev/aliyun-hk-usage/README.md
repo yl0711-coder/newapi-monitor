@@ -129,6 +129,41 @@ needs `SELECT (id,username)` on `newapi.users` and `SELECT (id,name)` on
 `newapi.tokens`; never grant the token key, passwords or e-mail. The same
 receiver-first order applies.
 
+## Hourly check
+
+With `HK_USAGE_HOURS=1` (off by default) `sync` finally sends one record of kind
+`hours` for each closed hour: count and quota of consume and refund records, the
+highest log ID, and per record `group_ratio`, `user_group_ratio`,
+`billing_source` and `wallet_quota_deducted` from `other`. Nothing else from
+`other` is read out. Monitor compares the totals with what it imported.
+
+It starts at 2026-12-07 00:00 Beijing and works forward, at most 12 hours per
+run, so the history is caught up by the normal timer without a separate job.
+Every hour is read ten minutes after it closed and again 24 hours later. Progress
+is in `hours.json`; losing it only sends the hours again. An hour with more than
+500 records is sent in parts. An hour above 50,000 records is refused and stops
+this check (never usage), which Monitor then reports.
+
+No new database grant is needed. The same receiver-first order applies.
+
+## Balances and log details
+
+`HK_USAGE_ACCOUNTS=1` (off by default) sends one record of kind `accounts`:
+balance, lifetime consumption and creation time of every user, and owner, group,
+lifetime consumption and deleted flag of every token. It is sent when it changed
+and otherwise hourly.
+
+`HK_USAGE_DETAILS=1` (off by default) sends records of kind `details` for log
+types 1 to 6: timing, text and the keys of `other` listed in `OTHER_KEYS`.
+`admin_info`, channel data and unknown keys never leave the process. It starts at
+the site's first day and follows the log; progress is in `details.json`, and
+losing it only sends the logs again.
+
+Grants needed in addition: `SELECT (quota,used_quota,created_at)` on
+`newapi.users`, `SELECT (user_id,group,used_quota,deleted_at)` on
+`newapi.tokens`, `SELECT (content,use_time,is_stream)` on `newapi.logs`. The same
+receiver-first order applies.
+
 ## Uninstalled service candidates
 
 `deploy/` contains reviewed candidates, not an installer. The service retains the
