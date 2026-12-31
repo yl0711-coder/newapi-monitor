@@ -140,7 +140,7 @@ func checkPortalBilling(r LogRow, e portalLogEvidence) portalBillingCheck {
 	if minimum {
 		rounding += "，适用最小扣费 1 额度"
 	}
-	return portalBillingCheck{State: "matched", Message: "按已记录字段复核，与本条实际扣费一致；不代表原始计费记录已完整审计。",
+	return portalBillingCheck{State: "matched", Message: "按已记录字段复核，与本条实际扣费一致。",
 		baseUSD:  portalBillingBaseUSD(displayTerms),
 		Readable: portalReadableBilling(displayTerms, group, quota.Int64(), minimum),
 		Formula:  fmt.Sprintf("%s\n%s = %s 额度\n实际扣费：%s ÷ 500000 = $%s（沿用平台美元展示口径）", expression, rounding, quota.String(), quota.String(), amountUSD)}

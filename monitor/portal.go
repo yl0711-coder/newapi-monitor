@@ -276,6 +276,9 @@ type portalExportClaim struct {
 	Total       int64  `json:"total"`
 	StartCursor int64  `json:"start_cursor"`
 	ExpiresAt   int64  `json:"expires_at"`
+	// Both domains in one file: Total covers both, HK holds the other one.
+	MainTotal int64              `json:"main_total,omitempty"`
+	HK        *portalExportClaim `json:"hk,omitempty"`
 }
 
 func (m *Monitor) portalExportMACKey() []byte {
@@ -499,12 +502,16 @@ func (w *portalBufferedResponseWriter) commitTo(target gin.ResponseWriter) {
 }
 
 func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.HandlerFunc {
+	return portalAuthorizationGuard(m.loadPortalUsageAuthorizationSnapshot, next)
+}
+
+func portalAuthorizationGuard(load func(context.Context, int64) (portalUsageAuthorizationSnapshot, error), next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		gid := c.GetInt64("portalGID")
 		sessionAuthVersion := c.GetInt64("portalAuthVer")
 		started := time.Now()
 		for attempt := 0; attempt < 2; attempt++ {
-			before, err := m.loadPortalUsageAuthorizationSnapshot(c.Request.Context(), gid)
+			before, err := load(c.Request.Context(), gid)
 			if err != nil || before.AuthVersion != sessionAuthVersion {
 				if errors.Is(err, errPortalAuthorizationInvalid) || (err == nil && before.AuthVersion != sessionAuthVersion) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
@@ -528,7 +535,7 @@ func (m *Monitor) portalAggregateAuthorizationGuard(next gin.HandlerFunc) gin.Ha
 				buffered.commitTo(original)
 				return
 			}
-			after, err := m.loadPortalUsageAuthorizationSnapshot(c.Request.Context(), gid)
+			after, err := load(c.Request.Context(), gid)
 			if err != nil {
 				if errors.Is(err, errPortalAuthorizationInvalid) {
 					c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
@@ -860,7 +867,9 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	page := r.Group("/", m.requirePortal(false))
 	page.GET("/", func(c *gin.Context) {
 		c.Header("Content-Type", "text/html; charset=utf-8")
-		html := m.portalPageHTML(generationEnabled, calendarEnabled, periodBills)
+		html := m.portalDomainPage(c, func(bills bool) string {
+			return m.portalPageHTML(bills && generationEnabled, calendarEnabled, bills && periodBills, bills)
+		})
 		c.String(http.StatusOK, html)
 	})
 	api := r.Group("/api", m.requirePortal(true))
@@ -869,24 +878,24 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 		api.GET("/monthly-statement", m.portalMonthlyAuthorizationGuard(m.portalPublishedMonthlyStatement))
 		api.GET("/monthly-statement/download", m.portalMonthlyAuthorizationGuard(m.portalPublishedMonthlyStatement))
 	}
-	api.GET("/overview", m.portalAggregateAuthorizationGuard(m.portalOverview))
-	api.GET("/breakdown", m.portalAggregateAuthorizationGuard(m.portalBreakdown)) // 整组按分组/按模型汇总
-	api.GET("/user", m.portalAggregateAuthorizationGuard(m.portalUserDetail))
-	api.GET("/logs", m.portalAggregateAuthorizationGuard(m.portalLogs))                             // 使用日志:游标分页查看
-	api.GET("/logs/export/prepare", m.portalAggregateAuthorizationGuard(m.portalLogsExportPrepare)) // CSV 预检并签发短期下载票据
-	api.GET("/logs/export", m.portalLogsExport)                                                     // 使用日志:CSV 原生下载(超5万确认/限流)
+	api.GET("/overview", m.portalByDomain(m.portalAggregateAuthorizationGuard(m.portalOverview), m.portalHKGuard(m.portalHKOverview)))
+	api.GET("/breakdown", m.portalByDomain(m.portalAggregateAuthorizationGuard(m.portalBreakdown), m.portalHKGuard(m.portalHKBreakdown))) // 整组按分组/按模型汇总
+	api.GET("/user", m.portalByDomain(m.portalAggregateAuthorizationGuard(m.portalUserDetail), m.portalHKGuard(m.portalHKUserDetail)))
+	api.GET("/logs", m.portalByDomain(m.portalAggregateAuthorizationGuard(m.portalLogs), m.portalHKGuard(m.portalHKLogs)))                                                                                                                      // 使用日志:游标分页查看
+	api.GET("/logs/export/prepare", m.portalByDomain(m.portalAggregateAuthorizationGuard(m.portalLogsExportPrepare), m.portalHKGuard(m.portalHKExportPrepare), m.portalAggregateAuthorizationGuard(m.portalHKGuard(m.portalAllExportPrepare)))) // CSV 预检并签发短期下载票据
+	api.GET("/logs/export", m.portalByDomain(m.portalLogsExport, m.portalHKExport, m.portalAllExport))                                                                                                                                          // 使用日志:CSV 原生下载(超5万确认/限流)
 	// 新页面只走此路径：预检后发生回滚时旧版返回 404，不能悄悄下载旧口径 CSV。
 	// 保留原路径供旧页面/已有票据使用，权限、限流与下载实现完全共用。
-	api.GET("/logs/export/v1", m.portalLogsExport)
+	api.GET("/logs/export/v1", m.portalByDomain(m.portalLogsExport, m.portalHKExport, m.portalAllExport))
 	api.GET("/logs/bill/v1", m.portalLogsExport)
 	api.POST("/password", m.portalChangePassword)
 	m.registerPortalBillTasks(r)
 }
 
 // portalPageHTML adds the enabled bill features to the portal page.
-func (m *Monitor) portalPageHTML(generationEnabled, calendarEnabled, periodBills bool) string {
+func (m *Monitor) portalPageHTML(generationEnabled, calendarEnabled, periodBills, bills bool) string {
 	link := ""
-	if m.cfg.PortalMonthlyStatementEnabled {
+	if bills && m.cfg.PortalMonthlyStatementEnabled {
 		link = `<a data-v="monthly">月度账单</a>`
 		if periodBills {
 			link = `<a data-v="monthly">账单</a>`
@@ -1744,10 +1753,19 @@ func (m *Monitor) portalLogs(c *gin.Context) {
 	// 游标 + has_more 已足够稳定翻页。不要为了一个总页数在首屏追加 COUNT(*)：
 	// 大窗口/模糊筛选下，50 行本身可能瞬间返回，而全量计数却扫描数百万行，
 	// 同时拖慢页面和来源库。精确总数不属于日志查看的正确性条件。
+	out := gin.H{"ok": true, "log_contract": portalLogContractVersion, "has_more": hasMore, "next_cursor": next}
+	if c.Query("row_cursors") == "1" { // a page merged from two domains may end at any row
+		cursors := make([]string, len(rows))
+		for i, r := range rows {
+			cursors[i] = encodeLogPageCursor(logCursorAfterRow(r, cursor))
+		}
+		out["row_cursors"] = cursors
+	}
 	for i := range rows {
 		rows[i] = portalCustomerLogRow(rows[i])
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "log_contract": portalLogContractVersion, "rows": rows, "has_more": hasMore, "next_cursor": next})
+	out["rows"] = rows
+	c.JSON(http.StatusOK, out)
 }
 
 // portalLogsExportPrepare 只做一次受统一闸门保护的 COUNT+MAX(id)，并签发短期

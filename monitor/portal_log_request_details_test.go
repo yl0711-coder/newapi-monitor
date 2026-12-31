@@ -75,8 +75,11 @@ func TestPortalRequestDetailsSafeStates(t *testing.T) {
 			if r.PromptTokens != 10 || r.CompletionTokens != 5 || r.CostUSD != 0.25 || r.billingQuota != 125000 {
 				t.Fatal("changed source values")
 			}
-			for _, item := range r.RequestDetails {
-				if item.Label == "请求方式" || strings.HasPrefix(item.Label, "首字延迟") || item.State == portalEvidenceMissing || item.State == portalEvidenceNull {
+			for _, item := range portalCustomerLogRow(r).RequestDetails {
+				if item.State != portalEvidenceValid || strings.Contains(item.Value, "不能判定") {
+					t.Fatal("customers must only see what was recorded", item)
+				}
+				if item.Label == "请求方式" || strings.HasPrefix(item.Label, "首字延迟") {
 					continue
 				}
 				if !strings.Contains(portalCSVRecord(r)[portalCSVSupplementColumn], item.Label+"："+item.Value) {

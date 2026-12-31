@@ -306,7 +306,7 @@ func TestAuditOnlyZeroFactUserRetainedWithTrace(t *testing.T) {
 
 func TestAuditAcceptsOnlyNamedNewerDiagnostics(t *testing.T) {
 	data := factBytes(basicRows()...)
-	for name, ok := range map[string]bool{"purchase_rate_gaps": true, "unpriced_usage": true, "bill_corrections": true, "measured_rates": true, "estimate_rates": true, "balance_checks": true, "something_else": false} {
+	for name, ok := range map[string]bool{"purchase_rate_gaps": true, "unpriced_usage": true, "bill_corrections": true, "measured_rates": true, "estimate_rates": true, "balance_checks": true, "hk_site": true, "something_else": false} {
 		doc := auditDocument(data)
 		doc[name] = []any{}
 		p := permit()

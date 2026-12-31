@@ -119,6 +119,13 @@ type usageLogsDiagnosticBatch struct {
 }
 
 func queryUsageLogsDiagnosticBatch(ctx context.Context, db usageLogsQuerier, f usageLogFilter, where *usageLogWhere, cursor *usageLogCursor, page, size, cap int, mysql bool) (usageLogsDiagnosticBatch, error) {
+	if f.billingScope() {
+		return queryUsageLogsBillingBatch(ctx, db, f, where, cursor, page, size, cap, mysql)
+	}
+	return readUsageLogsDiagnosticBatch(ctx, db, f, where, cursor, page, size, cap, mysql)
+}
+
+func readUsageLogsDiagnosticBatch(ctx context.Context, db usageLogsQuerier, f usageLogFilter, where *usageLogWhere, cursor *usageLogCursor, page, size, cap int, mysql bool) (usageLogsDiagnosticBatch, error) {
 	r := usageLogsDiagnosticBatch{Items: []usageLogItem{}, TotalPending: true, Bounded: true, Page: page, PageSize: size}
 	q, args := usageLogsDiagnosticBatchSQL(f, where, cursor, size, cap, mysql)
 	rows, err := db.QueryContext(ctx, q, args...)
@@ -142,6 +149,7 @@ func queryUsageLogsDiagnosticBatch(ctx context.Context, db usageLogsQuerier, f u
 		it.ID = id.Int64
 		it.IsStream = usageLogTruthy(stream)
 		it.Other = projectUsageLogOtherForRoot(it.Other)
+		it.BillingCheck = checkUsageLogBilling(it)
 		r.Items = append(r.Items, it)
 	}
 	if err := rows.Err(); err != nil {

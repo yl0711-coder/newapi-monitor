@@ -708,7 +708,9 @@ func TestTencentSaveSyncAndCorrection(t *testing.T) {
 	if got, ok := hours[oldDay+6*3600]; !ok || got.CostUSD != 0 {
 		t.Fatalf("hour without usage = %+v %v", got, ok)
 	}
-	if row := loadBalanceAccount(t, m, domain); !row.UsageBackfillDone || row.UsageStatus != upstreamStatusOK || row.UsageAdapter != upstreamUsageAdapterTencent {
+	// Bills arrive hours late: early in the day history ends before midnight.
+	published := tencentPublishThrough(now.Unix())
+	if row := loadBalanceAccount(t, m, domain); (!row.UsageBackfillDone && (published >= cstDayStart(now.Unix()) || row.UsageBackfillCursor < published)) || row.UsageStatus != upstreamStatusOK || row.UsageAdapter != upstreamUsageAdapterTencent {
 		t.Fatalf("sync state = %+v", row)
 	}
 

@@ -188,6 +188,19 @@ func hkImportTurn(ctx context.Context, reader *siteusage.ArchiveReader, store *s
 	if nameErr != nil {
 		slog.Warn("香港站用户名同步失败，下轮重试", "err", nameErr)
 	}
+	// Only reconciliation reads these two; the status page shows open hours.
+	if _, hourErr := siteusage.SyncHours(ctx, reader, store); hourErr != nil {
+		slog.Warn("香港站小时核对同步失败，下轮重试", "err", hourErr)
+	}
+	if periodErr := siteusage.SyncPeriods(ctx, reader, store); periodErr != nil {
+		slog.Warn("香港站渠道地址和名称变更记录同步失败，下轮重试", "err", periodErr)
+	}
+	if accErr := siteusage.SyncAccounts(ctx, reader, store); accErr != nil {
+		slog.Warn("香港站余额同步失败，下轮重试", "err", accErr)
+	}
+	if detErr := siteusage.SyncDetails(ctx, reader, store); detErr != nil {
+		slog.Warn("香港站日志明细同步失败，下轮重试", "err", detErr)
+	}
 	if err != nil {
 		slog.Warn("香港站用量导入未全部完成，失败批次下轮重试", append(attrs, "failed", rep.Failed, "unexpected", rep.Foreign, "err", err)...)
 		return err

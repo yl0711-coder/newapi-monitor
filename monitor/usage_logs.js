@@ -75,6 +75,7 @@ function fmtSeconds(s){
 // ---------- 金额 ----------
 // 香港站是独立的数据来源：编号与主站无关，接口、筛选含义和可用字段都不同。
 function hk(){return st.site==='hk'}
+const DIAG_SCOPES=['issues','rejected','billing_mismatch','billing_unverified'];
 function logsURL(name){return(hk()?'/usage-logs/sites/hk/':'/usage-logs/')+name}
 function applySite(){
   const site=window.MonitorSite?.current()==='hk'?'hk':'main';
@@ -244,7 +245,7 @@ function shell(){
       </div>
       <input class="ul-input" id="ulModel" placeholder="模型名称" autocomplete="off">
       <input class="ul-input" id="ulGroup" placeholder="分组" list="ulGroupList" autocomplete="off"><datalist id="ulGroupList"></datalist>
-      <select class="ul-input" id="ulType"><option value="0">所有类型</option><option value="issues">排障：错误及拒绝</option><option value="rejected">有拒绝原因（含消耗）</option><option value="1">充值</option><option value="2">消耗</option><option value="3" title="仅用于查询历史日志，新记录请前往审计日志查看。">管理（已弃用）</option><option value="4">系统</option><option value="5">错误</option><option value="6">退款</option><option value="7" title="仅用于查询历史日志，新记录请前往审计日志查看。">登录（已弃用）</option></select>
+      <select class="ul-input" id="ulType"><option value="0">所有类型</option><option value="issues">排障：错误及拒绝</option><option value="rejected">有拒绝原因（含消耗）</option><option value="billing_mismatch">扣费核对不一致</option><option value="billing_unverified">扣费暂不能核对</option><option value="1">充值</option><option value="2">消耗</option><option value="3" title="仅用于查询历史日志，新记录请前往审计日志查看。">管理（已弃用）</option><option value="4">系统</option><option value="5">错误</option><option value="6">退款</option><option value="7" title="仅用于查询历史日志，新记录请前往审计日志查看。">登录（已弃用）</option></select>
       <button type="button" class="ul-toggle" id="ulToggle"></button>
     </div>
     <div class="ul-filters ul-adv" id="ulAdv" hidden>
@@ -255,7 +256,7 @@ function shell(){
       <input class="ul-input" id="ulUpReq" placeholder="上游请求 ID" autocomplete="off">
       <input class="ul-input ul-message" id="ulMessage" placeholder="错误信息 / 拒绝原因关键词" maxlength="128" autocomplete="off" aria-label="错误信息或拒绝原因关键词" title="按文字片段匹配日志内容和拒绝原因；% 和 _ 按字面查询，单次最多26小时。">
     </div>
-    <div class="ul-diag-hint muted" id="ulDiagnosticHint" hidden>排障搜索覆盖整个所选范围，单次最多26小时；精确总数按需计算。拒绝不等于HTTP失败，计费不变。消费统计沿用客户、时间等条件，不按拒绝或关键词筛选；RPM/TPM为最近60秒。</div>
+    <div class="ul-diag-hint muted" id="ulDiagnosticHint" hidden>排障搜索覆盖整个所选范围，单次最多26小时；精确总数按需计算。拒绝不等于HTTP失败，计费不变。扣费核对会逐条重算，不一致不等于扣错，需逐条确认。消费统计沿用客户、时间等条件，不按拒绝或关键词筛选；RPM/TPM为最近60秒。</div>
     <div class="ul-bar">
       <div class="ul-stats" id="ulStats"></div>
       <div class="ul-actions">
@@ -296,7 +297,7 @@ function renderToggle(){
   b.classList.toggle('active',!st.expanded&&n>0);
   $('ulAdv').hidden=!st.expanded;
   $('ulReset').disabled=!st.linkedLog&&!anyFilter(st.draft);
-  $('ulDiagnosticHint').hidden=!(st.draft.message||['issues','rejected'].includes(st.draft.type));
+  $('ulDiagnosticHint').hidden=!(st.draft.message||DIAG_SCOPES.includes(st.draft.type));
   renderShortcuts();
 }
 function renderEye(){
@@ -369,7 +370,7 @@ function preferredPageSize(){
 }
 function readHash(q=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1))){
   const d={};for(const k of HASH_KEYS){const v=q.get(k);if(v!=null&&v!=='')d[k]=v}
-  const out={startTime:Number(d.startTime)||0,endTime:Number(d.endTime)||0,type:/^(?:[0-7]|issues|rejected)$/.test(d.type||'')?d.type:'0',model:d.model||'',token:d.token||'',channel:d.channel||'',group:d.group||'',username:d.username||'',requestId:d.requestId||'',upstreamRequestId:d.upstreamRequestId||'',message:d.message||''};
+  const out={startTime:Number(d.startTime)||0,endTime:Number(d.endTime)||0,type:/^(?:[0-7]|issues|rejected|billing_mismatch|billing_unverified)$/.test(d.type||'')?d.type:'0',model:d.model||'',token:d.token||'',channel:d.channel||'',group:d.group||'',username:d.username||'',requestId:d.requestId||'',upstreamRequestId:d.upstreamRequestId||'',message:d.message||''};
   st.page=Math.max(1,Number(d.page)||1);
   const ps=Number(d.pageSize);if([10,20,30,40,50,100].includes(ps))st.pageSize=ps;
   return out;
@@ -388,7 +389,7 @@ function writeHash(){
 function queryParams(withPage){
   const a=st.applied,r=rangeOf(a),q=new URLSearchParams();
   q.set('start_timestamp',String(Math.floor(r.start/1000)));q.set('end_timestamp',String(Math.floor(r.end/1000)));
-  if(['issues','rejected'].includes(a.type))q.set('diagnostic_scope',a.type);
+  if(DIAG_SCOPES.includes(a.type))q.set('diagnostic_scope',a.type);
   else if(a.type&&a.type!=='0')q.set('type',a.type);
   if(a.message)q.set('message',a.message);
   if(a.model)q.set('model_name',a.model);if(a.token)q.set('token_name',a.token);if(a.group)q.set('group',a.group);
@@ -398,7 +399,7 @@ function queryParams(withPage){
   return q;
 }
 
-function diagnosticSearch(){const a=st.applied||{};return!!a.message||['issues','rejected'].includes(a.type)}
+function diagnosticSearch(){const a=st.applied||{};return!!a.message||DIAG_SCOPES.includes(a.type)}
 function boundedDiagnosticSearch(){const a=st.applied||{};return diagnosticSearch()&&!!meta().diagnostic_batch_enabled&&!a.requestId&&!a.upstreamRequestId}
 function scanWorkKey(){return queryParams(false).toString()+'|'+st.page+'|'+st.pageSize}
 function applyScan(d){
@@ -450,7 +451,7 @@ async function fetchDiagnosticPage(q,ctrl,continuing){
 }
 function statsSkipReason(){
   const type=String((st.applied||{}).type||'0');
-  if(!['0','2','issues','rejected'].includes(type))return'所选日志类型不包含消费，未计算用量、RPM、TPM';
+  if(!['0','2',...DIAG_SCOPES].includes(type))return'所选日志类型不包含消费，未计算用量、RPM、TPM';
   const evidence=st.consumeEvidence;
   if(evidence&&evidence.key===queryParams(false).toString()&&evidence.status==='none')return'本次完整查询结果不包含消费，未计算用量、RPM、TPM';
   if(boundedDiagnosticSearch()&&st.scanPending&&(!evidence||evidence.status!=='present'))return'检索尚未完成，发现消费记录后自动计算用量、RPM、TPM';
@@ -828,7 +829,8 @@ function renderPager(){
     const btn=(p,label,disabled,active=false)=>`<button type="button" class="ul-pg${active?' active':''}" data-page="${p}" ${disabled?'disabled':''}>${label}</button>`;
     const manual=diagnosticSearch(),counting=st.countTask&&st.countTask.key===queryParams(false).toString();
     const label=st.totalKnown?fmtInt(st.total):manual?(counting?'计算中…':st.countError||'未计算'):st.countError||'计算中…';
-    const calculate=manual&&!st.totalKnown?`<button type="button" class="ul-btn ul-count-calc" data-count-calc ${counting?'disabled':''} title="按当前完整筛选精确统计总条数，可能较慢；不影响日志翻页">${counting?'计算中…':'计算总数'}</button>`:'';
+    const countable=!/^billing_/.test((st.applied||{}).type||'');
+    const calculate=manual&&countable&&!st.totalKnown?`<button type="button" class="ul-btn ul-count-calc" data-count-calc ${counting?'disabled':''} title="按当前完整筛选精确统计总条数，可能较慢；不影响日志翻页">${counting?'计算中…':'计算总数'}</button>`:'';
     const progress=boundedDiagnosticSearch()?`<span class="muted">本页已检查 ${fmtInt(st.scanScanned)} 条候选${st.scanPending?' · 本页未完成，范围尚未查完':''}${st.scanError?' · '+esc(st.scanError):''}</span>${st.scanPending?'<button type="button" class="ul-btn" data-scan-continue>恢复查询</button>':''}`:'';
     $('ulPager').innerHTML=`<span class="muted">总计：${esc(label)}</span>${calculate}${progress}<span class="muted ul-ps-label">每页行数</span><select id="ulPageSize">${[10,20,30,40,50,100].map(n=>`<option value="${n}" ${n===st.pageSize?'selected':''}>${n}</option>`).join('')}</select><span class="ul-pg-btns">${btn(1,'«',st.page<=1)}${btn(st.page-1,'‹',st.page<=1)}${btn(st.page,String(st.page),false,true)}${btn(st.page+1,'›',!st.hasMore||st.scanPending)}</span>`;
     return;
@@ -1063,6 +1065,7 @@ function openDetail(it){
     b+=kv('总费用',`<span class="ul-total">${esc(fmtQuota(it.quota))}</span>`);
     html+=section('计费详情',b);
   }
+  if(it.billing_check){const c=it.billing_check;html+=section('扣费核对',kv('结果',c.state==='mismatch'?'与实际扣费不一致':'暂不能核对')+kv('说明',esc(c.message))+'<div class="ul-sec-sub">仅 Monitor 后台可见，客户页不显示；扣费以日志记录为准。</div>',c.state==='mismatch')}
   if(t===2&&o.billing_mode==='tiered_expr'&&o.expr_b64)html+=section('动态计费',tierTable(o));
   if(t!==2&&t!==6&&a){const bp=billingPath(a);if(bp)html+=section('',kv('计费路径',esc(bp)))}
   const ss=o.stream_status;

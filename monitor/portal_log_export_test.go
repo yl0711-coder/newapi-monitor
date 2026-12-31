@@ -21,12 +21,12 @@ func TestPortalCacheSummaryDetailExportParity(t *testing.T) {
 		{"missing", `{}`, "", "", 0},
 		{"missing other", ``, "", "", 0},
 		{"split only", `{"cache_creation_tokens_5m":60,"cache_creation_tokens_1h":30}`, "90", "仅分项小计（总量未记录）", 90},
-		{"split greater than total", `{"cache_creation_tokens":50,"cache_creation_tokens_5m":60}`, "", "记录异常", 0},
-		{"bad split", `{"cache_creation_tokens":100,"cache_creation_tokens_5m":"secret"}`, "", "记录异常", 0},
-		{"null", `{"cache_creation_tokens":null}`, "", "记录异常", 0},
+		{"split greater than total", `{"cache_creation_tokens":50,"cache_creation_tokens_5m":60}`, "", "", 0},
+		{"bad split", `{"cache_creation_tokens":100,"cache_creation_tokens_5m":"secret"}`, "", "", 0},
+		{"null", `{"cache_creation_tokens":null}`, "", "", 0},
 		{"exponent", `{"cache_creation_tokens":1e2}`, "100", "已记录总量", 100},
 		{"large integer", `{"cache_creation_tokens":9007199254740993}`, "9007199254740993", "已记录总量", 9007199254740993},
-		{"overflow", `{"cache_creation_tokens_5m":9223372036854775807,"cache_creation_tokens_1h":1}`, "", "记录异常", 0},
+		{"overflow", `{"cache_creation_tokens_5m":9223372036854775807,"cache_creation_tokens_1h":1}`, "", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := LogRow{Type: 2, CostUSD: 0.123456, PromptTokens: 987, CompletionTokens: 123, CacheWriteTokens: 999, BillingProcess: "old formula"}
@@ -152,11 +152,11 @@ func TestPortalCSVAppendedDetailsRoundTripAndSafety(t *testing.T) {
 	if !reflect.DeepEqual(header[:12], wantPrefix) {
 		t.Fatal("existing columns changed")
 	}
-	r := LogRow{Type: 2, Member: "=untrusted", BillingProcess: "=untrusted formula", UsageDetails: &portalLogDetails{
+	r := LogRow{Type: 2, Member: "=untrusted", LogContent: "@untrusted note", BillingProcess: "=untrusted formula", UsageDetails: &portalLogDetails{
 		CacheRead:  portalCacheDisplay{State: portalEvidenceValid, Value: "9007199254740993", Source: "recorded"},
 		CacheWrite: portalCacheDisplay{State: portalEvidenceMissing},
 		Items:      []portalLogDetailItem{{Label: "=untrusted", Value: "comma,quote\"newline\n", State: portalEvidenceValid}},
-		Notice:     "@untrusted note",
+		Notice:     "internal note",
 	}}
 	row := portalCSVRecord(r)
 	if len(row) != len(header) || row[12] != "9007199254740993" {
@@ -167,7 +167,7 @@ func TestPortalCSVAppendedDetailsRoundTripAndSafety(t *testing.T) {
 			t.Fatalf("unescaped CSV formula: column %d", idx)
 		}
 	}
-	if strings.Contains(strings.Join(row, "\n"), "untrusted formula") {
+	if strings.Contains(strings.Join(row, "\n"), "untrusted formula") || strings.Contains(strings.Join(row, "\n"), "internal note") {
 		t.Fatal("technical formula exported")
 	}
 	var buf bytes.Buffer

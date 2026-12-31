@@ -30,6 +30,12 @@ type ReceiveResult struct {
 	BadChannels   int // unusable channel snapshots dropped from this page
 	Names         int // the same for name snapshots
 	BadNames      int
+	Hours         int // the same for hour checks
+	BadHours      int
+	Accounts      int // the same for balances
+	BadAccounts   int
+	Details       int // the same for log details
+	BadDetails    int
 	Idle          bool
 }
 
@@ -56,24 +62,49 @@ func (r Receiver) Step(ctx context.Context, binding Binding) (ReceiveResult, err
 	if err != nil {
 		return ReceiveResult{}, fmt.Errorf("validate page: %w", err)
 	}
-	// Stored before the cursor moves; a replay finds the identical objects.
-	for _, s := range snaps.channels {
-		if err := r.Snapshots.PutChannels(ctx, s); err != nil {
-			return ReceiveResult{}, fmt.Errorf("archive channels: %w", err)
-		}
-	}
-	for _, s := range snaps.names {
-		if err := r.Snapshots.PutNames(ctx, s); err != nil {
-			return ReceiveResult{}, fmt.Errorf("archive names: %w", err)
-		}
+	if err := r.storeSnapshots(ctx, snaps); err != nil {
+		return ReceiveResult{}, err
 	}
 	res := ReceiveResult{Channels: len(snaps.channels), BadChannels: snaps.badLists, Names: len(snaps.names), BadNames: snaps.badNames,
+		Hours: len(snaps.hours), BadHours: snaps.badHours, Accounts: len(snaps.accounts), BadAccounts: snaps.badAccounts,
+		Details: len(snaps.details), BadDetails: snaps.badDetails,
 		Records: len(b.Records), SmokeExcluded: b.SmokeExcluded, Idle: b.FromCursor == b.ToCursor}
 	res.BatchID, err = Receive(ctx, readBackSink{r.Archive}, r.Checkpoint, state.Generation, b)
 	if err != nil {
 		return ReceiveResult{}, err
 	}
 	return res, nil
+}
+
+// storeSnapshots runs before the cursor moves; a replay finds the identical
+// objects.
+func (r Receiver) storeSnapshots(ctx context.Context, snaps pageSnapshots) error {
+	for _, s := range snaps.channels {
+		if err := r.Snapshots.PutChannels(ctx, s); err != nil {
+			return fmt.Errorf("archive channels: %w", err)
+		}
+	}
+	for _, s := range snaps.names {
+		if err := r.Snapshots.PutNames(ctx, s); err != nil {
+			return fmt.Errorf("archive names: %w", err)
+		}
+	}
+	for _, s := range snaps.hours {
+		if err := r.Snapshots.PutHours(ctx, s); err != nil {
+			return fmt.Errorf("archive hours: %w", err)
+		}
+	}
+	for _, s := range snaps.accounts {
+		if err := r.Snapshots.PutAccounts(ctx, s); err != nil {
+			return fmt.Errorf("archive accounts: %w", err)
+		}
+	}
+	for _, s := range snaps.details {
+		if err := r.Snapshots.PutDetails(ctx, s); err != nil {
+			return fmt.Errorf("archive details: %w", err)
+		}
+	}
+	return nil
 }
 
 // readBackSink treats an upload as durable only after the stored bytes were

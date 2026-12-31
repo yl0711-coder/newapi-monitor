@@ -110,3 +110,21 @@ func TestHKUsageSwitchAppearsOnlyWhenImportIsConfigured(t *testing.T) {
 		}
 	}
 }
+
+func TestHKHoursMessage(t *testing.T) {
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	hour := func(ago int64) int64 { return now.Unix() - ago*3600 }
+	for _, x := range []struct {
+		st   siteusage.HoursState
+		want string
+	}{
+		{siteusage.HoursState{}, ""},
+		{siteusage.HoursState{First: hour(50), Last: hour(2)}, ""},
+		{siteusage.HoursState{First: hour(50), Last: hour(4)}, "没有跟上"},
+		{siteusage.HoursState{First: hour(50), Last: hour(2), Missing: 1, Open: 2}, "有 3 个小时"},
+	} {
+		if got := hkHoursMessage(x.st, now); (got == "") != (x.want == "") || !strings.Contains(got, x.want) {
+			t.Fatalf("%+v: %q", x.st, got)
+		}
+	}
+}

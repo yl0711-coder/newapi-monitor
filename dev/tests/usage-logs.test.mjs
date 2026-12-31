@@ -788,3 +788,14 @@ test('an empty Hong Kong result still says when syncing has stopped',async()=>{
   assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
   assert.match(v.el('ulTableWrap').innerHTML,/没有香港站记录/);assert.match(v.el('ulTableWrap').innerHTML,/不能据此判断没有调用/);
 });
+
+test('charges that could not be explained are found and shown to staff only',async()=>{
+  const it={...row,id:30,billing_check:{state:'mismatch',message:'复算 <b>不同</b>'}};
+  const v=boundedFixture(q=>{assert.equal(q.get('diagnostic_scope'),'billing_mismatch');assert.equal(q.has('type'),false);return ok(batchReply([it],{scanned:9}))});
+  v.st.applied.message='';v.st.applied.type='billing_mismatch';v.prepareSearch();await v.loadList();await tick();
+  assert.equal(v.st.items.length,1);assert.doesNotMatch(v.el('ulPager').innerHTML,/计算总数/);
+  v.openDetail(it);const html=v.el('ulModalBody').innerHTML;
+  assert.match(html,/扣费核对/);assert.match(html,/与实际扣费不一致/);assert.match(html,/&lt;b&gt;不同/);assert.match(html,/仅 Monitor 后台可见/);
+  v.openDetail({...row});assert.doesNotMatch(v.el('ulModalBody').innerHTML,/扣费核对/);
+  v.context.location.hash='#tab=usage-logs&type=billing_unverified';assert.equal(v.readHash().type,'billing_unverified');
+});

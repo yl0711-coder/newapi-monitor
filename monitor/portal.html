@@ -106,11 +106,11 @@
   td{padding:8px 12px;font-size:14px;border-top:1px solid var(--border);white-space:nowrap}
   th.right,td.right{text-align:right}
   /* 矩阵:成员/余额/累计 锁左,范围锁右 */
-  .mxwrap{max-height:70vh;overflow:auto;position:relative;--mx-user-w:216px;--mx-user-text-w:188px;--mx-left-2:var(--mx-user-w);--mx-left-3:calc(var(--mx-user-w) + 80px)}
+  .mxwrap{max-height:70vh;overflow:auto;position:relative;--mx-user-w:216px;--mx-user-text-w:188px;--mx-left-2:var(--mx-user-w);--mx-bal-w:80px;--mx-left-3:calc(var(--mx-user-w) + var(--mx-bal-w))}
   .mxwrap table{border-collapse:separate;border-spacing:0;min-width:var(--portal-mx-table-min,560px);width:100%}
   .mxwrap thead th{position:sticky;top:0;background:var(--th-bg);z-index:3}
   .mxwrap td:first-child,.mxwrap th:first-child{position:sticky;left:0;background:var(--panel);z-index:2;width:var(--mx-user-w);min-width:var(--mx-user-w);max-width:var(--mx-user-w);box-sizing:border-box}
-  .mxwrap td:nth-child(2),.mxwrap th:nth-child(2){position:sticky;left:var(--mx-left-2);background:var(--panel);z-index:2;width:80px;min-width:80px;max-width:80px;box-sizing:border-box}
+  .mxwrap td:nth-child(2),.mxwrap th:nth-child(2){position:sticky;left:var(--mx-left-2);background:var(--panel);z-index:2;width:var(--mx-bal-w);min-width:var(--mx-bal-w);max-width:var(--mx-bal-w);box-sizing:border-box}
   .mxwrap td:nth-child(3),.mxwrap th:nth-child(3){position:sticky;left:var(--mx-left-3);background:var(--panel);z-index:2;width:118px;min-width:118px;max-width:118px;box-sizing:border-box;box-shadow:6px 0 8px -6px rgba(20,30,50,.16)}
   .mxwrap thead th:first-child,.mxwrap thead th:nth-child(2),.mxwrap thead th:nth-child(3){z-index:4;background:var(--panel)}
   .mxwrap td:last-child,.mxwrap th:last-child{position:sticky;right:0;background:var(--panel);z-index:2;box-shadow:-6px 0 8px -6px rgba(20,30,50,.16);min-width:88px}
@@ -129,6 +129,7 @@
   .mxwrap table.mx-summary-only td[colspan]{position:static;width:auto;min-width:0;max-width:none;box-shadow:none}
   .mxwrap table.mx-summary-only .ucell .u-name,.mxwrap table.mx-summary-only .ucell .u-mail{max-width:calc(var(--mx-summary-user-w) - 24px)}
   .mxwrap tbody tr.mxfoot td{position:sticky;bottom:0;background:var(--panel);z-index:3;border-top:2px solid var(--border);font-weight:700}
+  .mxwrap table:not(.mx-summary-only) tbody tr.mxfoot td:is(:first-child,:nth-child(2),:nth-child(3),:last-child){z-index:4} /* 横向滚动时，每日合计不能盖住两侧固定列 */
   .mxwrap tbody td .dash{color:#c4ccd8}
   .ucell{color:var(--accent);cursor:pointer;text-decoration:none;line-height:1.25;display:block;min-width:0}
   .ucell .u-name{display:block;max-width:var(--mx-user-text-w);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -194,11 +195,11 @@
      对齐 new-api 及主流中转站的日志表模式:首末列固定住"这行是谁/这行详情",
      中间字段不因宽度不够而被省略号吞掉,宁可多滚动、不丢信息。 */
   .logwrap{overflow-x:auto}
-  .logtable{min-width:1626px;table-layout:fixed}
+  .logtable{min-width:1471px;table-layout:fixed}
   .logtable th,.logtable td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .logtable col.c-time{width:180px}.logtable col.c-mem{width:200px}.logtable col.c-tok{width:180px}
-  .logtable col.c-grp{width:120px}.logtable col.c-type{width:70px}.logtable col.c-mdl{width:180px}
-  .logtable col.c-dur{width:170px}.logtable col.c-numq{width:140px}.logtable col.c-num{width:100px}.logtable col.c-cost{width:120px}.logtable col.c-detail{width:220px}
+  .logtable col.c-time{width:182px}.logtable col.c-mem{width:140px}.logtable col.c-dom{width:130px}.logtable col.c-tok{width:140px}
+  .logtable col.c-grp{width:110px}.logtable col.c-type{width:64px}.logtable col.c-mdl{width:165px}
+  .logtable col.c-dur{width:160px}.logtable col.c-numq{width:100px}.logtable col.c-num{width:80px}.logtable col.c-cost{width:110px}.logtable col.c-detail{width:220px}
   /* 成员列(首列)锁左:横向滚动查看其它列时,始终知道这行是谁的记录 */
   .logtable tr:not(.log-expand-row) td:first-child,.logtable th:first-child{position:sticky;left:0;z-index:2;background:var(--panel);box-shadow:6px 0 8px -6px rgba(20,30,50,.16)}
   .logtable thead th:first-child{z-index:4;background:var(--th-bg)}
@@ -223,8 +224,7 @@
   .dr-value.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
   /* 令牌/模型列内容常较长,不截断,允许比其它数值列宽一些,靠横向滚动看全 */
   .logtable td.tok-cell,.logtable td.mdl{overflow:visible;text-overflow:clip;white-space:normal;word-break:break-all}
-  /* 详情列(末列)锁右+单行截断；错误原文用页面内 Popover 悬停查看，列窄不占宽度。 */
-  .logtable tr:not(.log-expand-row) td:last-child,.logtable th:last-child{position:sticky;right:0;z-index:2;background:var(--panel);box-shadow:-6px 0 8px -6px rgba(20,30,50,.16)}
+  /* 详情列(末列)单行截断，不锁右：锁住会盖住输入、输出和费用。错误原文用页面内 Popover 悬停查看。 */
   /* 小屏保留横向滚动，不让两侧固定列遮住费用/Token；详情按标签、值上下排。 */
   @media(max-width:600px){
     .logtable tr:not(.log-expand-row) td:first-child,.logtable th:first-child,
@@ -233,7 +233,6 @@
     .log-expand-inner .dr-row{grid-template-columns:minmax(0,1fr);gap:3px;padding:8px 0}
     .log-expand-inner .dr-label{text-align:left}
   }
-  .logtable thead th:last-child{z-index:4;background:var(--th-bg)}
   /* 详情列:多行堆叠,首行深色/其余灰色小字,每行各自单行截断+省略号(对齐 new-api web/classic
      renderCompactDetailSummary,不是"首行+个数"标签) */
   .logtable td.dtl-cell{overflow:visible;white-space:normal;vertical-align:top;line-height:1.4;padding-top:6px;padding-bottom:6px}
@@ -316,6 +315,19 @@
 .bill-list td,.bill-list th{white-space:nowrap}.bill-list .num{text-align:right;font-variant-numeric:tabular-nums}.bill-list .bill-state{padding-left:32px}.bill-actions{display:inline-flex;gap:8px;align-items:center}
 @media(max-width:600px){.bill-list,.bill-list tbody{display:block}.bill-list thead{display:none}.bill-list tr{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:12px 0;border-bottom:1px solid var(--border)}.bill-list tr:last-child{border-bottom:0}.bill-list td,.bill-list .num,.bill-list .bill-state{display:block;padding:0;border:0;text-align:left;white-space:normal}.bill-list .bill-label{font-weight:600;order:-2}.bill-list .bill-state{order:-1;text-align:right}.bill-list td[data-label]:not(.bill-state){grid-column:1}.bill-list td[data-label]:not(.bill-state)::before{content:attr(data-label) " ";color:var(--muted);font-size:12px}.bill-list .bill-act{grid-column:2;grid-row:2/span 3;align-self:center}}
 @media(max-width:600px){.bill-type-suffix{display:none}:is(#monthlyContent,#periodContent){padding:12px!important}.bill-sheet th,.bill-sheet td{padding:9px 11px}}
+.domain-bill[hidden],.domain-pick[hidden]{display:none}
+.domain-pick{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.domain-pick select{background:#fdfdff;border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 11px;font:inherit}
+.domain-pick select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
+.dom-col{display:none}.domain-all col.dom-col{display:table-column}.domain-all th.dom-col,.domain-all td.dom-col{display:table-cell}
+.domain-all .logtable{min-width:1601px}
+.bal-dom{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+.domain-all .mxwrap table:not(.mx-summary-only) :is(td,th):nth-child(3){width:var(--mx-bal-w);min-width:var(--mx-bal-w);max-width:var(--mx-bal-w);box-shadow:none}
+.domain-all .mxwrap table:not(.mx-summary-only) :is(td,th):nth-child(4){position:sticky;left:calc(var(--mx-left-3) + var(--mx-bal-w));background:var(--panel);z-index:2;width:118px;min-width:118px;max-width:118px;box-sizing:border-box;box-shadow:6px 0 8px -6px rgba(20,30,50,.16)}
+.domain-all .mxwrap table:not(.mx-summary-only) thead th:nth-child(4){z-index:4}.domain-all .mxwrap table:not(.mx-summary-only) tbody tr.mxfoot td:nth-child(4){z-index:4}
+.domain-all .mxwrap table.mx-summary-only :is(td,th):nth-child(n+2){position:static;width:calc((100% - var(--mx-summary-user-w))/3);min-width:130px;box-shadow:none}
+.domain-loading #statBar,.domain-loading #listView,.domain-loading #logsView{opacity:.45;pointer-events:none}
+@media(max-width:600px){.domain-all .mxwrap table:not(.mx-summary-only) :is(td,th):is(:nth-child(2),:nth-child(3),:nth-child(4)){position:static;box-shadow:none}.domain-all .mxwrap table:not(.mx-summary-only) :is(thead th,.mxfoot td):is(:nth-child(2),:nth-child(3),:nth-child(4)){position:sticky;left:auto}.domain-all .mxwrap table:not(.mx-summary-only) tbody tr.mxfoot td:is(:nth-child(2),:nth-child(3),:nth-child(4)){z-index:3}}
 </style>
 </head>
 <body>
@@ -327,6 +339,8 @@
 <div class="vnav" id="vnav" style="margin-bottom:16px">
   <a data-v="overview" class="on">用量总览</a><a data-v="logs">使用日志</a><!--MONTHLY_STATEMENT_LINK-->
 </div>
+
+<p class="lognote domain-bill" id="domainBill" hidden></p>
 
 <section id="monthlyView" style="display:none" aria-label="月度账单">
   <div id="monthlyListBar" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px">
@@ -350,6 +364,7 @@
 <!-- 总览工具条:与中转站使用日志同款日期范围控件,配色仍客户端浅色 -->
 <div id="ovBar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
   <input type="text" id="ovRange" placeholder="选择日期范围(最长一年)" readonly>
+  <label class="domain-pick" hidden>域名<select class="domain-sel"></select></label>
   <span id="ovErr" style="color:var(--red);font-size:12px"></span>
   <input id="mxSearch" name="mx-filter-q" class="mx-search" placeholder="搜索用户(用户名 / 邮箱)" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')">
   <span class="rangenote" id="rangeNote" style="margin:0"></span>
@@ -358,6 +373,7 @@
 <!-- 日志工具条:与中转站同款双月日期范围选择器(仅使用日志视图) -->
 <div id="logsBar" style="display:none;align-items:center;gap:12px;flex-wrap:wrap">
   <input type="text" id="logRange" placeholder="选择日期范围(最长一年)" readonly>
+  <label class="domain-pick" hidden>域名<select class="domain-sel"></select></label>
   <span class="rangenote" id="logRangeNote" style="margin:0"></span>
 </div>
 
@@ -428,7 +444,7 @@
         · 时间为北京时间（UTC+8），费用单位为美元，保留 6 位小数<br>
         · 金额按原始日志展示；请结合“金额性质”和“计费来源”区分消费、退款与订阅抵扣，不直接混合求和<br>
         · 缓存分项不可直接与输入 Tokens 相加；计价依据请看“费用计算说明”，不适用或未记录的字段留空<br>
-        · UTF-8 CSV，常用字段独立成列；“费用计算说明”和“补充详情”可在 Excel / WPS 中开启自动换行<br><br>
+        · UTF-8 CSV，常用字段独立成列；“费用计算说明”和“补充详情”可在 Excel / WPS 中开启自动换行<span id="billHelp"><br><br>
         <b>消费账单 CSV</b>
         · 按当前日期及账户、令牌、分组、模型等筛选导出消费日志，不跟随日志类型筛选；不包含充值、退款、错误或登录记录<br>
         · 历史计费信息缺失时仍保留原始扣费；缺少原始扣费或包含订阅额度抵扣时暂不能生成账单，不会静默漏行<br>
@@ -436,7 +452,7 @@
         · 官方原价（美元）以 $ 标识，按本条日志计费依据计算；折扣前价格（元）按固定比例 ×7 换算，以 ¥ 标识；折后价格（元）为原始实际收费，不额外乘 7<br>
         · 北京时间精确到秒；Token 为整数；金额保留 6 位小数；折扣比例 = 折后价格 ÷ 折扣前价格，四舍五入最多保留 3 位小数（如 0.086 表示支付原价的 8.6%，不是 0.086%）<br>
         · 原价参考不是官方账单；未核验的原价、折扣或用量留空，不代表零值<br>
-        · 超过 5 万条请缩小时间范围，不截断；与日志导出共用每 5 分钟 1 次的成功下载限额
+        · 超过 5 万条请缩小时间范围，不截断；与日志导出共用每 5 分钟 1 次的成功下载限额</span>
       </span>
       </span>
     </div>
@@ -444,8 +460,8 @@
   <div class="card">
     <div class="logwrap">
       <table class="logtable">
-        <colgroup><col class="c-mem"><col class="c-time"><col class="c-tok"><col class="c-grp"><col class="c-type"><col class="c-mdl"><col class="c-dur"><col class="c-numq"><col class="c-num"><col class="c-cost"><col class="c-detail"></colgroup>
-        <thead><tr><th>成员</th><th>时间</th><th>令牌</th><th>分组</th><th>类型</th><th>模型</th><th>用时/首字</th>
+        <colgroup><col class="c-mem"><col class="c-time"><col class="c-dom dom-col"><col class="c-tok"><col class="c-grp"><col class="c-type"><col class="c-mdl"><col class="c-dur"><col class="c-numq"><col class="c-num"><col class="c-cost"><col class="c-detail"></colgroup>
+        <thead><tr><th>成员</th><th>时间</th><th class="dom-col">域名</th><th>令牌</th><th>分组</th><th>类型</th><th>模型</th><th>用时/首字</th>
           <th class="right">输入<span class="th-help" tabindex="0">?<span class="tip">保留本条日志的输入 Tokens 原值。不同计量口径下，缓存可能已包含在输入中；不能仅凭请求路径判断，也不要将缓存分项再次累加。可展开详情查看本条计费依据。</span></span></th>
           <th class="right">输出</th><th class="right">费用（美元）</th><th>详情</th></tr></thead>
         <tbody id="logTb"></tbody>
@@ -506,6 +522,14 @@ let logSeq=0,logAbort=null,logRowsCache=[];
 let lastLoadedRange={range:'7d',customFrom:'',customTo:''};
 
 let customFrom='',customTo='';
+// 客户用过的域名；空 = 只用 nexusapi.link，页面与请求都保持原样。
+const DOMAINS=/*PORTAL_DOMAINS*/[],BILL_DOMAIN='nexusapi.link';
+// 用过两个域名时默认合在一起看（all），域名只是筛选条件。
+const ALL_DOMAINS='all';
+let domain=DOMAINS.length>1?ALL_DOMAINS:DOMAINS.length?DOMAINS[0].name:'';
+const merged=()=>domain===ALL_DOMAINS;
+const domainQuery=name=>name&&name!==BILL_DOMAIN?'&domain='+encodeURIComponent(name):'';
+const domainParam=()=>merged()?'':domainQuery(domain);
 const cstDayStr=off=>{const d=new Date(Date.now()+8*3600*1000-(off||0)*86400000);return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-'+String(d.getUTCDate()).padStart(2,'0')};
 const addDaysStr=(value,n)=>{const [y,m,d]=value.split('-').map(Number),x=new Date(Date.UTC(y,m-1,d+n));return x.getUTCFullYear()+'-'+String(x.getUTCMonth()+1).padStart(2,'0')+'-'+String(x.getUTCDate()).padStart(2,'0')};
 function rangeDates(r){ // 所有自然日以服务端 Asia/Shanghai 口径为准，不受访问者浏览器时区影响
@@ -530,8 +554,179 @@ function cancelPortalDependentLoads(){
 }
 function restoreLastLoadedRange(){
   range=lastLoadedRange.range;customFrom=lastLoadedRange.customFrom;customTo=lastLoadedRange.customTo;
+  if(DOMAINS.length)restoreDomain();
   syncOvBar();
 }
+// ---- 两个域名：消费合在一起；余额不能通用，始终按域名分开。 ----
+// 两边编号会重复，只有“域名＋编号”才能指明一个账号，同一成员按用户名对应。
+async function readDomains(parts,url,opts){
+  const {from,to}=rangeDates(range);
+  const get=async(p,a,b)=>{
+    try{const r=await api(url(p,a,b)+domainQuery(p.domain)+(p.domain===BILL_DOMAIN?'':'&all_models=1'),opts);return {...p,data:r.ok?r.data:null};}
+    catch(e){if(e.name==='AbortError')throw e;return {...p,data:null};}
+  };
+  const got=await Promise.all(parts.map(p=>get(p,from,to)));
+  // 一边只补到部分日期时，另一边也只取相同日期，否则合计对不上。
+  const short=got.map(x=>x.data).find(d=>d&&d.range_partial);
+  if(!short)return got;
+  const r=[short,short.stats,ov].find(x=>x&&x.from&&x.to);
+  return !r?got:Promise.all(got.map(x=>x.data&&!x.data.range_partial?get(x,r.from,r.to):x));
+}
+const sumBy=(rows,f)=>rows.reduce((s,r)=>s+(+r[f]||0),0);
+function mergeRows(lists,keyOf){
+  const out=new Map();
+  lists.flat().forEach(r=>{
+    const k=keyOf(r),o=out.get(k);
+    if(!o){out.set(k,{...r});return;}
+    ['requests','tokens','cost_usd'].forEach(f=>{o[f]=(+o[f]||0)+(+r[f]||0);});
+  });
+  return [...out.values()];
+}
+const mergeDims=lists=>mergeRows(lists.map(x=>x||[]),r=>r.key||'').sort((a,b)=>b.cost_usd-a.cost_usd);
+// 每日趋势只单列两边都能准确算出的模型，其余进“其他模型”，每天总额不变。
+function mergeTrend(xs){
+  const named=xs.map(x=>new Set((x.daily_by_model||[]).filter(r=>!r.other).map(r=>r.model||'')));
+  const all=xs.map(x=>new Set((x.by_model||[]).map(r=>r.key||'')));
+  const known=k=>xs.every((x,i)=>named[i].has(k)||(!x.by_model_truncated&&!all[i].has(k)));
+  const models=mergeDims(xs.map(x=>x.by_model)).filter(r=>+r.cost_usd>0&&known(r.key||'')).slice(0,DAILY_STACK_TOP);
+  const top=new Set(models.map(r=>r.key||''));
+  const rows=xs.flatMap(x=>x.daily_by_model||[]).map(r=>!r.other&&top.has(r.model||'')?r:{...r,model:'其他',other:true});
+  return {by_model:models,daily_by_model:mergeRows([rows],r=>[r.date,!!r.other,r.model].join('|'))};
+}
+const joinNotes=list=>[...new Set(list.filter(Boolean))].join('；');
+function mergeOverview(got){
+  const ok=got.filter(x=>x.data);
+  if(!ok.length)return {ok:false,error:'加载失败，请重试'};
+  const lost=ok.length<got.length,first=ok[0].data,users=new Map(),keyOf={},cells=[];
+  ok.forEach(({domain:name,data})=>{
+    (data.users||[]).forEach(u=>{
+      let k='u:'+(u.username||name+'#'+u.user_id);
+      if(users.has(k)&&users.get(k).parts.some(p=>p.domain===name))k+='|'+name+'#'+u.user_id;
+      keyOf[name+'|'+u.user_id]=k;
+      const m=users.get(k)||{user_id:k,username:u.username||'#'+u.user_id,email:'',total_usd:0,parts:[]};
+      m.email=m.email||u.email||'';m.total_usd+=+u.total_usd||0;
+      m.parts.push({domain:name,user_id:u.user_id,balance_usd:u.balance_usd,total_used_usd:u.total_used_usd});
+      users.set(k,m);
+    });
+    (data.cells||[]).forEach(c=>{const k=keyOf[name+'|'+c.user_id];if(k)cells.push({user_id:k,date:c.date,cost_usd:c.cost_usd});});
+  });
+  const list=[...users.values()];
+  list.forEach(u=>{u.total_used_usd=lost||u.parts.some(p=>p.total_used_usd==null)?null:sumBy(u.parts,'total_used_usd');});
+  list.sort((a,b)=>(b.total_used_usd||0)-(a.total_used_usd||0)||b.total_usd-a.total_usd||a.username.localeCompare(b.username));
+  const any=f=>ok.some(x=>x.data[f]),every=f=>!lost&&ok.every(x=>x.data[f]!==false),notes=f=>joinNotes(ok.map(x=>x.data[f]));
+  const wait='部分数据正在更新，请稍后刷新',short=ok.map(x=>x.data).find(d=>d.range_partial)||first;
+  return {ok:true,data:{group_name:first.group_name,from:short.from,to:short.to,requested_from:first.requested_from,requested_to:first.requested_to,days:short.days,
+    range_partial:any('range_partial'),range_message:notes('range_message'),lost,users:list,cells:mergeRows([cells],c=>c.user_id+'|'+c.date),
+    ...mergeTrend(ok.map(x=>x.data)),
+    trend_available:every('trend_available'),trend_stale:any('trend_stale'),trend_message:lost?wait:notes('trend_message'),
+    matrix_available:every('matrix_available'),matrix_stale:any('matrix_stale'),matrix_message:lost?wait:notes('matrix_message'),
+    live_projection_applied:any('live_projection_applied'),live_projection_message:notes('live_projection_message')}};
+}
+function mergeBreakdown(got){
+  const ds=got.map(x=>x.data),off=ds.find(d=>!d||d.available===false);
+  if(off!==undefined)return {ok:true,data:{available:false,message:off&&off.message}};
+  const any=f=>ds.some(d=>d[f]),notes=f=>joinNotes(ds.map(d=>d[f]));
+  return {ok:true,data:{by_group:mergeDims(ds.map(d=>d.by_group)),by_model:mergeDims(ds.map(d=>d.by_model)),
+    by_group_truncated:any('by_group_truncated'),by_model_truncated:any('by_model_truncated'),
+    range_partial:any('range_partial'),range_message:notes('range_message'),stale:any('stale'),message:notes('message')}};
+}
+function mergeDetail(got){
+  if(got.some(x=>!x.data))return {ok:false,error:'成员详情加载失败，请重试'};
+  const ds=got.map(x=>x.data),st=ds.map(d=>d.stats||{}),sums=st.map(x=>x.summary||{});
+  const any=f=>ds.some(d=>d[f]),every=f=>ds.every(d=>d[f]!==false),notes=f=>joinNotes(ds.map(d=>d[f])),trend=mergeTrend(st);
+  const tokens=got.flatMap(x=>(x.data.by_token||[]).map(t=>({...t,domain:x.domain})));
+  tokens.sort((a,b)=>!!a.deleted-!!b.deleted||(+b.cost_usd||0)-(+a.cost_usd||0)||(+b.total_cost_usd||0)-(+a.total_cost_usd||0));
+  return {ok:true,data:{stats:{summary:{cost_usd:sumBy(sums,'cost_usd'),requests:sumBy(sums,'requests'),tokens:sumBy(sums,'tokens')},
+      by_group:mergeDims(st.map(x=>x.by_group)),by_model:mergeDims(st.map(x=>x.by_model)),
+      by_group_truncated:st.some(x=>x.by_group_truncated),by_model_truncated:st.some(x=>x.by_model_truncated),
+      trend_models:trend.by_model,daily_by_model:trend.daily_by_model},
+    balances:got.map(x=>({domain:x.domain,balance_usd:x.data.balance_usd})),
+    total_used_usd:ds.some(d=>d.total_used_usd==null)?null:sumBy(ds,'total_used_usd'),by_token:tokens,
+    stats_available:every('stats_available'),stats_message:notes('stats_message'),range_partial:any('range_partial'),range_message:notes('range_message'),
+    data_stale:any('data_stale'),data_message:notes('data_message'),token_data_available:every('token_data_available'),token_data_message:notes('token_data_message'),
+    live_projection_applied:any('live_projection_applied'),live_projection_message:notes('live_projection_message')}};
+}
+// 有域名没读到时，成员在哪些域名有账号并不确定，不能只按读到的那边给出结果。
+const MEMBER_WAIT='部分数据正在更新，请稍后刷新';
+const memberUnsure=uid=>!!uid&&merged()&&!!ov.lost;
+const memberParts=uid=>((ov.users||[]).find(u=>u.user_id===uid)||{}).parts||[];
+async function readOverview(from,to,opts){
+  if(!merged())return api(`/api/overview?from=${from}&to=${to}${domainParam()}`,opts);
+  return mergeOverview(await readDomains(DOMAINS.map(d=>({domain:d.name})),(p,a,b)=>`/api/overview?from=${a}&to=${b}`,opts));
+}
+async function readBreakdown(from,to,opts){
+  if(!merged())return api(`/api/breakdown?from=${from}&to=${to}${domainParam()}`,opts);
+  return mergeBreakdown(await readDomains(DOMAINS.map(d=>({domain:d.name})),(p,a,b)=>`/api/breakdown?from=${a}&to=${b}`,opts));
+}
+async function readMember(uid,from,to,opts){
+  if(!merged())return api(`/api/user?uid=${uid}&from=${from}&to=${to}${domainParam()}`,opts);
+  if(memberUnsure(uid))return {ok:false,error:MEMBER_WAIT};
+  const parts=memberParts(uid);
+  if(!parts.length)return {ok:false,error:'成员详情加载失败，请重试'};
+  return mergeDetail(await readDomains(parts,(p,a,b)=>`/api/user?uid=${p.user_id}&from=${a}&to=${b}`,opts));
+}
+// 日志按时间混排：两边各取一页，合成 50 条，各自记住用到哪一条。
+const LOG_PAGE=50;
+async function readMergedLogs(cursor,opts){
+  if(memberUnsure($('logMember').value))return {ok:false,error:MEMBER_WAIT};
+  const at=cursor||{},got=await Promise.all(logDomains().map(async name=>at[name]==='end'?{name,rows:[],cursors:[],more:false}
+    :api(`/api/logs?${logQuery(name)}&row_cursors=1&cursor=${encodeURIComponent(at[name]||'0')}`,opts).then(d=>({name,d,rows:d.rows||[],cursors:d.row_cursors||[],more:!!d.has_more}))));
+  const bad=got.find(x=>x.d&&(!x.d.ok||logContractError(x.d)||x.cursors.length!==x.rows.length));
+  if(bad)return bad.d.ok&&!logContractError(bad.d)?{ok:false,error:'查询失败,请稍后重试'}:bad.d;
+  const rows=[],used=got.map(()=>0);
+  while(rows.length<LOG_PAGE){
+    let next=-1;
+    got.forEach((x,i)=>{const r=x.rows[used[i]];if(r&&(next<0||r.created_at>got[next].rows[used[next]].created_at))next=i;});
+    if(next<0)break;
+    rows.push({...got[next].rows[used[next]++],domain:got[next].name});
+  }
+  const to={};let more=false;
+  got.forEach((x,i)=>{
+    const left=used[i]<x.rows.length||x.more;more=more||left;
+    to[x.name]=!left?'end':used[i]?x.cursors[used[i]-1]:at[x.name]||'0';
+  });
+  return {ok:true,log_contract:1,rows,has_more:more,next_cursor:to};
+}
+function renderDomains(){
+  const many=DOMAINS.length>1;
+  document.body.classList.toggle('domain-all',merged());
+  $('domainBill').hidden=!many||view!=='monthly';
+  $('domainBill').textContent=`本页账单为 ${BILL_DOMAIN} 的消费与余额。`;
+  document.querySelectorAll('.domain-pick').forEach(e=>{e.hidden=!many;});
+  if(!many)return;
+  document.querySelectorAll('.domain-sel').forEach(sel=>{
+    if(!sel.options.length)sel.innerHTML=[[ALL_DOMAINS,'全部'],...DOMAINS.map(d=>[d.name,d.name])].map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('');
+    sel.value=domain;
+  });
+}
+function domainLoaded(){document.body.classList.remove('domain-loading');syncDomainFilters();renderDomains();}
+// 只列出该域名有的日志类型；没有的查询条件和账单导出不显示。
+function syncDomainFilters(){
+  const d=DOMAINS.find(x=>x.name===domain)||{},types=(d.types||[]).map(String),typ=$('logType');
+  [...typ.options].forEach(o=>{o.hidden=o.disabled=!!(types.length&&o.value&&!types.includes(o.value));});
+  if(types.length&&typ.value&&!types.includes(typ.value))typ.value='';
+  const main=domain===BILL_DOMAIN,bill=main||merged();
+  $('logDetailKw').style.display=main?'':'none';if(!main)$('logDetailKw').value='';
+  $('billBtn').style.display=bill?'':'none';
+  $('billBtn').textContent=merged()?`⬇ 导出账单（${BILL_DOMAIN}）`:'⬇ 导出账单';
+  $('billResumeBtn').style.display=bill?'':'none';
+  $('billHelp').style.display=bill?'':'none';
+}
+function switchDomain(name){
+  if(name===domain)return;
+  if(exporting||(name!==ALL_DOMAINS&&!DOMAINS.some(d=>d.name===name))){renderDomains();return;}
+  if(detailUid){detailTok=null;backToList();if(view!=='overview')$('listView').style.display='none';}
+  hideLogRawTip();domain=name;logDirty=true;
+  syncDomainFilters();renderDomains();
+  document.body.classList.add('domain-loading');load();
+}
+function restoreDomain(){
+  document.body.classList.remove('domain-loading');
+  const back=lastLoadedRange.domain;
+  if(back&&back!==domain){domain=back;syncDomainFilters();if(view==='logs')loadLogs(true);}
+  renderDomains();
+}
+document.querySelectorAll('.domain-sel').forEach(s=>s.addEventListener('change',()=>switchDomain(s.value)));
 // 天数(含两端);超过一年由此拦下,与服务端 maxUsageDays 一致
 function spanDays(from,to){return Math.round((new Date(to)-new Date(from))/86400000)+1;}
 async function api(url,options){
@@ -548,11 +743,12 @@ async function load(){
   cancelPortalDependentLoads();
   const {from,to}=rangeDates(range);
   try{
-    const d=await api(`/api/overview?from=${from}&to=${to}`,{signal:overviewAbort.signal});
+    const d=await readOverview(from,to,{signal:overviewAbort.signal});
     if(seq!==overviewSeq)return;
     if(!d.ok){restoreLastLoadedRange();$('ovErr').textContent=d.error||'加载失败，请重试';return;}
     ov=d.data;
-    lastLoadedRange={range,customFrom,customTo};
+    lastLoadedRange={range,customFrom,customTo,domain};
+    if(DOMAINS.length)domainLoaded();
     $('ovErr').textContent='';
     $('coName').textContent=ov.group_name||'';
     const rangeLabel=ov.range_partial
@@ -573,7 +769,7 @@ async function load(){
     if(ov.matrix_available===false)renderBreakdownUnavailable('分组与模型统计未加载：每日消费明细暂不可用');
     else loadBreakdown();
     fillMemberSelect();
-    if(detailUid&&view==='overview'){detailTok?loadTokenDetail(detailTok.tid,detailTok.name):loadDetail(detailUid);} // 切范围时明细页(成员/令牌)跟着刷新
+    if(detailUid&&view==='overview'){detailTok?loadTokenDetail(detailTok.tid,detailTok.name,detailTok.domain):loadDetail(detailUid);} // 切范围时明细页(成员/令牌)跟着刷新
     if(view==='logs')loadLogs(true);    // 日志视图下切范围 → 重新拉第一页
     else logDirty=true;                 // 总览里改的范围:回日志视图时强制重拉,防止显旧窗口数据
   }catch(e){
@@ -583,10 +779,15 @@ async function load(){
 // 成员下拉:来自已加载的总览成员(值=user_id)
 function fillMemberSelect(){
   const sel=$('logMember');if(!sel)return;
-  const cur=sel.value;
+  const cur=sel.value,name=cur&&sel.selectedOptions[0]?sel.selectedOptions[0].textContent:'';
   const us=(ov.users||[]).slice().sort((a,b)=>(a.username||'').localeCompare(b.username||''));
-  sel.innerHTML='<option value="">全部成员</option>'+us.map(u=>`<option value="${u.user_id}">${esc(u.username||('#'+u.user_id))}</option>`).join('');
-  if(cur&&us.some(u=>String(u.user_id)===cur))sel.value=cur; else sel.value='';
+  sel.innerHTML='<option value="">全部成员</option>'+us.map(u=>`<option value="${esc(u.user_id)}">${esc(u.username||('#'+u.user_id))}</option>`).join('');
+  // 编号只在同一个域名内有效；换域名后按用户名找，“#编号”不是用户名。
+  const moved=sel.dataset.domain!==domain;sel.dataset.domain=domain;
+  const same=!cur?null:moved?(/^#\d+$/.test(name)?null:us.find(u=>u.username===name)):us.find(u=>String(u.user_id)===cur);
+  if(!same&&cur&&memberUnsure(cur)){ // 成员可能在没读到的域名里：保留选择，不悄悄变成全部成员
+    const key=moved?'u:'+name:cur;sel.innerHTML+=`<option value="${esc(key)}">${esc(name)}</option>`;sel.value=key;
+  }else sel.value=same?String(same.user_id):'';
   cboxSetDisplay('logMember');
 }
 // 可搜索下拉：成员只能选名单项；模型/分组还允许提交精确文本，以覆盖只出现在错误日志里的值。
@@ -639,7 +840,7 @@ async function loadBreakdown(){
   breakdownAbort=new AbortController();
   const {from,to}=rangeDates(range);
   try{
-    const d=await api(`/api/breakdown?from=${from}&to=${to}`,{signal:breakdownAbort.signal});
+    const d=await readBreakdown(from,to,{signal:breakdownAbort.signal});
     if(seq!==breakdownSeq)return;
     if(!d.ok||!d.data||d.data.available===false){renderBreakdownUnavailable((d.data&&d.data.message)||d.error||'分组与模型统计暂不可用，其他用量数据正常');return;}
     const note=d.data.range_partial
@@ -799,16 +1000,30 @@ function renderModelPie(ch,id,rows){
     series:[{type:'pie',radius:['46%','70%'],center:['27%','50%'],avoidLabelOverlap:true,itemStyle:{borderColor:'#f7f8fb',borderWidth:2},label:{show:false},data}]
   });
 }
+// 取不到时返回 null，显示“—”，不能写成 $0.00，也不能显示少算的合计。
+// nexusapi.link 已删除的成员一直没有数值，仍合计其余成员。
+function knownSum(rows,name,f){
+  const miss=r=>r[f]==null;
+  return rows.length&&(name===BILL_DOMAIN?rows.every(miss):rows.some(miss))?null:sumBy(rows,f);
+}
+const domainRows=(us,name)=>us.flatMap(u=>u.parts).filter(p=>p.domain===name);
+function fmtUsedTotal(us){
+  const sums=merged()?DOMAINS.map(d=>knownSum(domainRows(us,d.name),d.name,'total_used_usd')):[knownSum(us,domain||BILL_DOMAIN,'total_used_usd')];
+  return ov.lost||sums.includes(null)?'—':fmtCost(sums.reduce((a,b)=>a+b,0));
+}
 function renderStat(){
   const us=ov.users||[];
-  let used=0,rangeSum=0,bal=0,balKnown=false;
-  us.forEach(u=>{used+=(+u.total_used_usd||0);rangeSum+=(+u.total_usd||0);if(u.balance_usd!=null){bal+=(+u.balance_usd);balKnown=true}});
+  const rangeSum=sumBy(us,'total_usd');
+  const money=(rows,name)=>{const v=rows.length?knownSum(rows,name,'balance_usd'):null;return v==null?'—':fmtCost(v);};
   const matrixAvailable=!(ov&&ov.matrix_available===false);
 	const rangePartial=!!(ov&&ov.range_partial);
+  const balances=merged()?DOMAINS.map(d=>{
+    return `<span class="s"><span class="sl">当前余额 · ${esc(d.name)}</span><span class="sv green">${money(domainRows(us,d.name),d.name)}</span></span>`;
+  }).join('<span class="div"></span>'):`<span class="s"><span class="sl">当前总余额</span><span class="sv green">${money(us,domain||BILL_DOMAIN)}</span></span>`;
   $('statBar').innerHTML=
-    `<span class="s"><span class="sl">累计总消耗</span><span class="sv amber" title="终身累计,不受日期范围影响">${fmtCost(used)}</span></span><span class="div"></span>`
+    `<span class="s"><span class="sl">累计总消耗</span><span class="sv amber" title="终身累计,不受日期范围影响">${fmtUsedTotal(us)}</span></span><span class="div"></span>`
    +`<span class="s"><span class="sl">${rangePartial?'已展示范围消费':'范围消费'}</span><span class="sv" title="${matrixAvailable?(rangePartial?'当前已展示日期范围内消费合计':'所选日期范围内消费合计'):'每日消费明细暂不可用'}">${matrixAvailable?fmtCost(rangeSum):'—'}</span></span><span class="div"></span>`
-   +`<span class="s"><span class="sl">当前总余额</span><span class="sv green">${balKnown?fmtCost(bal):'—'}</span></span><span class="div"></span>`
+   +balances+'<span class="div"></span>'
    +`<span class="s"><span class="sl">成员数</span><span class="sv">${us.length}</span></span>`;
 }
 let mxSearch='',mxPage=1,portalMatrixUsers=[];const MX_PAGE=20;
@@ -837,9 +1052,10 @@ function sizePortalMatrixUserColumn(users,dayCount){
   const width=Math.min(maxWidth,Math.max(minWidth,longest+28));
   wrap.style.setProperty('--mx-user-w',width+'px');
   wrap.style.setProperty('--mx-user-text-w',Math.max(160,width-24)+'px');
+  const bal=merged()?116:80,balCols=merged()?DOMAINS.length:1;wrap.style.setProperty('--mx-bal-w',bal+'px');
   wrap.style.setProperty('--mx-left-2',width+'px');
-  wrap.style.setProperty('--mx-left-3',(width+80)+'px');
-  const minimumWidth=width+80+118+Math.max(1,dayCount)*72+88;
+  wrap.style.setProperty('--mx-left-3',(width+bal)+'px');
+  const minimumWidth=width+bal*balCols+118+Math.max(1,dayCount)*72+88;
   table.style.setProperty('--portal-mx-table-min',minimumWidth+'px');
 }
 function renderMatrix(){
@@ -854,26 +1070,31 @@ function renderMatrix(){
   sizePortalMatrixUserColumn(us,matrixAvailable?days.length:0);
   const memberCell=u=>{
     const uname=u.username||('#'+u.user_id),uTitle=uname+(u.email?' · '+u.email:'');
-    return `<a class="ucell" data-uid="${u.user_id}" title="${esc(uTitle)}"><span class="u-name">${esc(uname)}</span><span class="u-mail">${esc(u.email||'')}</span></a>`;
+    return `<a class="ucell" data-uid="${esc(u.user_id)}" title="${esc(uTitle)}"><span class="u-name">${esc(uname)}</span><span class="u-mail">${esc(u.email||'')}</span></a>`;
   };
-  const balanceCell=u=>u.balance_usd==null?'<span class="muted">—</span>':(u.balance_usd<0?`<span style="color:var(--red);font-weight:600">${fmtCost(u.balance_usd)}</span>`:`<span style="color:var(--green)">${fmtCost(u.balance_usd)}</span>`);
+  const amountCell=u=>u.balance_usd==null?'<span class="muted">—</span>':(u.balance_usd<0?`<span style="color:var(--red);font-weight:600">${fmtCost(u.balance_usd)}</span>`:`<span style="color:var(--green)">${fmtCost(u.balance_usd)}</span>`);
+  // 余额每个域名一列，域名写在表头，每位成员始终只占一行。
+  const td=v=>`<td class="right num">${v}</td>`;
+  const balanceCells=u=>merged()?DOMAINS.map(d=>td(amountCell(u.parts.find(p=>p.domain===d.name)||{}))).join(''):td(amountCell(u));
+  const balanceHead=merged()?DOMAINS.map(d=>`<th class="right" style="color:var(--green)">余额<span class="bal-dom">${esc(d.name)}</span></th>`).join('')
+    :'<th class="right" style="color:var(--green)">余额</th>';
+  const balanceFoot=merged()?DOMAINS.map(()=>'<td></td>').join(''):'<td></td>',fixedCols=merged()?DOMAINS.length+2:3;
   const usedCell=u=>u.total_used_usd==null?'<span class="muted">—</span>':`<b style="color:var(--amber)">${fmtCost(u.total_used_usd)}</b>`;
   if(!matrixAvailable){
-    $('thMx').innerHTML='<tr><th>成员</th><th class="right" style="color:var(--green)">余额</th><th class="right" style="color:var(--amber)" title="终身累计,不受日期范围影响">累计总消耗</th></tr>';
-    if(!us.length){$('tbMx').innerHTML=`<tr><td colspan="3" class="muted" style="text-align:center;padding:22px">${q?'无匹配成员':'暂无成员数据'}</td></tr>`;$('mxPager').innerHTML='';return;}
+    $('thMx').innerHTML='<tr><th>成员</th>'+balanceHead+'<th class="right" style="color:var(--amber)" title="终身累计,不受日期范围影响">累计总消耗</th></tr>';
+    if(!us.length){$('tbMx').innerHTML=`<tr><td colspan="${fixedCols}" class="muted" style="text-align:center;padding:22px">${q?'无匹配成员':'暂无成员数据'}</td></tr>`;$('mxPager').innerHTML='';return;}
     const pages=Math.ceil(us.length/MX_PAGE);if(mxPage>pages)mxPage=pages;if(mxPage<1)mxPage=1;
     const pageUsers=us.slice((mxPage-1)*MX_PAGE,mxPage*MX_PAGE);
-    const knownUsed=us.reduce((s,u)=>s+(+u.total_used_usd||0),0);
-    $('tbMx').innerHTML=`<tr><td colspan="3" class="muted" style="text-align:center;padding:14px">${esc((ov&&ov.matrix_message)||'每日消费明细暂不可用，余额和累计消耗仍可查看')}</td></tr>`
-      +pageUsers.map(u=>`<tr><td>${memberCell(u)}</td><td class="right num">${balanceCell(u)}</td><td class="right num">${usedCell(u)}</td></tr>`).join('')
-      +`<tr class="mxfoot"><td>合计${q?'(筛选)':''}</td><td></td><td class="right num" style="color:var(--amber)">${fmtCost(knownUsed)}</td></tr>`;
+    $('tbMx').innerHTML=`<tr><td colspan="${fixedCols}" class="muted" style="text-align:center;padding:14px">${esc((ov&&ov.matrix_message)||'每日消费明细暂不可用，余额和累计消耗仍可查看')}</td></tr>`
+      +pageUsers.map(u=>`<tr><td>${memberCell(u)}</td>${balanceCells(u)}<td class="right num">${usedCell(u)}</td></tr>`).join('')
+      +`<tr class="mxfoot"><td>合计${q?'(筛选)':''}</td>${balanceFoot}<td class="right num" style="color:var(--amber)">${fmtUsedTotal(us)}</td></tr>`;
     renderMxPager(us.length,pages);return;
   }
   const cell=new Map();let maxCost=0;
   (ov.cells||[]).forEach(c=>{cell.set(c.user_id+'|'+c.date,c);if(c.cost_usd>maxCost)maxCost=c.cost_usd});
   const heat=v=>v>0&&maxCost>0?` style="background:rgba(var(--heat),${(0.07+0.30*Math.sqrt(v/maxCost)).toFixed(3)})"`:'';
-  const colspan=days.length+4;
-  $('thMx').innerHTML='<tr><th>成员</th><th class="right" style="color:var(--green)">余额</th><th class="right" style="color:var(--amber)" title="终身累计,不受日期范围影响">累计总消耗</th>'
+  const colspan=days.length+fixedCols+1;
+  $('thMx').innerHTML='<tr><th>成员</th>'+balanceHead+'<th class="right" style="color:var(--amber)" title="终身累计,不受日期范围影响">累计总消耗</th>'
     +days.map(d=>`<th class="right" title="${esc(d)} · 单元格显示消费">${esc(d.slice(5))}</th>`).join('')+`<th class="right" title="${rangePartial?'当前已展示日期范围内消费合计':'所选日期范围内消费合计'}">${rangePartial?'已展示范围消费':'范围消费'}</th></tr>`;
   if(!us.length){$('tbMx').innerHTML=`<tr><td colspan="${colspan}" class="muted" style="text-align:center;padding:22px">${q?'无匹配成员':'暂无成员数据'}</td></tr>`;$('mxPager').innerHTML='';return}
   // 合计/列汇总按全部(筛选后)成员算,不随分页变化
@@ -889,9 +1110,9 @@ function renderMatrix(){
       tds+=`<td class="right num"${c?heat(c.cost_usd):''}${c?` title="${esc(day)} · 消费 $${c.cost_usd.toFixed(4)}"`:''}>${c?fmtCell(c.cost_usd):'<span class="dash">—</span>'}</td>`;
     }
     return `<tr><td>${memberCell(u)}</td>`
-      +`<td class="right num">${balanceCell(u)}</td><td class="right num">${usedCell(u)}</td>${tds}<td class="right num">${fmtCost(u.total_usd)}</td></tr>`;
+      +`${balanceCells(u)}<td class="right num">${usedCell(u)}</td>${tds}<td class="right num">${fmtCost(u.total_usd)}</td></tr>`;
   }).join('')
-  +`<tr class="mxfoot"><td>合计${q?'(筛选)':''}</td><td></td><td class="right num" style="color:var(--amber)">${fmtCost(us.reduce((s,u)=>s+(+u.total_used_usd||0),0))}</td>`
+  +`<tr class="mxfoot"><td>合计${q?'(筛选)':''}</td>${balanceFoot}<td class="right num" style="color:var(--amber)">${fmtUsedTotal(us)}</td>`
   +days.map(d=>`<td class="right num">${d in daySum?fmtCell(daySum[d]):'<span class="dash">—</span>'}</td>`).join('')
   +`<td class="right num">${fmtCost(us.reduce((s,u)=>s+(+u.total_usd||0),0))}</td></tr>`;
   renderMxPager(us.length,pages);
@@ -963,7 +1184,7 @@ async function loadDetail(uid){
   const {from,to}=rangeDates(range);
   hideStalePortalDetail();
   try{
-    const d=await api(`/api/user?uid=${uid}&from=${from}&to=${to}`,{signal:detailAbort.signal});
+    const d=await readMember(uid,from,to,{signal:detailAbort.signal});
     if(seq!==detailSeq||view!=='overview')return;
     if(!d.ok){$('ovErr').textContent=d.error||'成员详情加载失败，请重试';return;}
     $('ovErr').textContent='';
@@ -989,29 +1210,31 @@ async function loadDetail(uid){
     const cards=[
       ['累计总消耗',d.data.total_used_usd==null?'—':fmtCost(d.data.total_used_usd),'var(--amber)'],
       [rangePartial?'已展示范围消费':'范围消费',statsAvailable?fmtCost(s.cost_usd):'—','var(--text)'],
-      ['余额',d.data.balance_usd==null?'—':fmtCost(d.data.balance_usd),'var(--green)'],
+      ...(merged()?d.data.balances.map(b=>['余额 · '+esc(b.domain),b.balance_usd==null?'—':fmtCost(b.balance_usd),'var(--green)'])
+        :[['余额',d.data.balance_usd==null?'—':fmtCost(d.data.balance_usd),'var(--green)']]),
       ['请求数',statsAvailable?(s.requests||0).toLocaleString('en-US'):'—','var(--text)'],
       ['Tokens',statsAvailable?`<span title="${fmtNum(s.tokens)} tokens">${fmtCompact(s.tokens)}</span>`:'—','var(--text)'],
     ];
     $('dCards').innerHTML=cards.map(([l,v,col,cls])=>`<div class="stat-card${cls?' '+cls:''}"><div class="stat-label">${l}</div><div class="stat-value num" style="color:${col}">${v}</div></div>`).join('');
-    drawDailyChart(st.daily,st.daily_by_model,st.by_model,statsAvailable?'':statsMessage);
+    drawDailyChart(st.daily,st.daily_by_model,st.trend_models||st.by_model,statsAvailable?'':statsMessage);
   }catch(e){if(e.name!=='AbortError'&&seq===detailSeq)$('ovErr').textContent='成员详情加载失败，请重试';}
 }
 // 令牌详情:成员详情下钻一层;同一详情面板换令牌口径渲染,按令牌卡隐藏(单令牌无此维度)
-async function loadTokenDetail(tid,tname){
+async function loadTokenDetail(tid,tname,dom=domain){
   const seq=++detailSeq;
   if(detailAbort)detailAbort.abort();
   detailAbort=new AbortController();
   $('detailDataState').textContent='';
   const {from,to}=rangeDates(range);
   hideStalePortalDetail();
-  const uid=detailUid;
+  const uid=detailUid,account=merged()?(memberParts(uid).find(p=>p.domain===dom)||{}).user_id:uid;
+  if(account==null){$('ovErr').textContent=MEMBER_WAIT;return;}
   try{
-    const d=await api(`/api/user?uid=${uid}&token_id=${tid}&from=${from}&to=${to}`,{signal:detailAbort.signal});
+    const d=await api(`/api/user?uid=${account}&token_id=${tid}&from=${from}&to=${to}${domainQuery(dom)}`,{signal:detailAbort.signal});
     if(seq!==detailSeq||view!=='overview')return;
     if(!d.ok){$('ovErr').textContent=d.error||'令牌详情加载失败，请重试';return;}
     $('ovErr').textContent='';
-    detailTok={tid,name:tname};detailRangeKey=from+'|'+to;
+    detailTok={tid,name:tname,domain:dom};detailRangeKey=from+'|'+to;
     const u=(ov.users||[]).find(x=>x.user_id===uid)||{};
     $('listView').style.display='none';$('detail').style.display='block';
     $('tokCard').style.display='none';
@@ -1023,14 +1246,14 @@ async function loadTokenDetail(tid,tname){
       ?(rangePartial?` · 历史数据补全中：${d.data.range_message||'当前显示已完成的日期范围'}`:(d.data.data_stale?` · ${d.data.data_message||'当前显示最近一次成功统计'}`:''))
       :` · ${statsMessage}`;
     const meta=d.data.token;
-    $('dTitle').textContent=(u.username||('#'+uid))+' / '+((meta&&meta.name)||tname)+((meta&&meta.deleted)?'(已删除)':'');
+    $('dTitle').textContent=(u.username||('#'+uid))+' / '+((meta&&meta.name)||tname)+((meta&&meta.deleted)?'(已删除)':'')+(merged()?' · '+dom:'');
     const st=d.data.stats||{},s=st.summary||{};
     renderDim('thBdGroupD','tbBdGroupD',st.by_group,st.by_group_truncated,statsAvailable?'':statsMessage);
     renderDim('thModel','tbModel',st.by_model,st.by_model_truncated,statsAvailable?'':statsMessage);
     dModelPieCh=getCh(dModelPieCh,'dModelPie');
     if(statsAvailable)renderModelPie(dModelPieCh,'dModelPie',st.by_model);else emptyChart(dModelPieCh,'dModelPie','范围统计暂不可用');
     const cards=[
-      ['密钥',meta&&meta.masked_key?`<span style="font-size:14px" class="maskkey" oncopy="return false" oncontextmenu="return false">${esc(meta.masked_key)}</span>`:'—','var(--text)','stat-card-wide'],
+      ...(domainQuery(dom)?[]:[['密钥',meta&&meta.masked_key?`<span style="font-size:14px" class="maskkey" oncopy="return false" oncontextmenu="return false">${esc(meta.masked_key)}</span>`:'—','var(--text)','stat-card-wide']]),
       ['累计总消耗',meta&&meta.total_cost_usd!=null?fmtCost(meta.total_cost_usd):'—','var(--amber)'],
       [rangePartial?'已展示范围消费':'范围消费',statsAvailable?fmtCost(s.cost_usd):'—','var(--text)'],
       ['请求数',statsAvailable?(s.requests||0).toLocaleString('en-US'):'—','var(--text)'],
@@ -1054,21 +1277,22 @@ function renderDim(thId,tbId,rows,truncated,unavailableMessage){
 // 该用户全部现存令牌都列出(范围内零用量补0);已删除但范围内有消费的沉底单独分区+标记,保证分项加总=范围消耗合计
 // 累计总消耗=创建至今终身值,"—"=令牌已不可查(硬删/老日志)
 function renderTokens(rows,unavailable,rangePartial){
-  $('thTok').innerHTML=`<tr><th>所属用户</th><th>令牌名称</th><th>密钥</th><th>分组</th><th class="right">请求</th><th class="right">Tokens</th><th class="right">${rangePartial?'已展示范围消费':'范围消费'}</th><th class="right">累计总消耗</th></tr>`;
+  const noKey=!!domainParam(),cols=(noKey?7:8)+(merged()?1:0); // 该域名不提供密钥，整列不显示
+  $('thTok').innerHTML=`<tr><th>所属用户</th>${merged()?'<th>域名</th>':''}<th>令牌名称</th>${noKey?'':'<th>密钥</th>'}<th>分组</th><th class="right">请求</th><th class="right">Tokens</th><th class="right">${rangePartial?'已展示范围消费':'范围消费'}</th><th class="right">累计总消耗</th></tr>`;
   rows=rows||[];
-  if(!rows.length){$('tbTok').innerHTML=`<tr><td colspan="8" class="muted" style="text-align:center;padding:16px">${unavailable?'令牌明细暂不可用，请稍后刷新':'该用户暂无令牌记录'}</td></tr>`;return}
+  if(!rows.length){$('tbTok').innerHTML=`<tr><td colspan="${cols}" class="muted" style="text-align:center;padding:16px">${unavailable?'令牌明细暂不可用，请稍后刷新':'该用户暂无令牌记录'}</td></tr>`;return}
   const tr=r=>{
     const mk=r.masked_key?`<span class="maskkey" oncopy="return false" oncontextmenu="return false">${esc(r.masked_key)}</span>`:'<span class="muted">—</span>';
-    const grp=r.group?esc(r.group):'<span class="muted">默认</span>';
+    const grp=r.group?esc(r.group):`<span class="muted">${r.group==null?'—':'默认'}</span>`;
     const total=r.total_cost_usd==null?'<span class="muted">—</span>':fmtCost(r.total_cost_usd);
     const tag=r.deleted?' <span class="muted" style="font-size:11px;border:1px solid var(--border);border-radius:4px;padding:0 4px">已删除</span>':'';
     // 令牌名可点下钻(token_id>0 才可;老日志 token_id=0 无从定位)
-    const nm=r.token_id>0?`<a href="javascript:void 0" data-tid="${r.token_id}" data-tname="${esc(r.name||'(未命名)')}" style="color:var(--accent);text-decoration:none">${esc(r.name||'(未命名)')}</a>`:esc(r.name||'(未命名)');
-    return `<tr${r.deleted?' style="opacity:.65"':''}><td>${esc(r.owner||'—')}</td><td>${nm}${tag}</td><td>${mk}</td><td>${grp}</td><td class="right num">${(r.requests||0).toLocaleString('en-US')}</td><td class="right num">${(r.tokens||0).toLocaleString('en-US')}</td><td class="right num">${fmtCost(r.cost_usd)}</td><td class="right num">${total}</td></tr>`;
+    const nm=r.token_id>0?`<a href="javascript:void 0" data-tid="${r.token_id}" data-domain="${esc(r.domain||'')}" data-tname="${esc(r.name||'(未命名)')}" style="color:var(--accent);text-decoration:none">${esc(r.name||'(未命名)')}</a>`:esc(r.name||'(未命名)');
+    return `<tr${r.deleted?' style="opacity:.65"':''}><td>${esc(r.owner||'—')}</td>${merged()?`<td>${esc(r.domain)}</td>`:''}<td>${nm}${tag}</td>${noKey?'':`<td>${mk}</td>`}<td>${grp}</td><td class="right num">${(r.requests||0).toLocaleString('en-US')}</td><td class="right num">${(r.tokens||0).toLocaleString('en-US')}</td><td class="right num">${fmtCost(r.cost_usd)}</td><td class="right num">${total}</td></tr>`;
   };
   const live=rows.filter(r=>!r.deleted),del=rows.filter(r=>r.deleted); // 服务端已排好:现存在前已删沉底
   let html=live.map(tr).join('');
-  if(del.length)html+='<tr><td colspan="8" class="muted" style="font-size:11px;padding:10px 12px 4px;border-bottom:none">以下为已删除令牌(范围内仍有用量记录,计入合计)</td></tr>'+del.map(tr).join('');
+  if(del.length)html+=`<tr><td colspan="${cols}" class="muted" style="font-size:11px;padding:10px 12px 4px;border-bottom:none">以下为已删除令牌(范围内仍有用量记录,计入合计)</td></tr>`+del.map(tr).join('');
   $('tbTok').innerHTML=html;
 }
 // 返回:令牌详情→先回成员详情;成员详情→回列表
@@ -1078,14 +1302,14 @@ function backToList(){
   detailUid=null;detailRangeKey='';$('detailDataState').textContent='';$('detail').style.display='none';$('listView').style.display='';
 }
 $('backLink').onclick=backToList;
-$('tbMx').addEventListener('click',e=>{const a=e.target.closest('[data-uid]');if(a)loadDetail(+a.dataset.uid)});
+$('tbMx').addEventListener('click',e=>{const a=e.target.closest('[data-uid]');if(a)loadDetail(merged()?a.dataset.uid:+a.dataset.uid)});
 // 令牌表点令牌名下钻(事件委托,表体每次查询重建)
-$('tbTok').addEventListener('click',e=>{const a=e.target.closest('[data-tid]');if(a)loadTokenDetail(+a.dataset.tid,a.dataset.tname)});
+$('tbTok').addEventListener('click',e=>{const a=e.target.closest('[data-tid]');if(a)loadTokenDetail(+a.dataset.tid,a.dataset.tname,a.dataset.domain||domain)});
 // 成员搜索(防抖)+分页
 let mxSearchTimer=null;
 $('mxSearch').addEventListener('input',e=>{
   clearTimeout(mxSearchTimer);
-  mxSearchTimer=setTimeout(()=>{mxSearch=e.target.value;mxPage=1;renderMatrix()},220);
+  mxSearchTimer=setTimeout(()=>{mxSearch=e.target.value;mxPage=1;if(!document.body.classList.contains('domain-loading'))renderMatrix()},220);
 });
 $('mxPager').addEventListener('click',e=>{
   const b=e.target.closest('[data-pg]');if(!b||b.disabled)return;
@@ -1155,12 +1379,13 @@ function showView(v){
   else if(logs){$('listView').style.display='none';$('detail').style.display='none';resizeLogDetails();}
   else{ if(detailUid&&detailRangeKey!==portalDetailRangeKey()){
           hideStalePortalDetail();
-          detailTok?loadTokenDetail(detailTok.tid,detailTok.name):loadDetail(detailUid);
+          detailTok?loadTokenDetail(detailTok.tid,detailTok.name,detailTok.domain):loadDetail(detailUid);
         }
         else if(detailUid){$('detail').style.display='block';$('listView').style.display='none';}
         else{$('detail').style.display='none';$('listView').style.display='';} }
   if(logs&&(!logsLoaded||logDirty)){logsLoaded=true;logDirty=false;loadLogs(true);}
   if(monthly)loadMonthlyList(monthlyListCursor,'keep');
+  if(DOMAINS.length)renderDomains();
 }
 document.querySelectorAll('#vnav a').forEach(a=>a.onclick=()=>showView(a.dataset.v));
 
@@ -1458,7 +1683,7 @@ function frtVariant(sec){return sec<3?'ok':sec<10?'warn':'bad';}
 // 用时/首字:总耗时+(流式再显首字)+流/非流,单行圆形胶囊并排(对齐 new-api web/classic
 // renderUseTime/renderFirstUseTime/renderIsStream 三个 Tag 并排,无出字速度这类额外信息)。
 function timeCell(r){
-  if(![2,5].includes(r.type))return '<span class="muted">—</span>';
+  if(![2,5].includes(r.type)||r.is_stream===null)return '<span class="muted">—</span>';
   const total=Number.isFinite(r.use_time)&&r.use_time>=0?`<span class="tb ${timeColorClass(respTimeVariant(r.use_time))}">耗时 ${formatLogDuration(r.use_time)}</span>`:'';
   if(r.is_stream){
     const evidence=r.first_byte_evidence;
@@ -1509,20 +1734,30 @@ function logCostUSD(v){
 function logContractError(d){
   return d&&d.log_contract===1?'':'使用日志页面与服务版本不一致，请刷新页面后重试。';
 }
+// 合并查看时选了成员，只查该成员有账号的域名。
+function logDomains(){
+  const mem=$('logMember').value;
+  return DOMAINS.map(d=>d.name).filter(n=>!mem||memberParts(mem).some(p=>p.domain===n));
+}
+const logCols=()=>merged()?12:11;
 // 当前筛选拼成查询串(member/model/group/type/token),供查看与导出共用
-function logQuery(){
+function logQuery(name=domain){
   const {from,to}=rangeDates(range);
   let q=`from=${from}&to=${to}`;
   cboxCommitCustom('logModel');cboxCommitCustom('logGroup');
   const mem=$('logMember').value,mdl=$('logModel').value,grp=$('logGroup').value,typ=$('logType').value,tok=$('logToken').value.trim(),dkw=$('logDetailKw').value.trim(),rid=$('logRequestId').value.trim();
-  if(mem)q+=`&member=${encodeURIComponent(mem)}`;
+  if(mem&&!merged())q+=`&member=${encodeURIComponent(mem)}`;
+  else if(mem)memberParts(mem).forEach(p=>{ // 两边编号不同，不能混用
+    if(name===p.domain)q+=`&member=${p.user_id}`;
+    else if(name===ALL_DOMAINS)q+=`&member${p.domain===BILL_DOMAIN?'':'_hk'}=${p.user_id}`;
+  });
   if(mdl)q+=`&model=${encodeURIComponent(mdl)}`;
   if(grp)q+=`&group=${encodeURIComponent(grp)}`;
   if(typ)q+=`&type=${encodeURIComponent(typ)}`;
   if(tok)q+=`&token=${encodeURIComponent(tok)}`;
   if(dkw)q+=`&detail_kw=${encodeURIComponent(dkw)}`;
   if(rid)q+=`&request_id=${encodeURIComponent(rid)}`;
-  return q;
+  return q+domainQuery(name);
 }
 // 游标分页:logStack 记录各页起始游标(0=首页),末尾即当前页
 // logDirty:总览视图里改了日期时置位,回到日志视图时强制重拉(否则表格显旧窗口数据)
@@ -1534,23 +1769,23 @@ async function loadLogs(reset){
   logAbort=new AbortController();
   logLoading=true;
   const cursor=logStack[logStack.length-1];
-  $('logTb').innerHTML=`<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">加载中…</td></tr>`;
+  $('logTb').innerHTML=`<tr><td colspan="${logCols()}" class="muted" style="text-align:center;padding:22px">加载中…</td></tr>`;
   // 加载中禁用翻页按钮:防在途点「下一页」改了 logStack 却被丢弃,导致页码与展示错位
   const pv=$('logPrev'),nx=$('logNext');if(pv)pv.disabled=true;if(nx)nx.disabled=true;
   try{
-    const d=await api(`/api/logs?${logQuery()}&cursor=${cursor}`,{signal:logAbort.signal});
+    const d=merged()?await readMergedLogs(cursor,{signal:logAbort.signal}):await api(`/api/logs?${logQuery()}&cursor=${cursor}`,{signal:logAbort.signal});
     if(seq!==logSeq)return;
-    if(!d.ok){$('logTb').innerHTML=`<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">${esc(d.error||'加载失败')}</td></tr>`;$('logPager').innerHTML='';return;}
+    if(!d.ok){$('logTb').innerHTML=`<tr><td colspan="${logCols()}" class="muted" style="text-align:center;padding:22px">${esc(d.error||'加载失败')}</td></tr>`;$('logPager').innerHTML='';return;}
     const contractError=logContractError(d);
     if(contractError){
       hideLogRawTip();logRowsCache=[];logStack=[0];logTotal=null;logHasMore=false;logNextCursor=0;
-      $('logTb').innerHTML=`<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">${esc(contractError)}</td></tr>`;
+      $('logTb').innerHTML=`<tr><td colspan="${logCols()}" class="muted" style="text-align:center;padding:22px">${esc(contractError)}</td></tr>`;
       $('logPager').innerHTML='';return;
     }
     logHasMore=!!d.has_more;logNextCursor=d.next_cursor||0;
     renderLogRows(d.rows||[]);
     renderLogPager();
-  }catch(e){if(e.name!=='AbortError'&&seq===logSeq)$('logTb').innerHTML=`<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">网络错误,请重试</td></tr>`;}
+  }catch(e){if(e.name!=='AbortError'&&seq===logSeq)$('logTb').innerHTML=`<tr><td colspan="${logCols()}" class="muted" style="text-align:center;padding:22px">网络错误,请重试</td></tr>`;}
   finally{
     if(seq===logSeq)logLoading=false;
   }
@@ -1559,7 +1794,7 @@ async function loadLogs(reset){
 const DASH='<span class="muted">—</span>';
 function renderLogRows(rows){
   hideLogRawTip();
-  if(!rows.length){$('logTb').innerHTML=`<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">所选范围暂无日志</td></tr>`;return;}
+  if(!rows.length){$('logTb').innerHTML=`<tr><td colspan="${logCols()}" class="muted" style="text-align:center;padding:22px">所选范围暂无日志</td></tr>`;return;}
   mergeLogFilterOptions(rows);
   logRowsCache=rows; // 供详情弹窗按下标取回整行(避免把整份 JSON 塞进 data-* 属性再解析)
   $('logTb').innerHTML=rows.map((r,i)=>{
@@ -1574,6 +1809,7 @@ function renderLogRows(rows){
       :DASH;
     return `<tr class="log-row" data-idx="${i}"><td class="mem-cell"><div class="mem-inner"><button type="button" class="log-expand" data-idx="${i}" title="查看详情" aria-label="查看详情">▶</button><span title="${esc(r.member||'')}">${r.member?esc(r.member):DASH}</span></div></td>`
       +`<td class="tm">${fmtLogTime(r.created_at)}</td>`
+      +(merged()?`<td class="dom-col">${esc(r.domain||'')}</td>`:'')
       +`<td class="tok-cell">${r.token_name?esc(r.token_name):DASH}</td>`
       +`<td>${grp}</td><td>${typeTag(r.type)}</td>`
       +`<td class="mdl">${r.model_name?esc(r.model_name):DASH}</td>`
@@ -1582,7 +1818,7 @@ function renderLogRows(rows){
       +`<td class="right num">${logRecordedToken(r,true)}</td>`
       +`<td class="right num log-cost">${logRecordedCost(r)}</td>`
       +`<td class="dtl-cell">${detail}</td></tr>`
-      +`<tr class="log-expand-row" data-idx="${i}" style="display:none"><td colspan="11" class="log-expand-td"></td></tr>`;
+      +`<tr class="log-expand-row" data-idx="${i}" style="display:none"><td colspan="${logCols()}" class="log-expand-td"></td></tr>`;
   }).join('');
 }
 // 错误原文提示层：中转站使用 Semi Popover，而非浏览器 title。原生 title 有悬停延迟且外观随浏览器变化，
@@ -1668,13 +1904,9 @@ function detailRowPre(label,value){
 function renderUsageLogEvidence(details,technicalFormula){
   if(!details)return '';
   let html='',advanced='';
-  if(details.notice)html+=detailRowPre('计费记录说明',esc(details.notice));
   const verified=details.billing?.state==='matched'&&!details.legacy_formula_unsafe;
   if(verified&&details.billing?.readable)html+=detailRowPre('计费过程',esc(details.billing.readable));
-  if(details.billing?.message){
-    if(verified)advanced+=detailRowPre('公式核验',esc(details.billing.message));
-    else html+=detailRowPre('费用说明',esc(details.billing.message));
-  }
+  if(verified&&details.billing.message)advanced+=detailRowPre('公式核验',esc(details.billing.message));
   if(verified&&technicalFormula)advanced+=detailRowPre('技术核验过程',esc(technicalFormula));
   if(Array.isArray(details.items))for(const item of details.items){
     const row=detailRow(esc(item.label||''),esc(item.value??''),item.state==='valid');
@@ -1983,7 +2215,7 @@ function beginNativeExport(ticket,confirm){
   setExpBar(1);expStatus('已交给浏览器下载','文件由浏览器直接写入磁盘,不会占用页面内存');
   $('expCancel').textContent='关闭';$('expCancel').disabled=false;
   const q=new URLSearchParams({ticket});if(confirm)q.set('confirm','1');
-  const a=document.createElement('a');a.href='/api/logs/export/v1?'+q.toString();a.download='usage-logs.csv';a.hidden=true;
+  const a=document.createElement('a');a.href='/api/logs/export/v1?'+q.toString()+domainQuery(domain);a.download='usage-logs.csv';a.hidden=true;
   document.body.appendChild(a);a.click();a.remove();
   exporting=false;expCtrl=null;$('expBtn').disabled=false;
   setTimeout(closeExp,1800);
@@ -1993,6 +2225,9 @@ async function startExport(format=''){
   if(format==='bill-v1'&&billExportClient&&billExportClient.pending()){
     await resumeBillExport();return;
   }
+  if(memberUnsure($('logMember').value)){$('expMask').style.display='flex';expFail(MEMBER_WAIT);return;}
+  const mainOnly=format==='bill-v1'&&merged();
+  if(mainOnly&&!logDomains().includes(BILL_DOMAIN)){$('expMask').style.display='flex';expFail(`该成员没有 ${BILL_DOMAIN} 的消费记录`);return;}
   $('expAction').hidden=true;
   $('expCancel').onclick=()=>{if(expCtrl&&exporting)expCtrl.abort();else closeExp();};
   pendingExportTicket='';
@@ -2014,7 +2249,7 @@ async function startExport(format=''){
     expStatus(msg,`已用 ${s} 秒`);
   },500);
   try{
-    const r=await fetch(format==='bill-v1'?`/api/logs/export/prepare?${logQuery()}&format=bill-v1`:`/api/logs/export/prepare?${logQuery()}`,{signal:ctrl.signal});
+    const r=await fetch(format==='bill-v1'?`/api/logs/export/prepare?${logQuery(mainOnly?BILL_DOMAIN:domain)}&format=bill-v1`:`/api/logs/export/prepare?${logQuery()}`,{signal:ctrl.signal});
     const d=await r.json().catch(()=>({}));
     if(!r.ok||!d.ok){expFail(d.error||'导出失败');return;}
     const contractError=logContractError(d);

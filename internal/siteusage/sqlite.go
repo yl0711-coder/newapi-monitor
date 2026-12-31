@@ -16,7 +16,8 @@ var (
 )
 
 type SQLiteStore struct {
-	db *sql.DB
+	db           *sql.DB
+	hoursSettled bool // every hour was looked at once since the start
 }
 
 // OpenReader validates an existing dedicated store and never runs migrations.
@@ -110,6 +111,9 @@ func OpenSQLite(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := ensureUsageStore(ctx, tx); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, createHourTables+createAccountTables+createDetailTables); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -215,6 +219,9 @@ func importUsageBatch(ctx context.Context, tx *sql.Tx, b Batch, a archive) (Impo
 	}
 	for start, totals := range minutes {
 		if err := writeMinute(ctx, tx, rc.Site, start, *totals); err != nil {
+			return ImportReceipt{}, err
+		}
+		if err := reopenHour(ctx, tx, rc.Site, start); err != nil {
 			return ImportReceipt{}, err
 		}
 	}

@@ -8,9 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"unicode/utf8"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // NamesKind is a third record kind on the same transport: the names of the
@@ -236,21 +233,25 @@ func SyncNames(ctx context.Context, r *ArchiveReader, s *SQLiteStore) (bool, err
 	if err != nil || key == "" {
 		return false, err
 	}
-	obj, err := r.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(key)})
+	snap, err := r.fetchNames(ctx, key)
 	if err != nil {
 		return false, err
 	}
-	body, err := readObject(obj, MaxNamesBytes)
+	return true, s.applyNames(ctx, key, snap)
+}
+
+func (r *ArchiveReader) fetchNames(ctx context.Context, key string) (NameSnapshot, error) {
+	body, err := r.fetchSnapshot(ctx, key, MaxNamesBytes)
 	if err != nil {
-		return false, err
+		return NameSnapshot{}, err
 	}
 	snap, err := DecodeNames(HongKongSite, body)
 	if err != nil {
-		return false, fmt.Errorf("name snapshot: %w", ErrBatch)
+		return NameSnapshot{}, fmt.Errorf("name snapshot: %w", ErrBatch)
 	}
 	// The object name holds the digest of the exact canonical bytes.
 	if a, err := makeNamesArchive(snap); err != nil || a.key != key || !bytes.Equal(a.body, body) {
-		return false, fmt.Errorf("name snapshot: %w", ErrBatch)
+		return NameSnapshot{}, fmt.Errorf("name snapshot: %w", ErrBatch)
 	}
-	return true, s.applyNames(ctx, key, snap)
+	return snap, nil
 }

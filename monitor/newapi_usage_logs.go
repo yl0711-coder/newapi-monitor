@@ -233,6 +233,8 @@ type usageLogItem struct {
 	RequestID         string `json:"request_id,omitempty"`
 	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
 	Other             string `json:"other"`
+
+	BillingCheck *usageLogBillingCheck `json:"billing_check,omitempty"`
 }
 
 const usageLogColumns = "id, COALESCE(user_id,0), COALESCE(created_at,0), COALESCE(type,0), COALESCE(content,''), " +
@@ -264,6 +266,7 @@ func scanUsageLogRowsAndTotal(rows *sql.Rows, total *int64) ([]usageLogItem, err
 		}
 		it.IsStream = usageLogTruthy(stream)
 		it.Other = projectUsageLogOtherForRoot(it.Other)
+		it.BillingCheck = checkUsageLogBilling(it)
 		items = append(items, it)
 	}
 	return items, rows.Err()
@@ -754,6 +757,10 @@ func (m *Monitor) serveUsageLogsList(c *gin.Context) {
 	}
 	deferTotal := c.Query("defer_total") == "1"
 	bounded := c.Query("bounded_search") == "1"
+	if f.billingScope() && !bounded {
+		usageLogsFail(c, errors.New("扣费核对筛选不能与请求 ID 同时使用；按请求 ID 查询后，打开日志详情可看核对结果"))
+		return
+	}
 	if bounded {
 		if !deferTotal || !usageLogsHasDiagnosticFilter(f) || f.RequestID != "" || f.UpstreamRequestID != "" {
 			usageLogsFail(c, errors.New("分批检索参数组合无效"))
@@ -863,6 +870,10 @@ func (m *Monitor) serveUsageLogsList(c *gin.Context) {
 // pagination cursor here or substitute the rate/count from /stat.
 func (m *Monitor) serveUsageLogsCount(c *gin.Context) {
 	f := parseUsageLogFilter(c)
+	if f.billingScope() { // decided per record, which SQL cannot count
+		usageLogsFail(c, errors.New("扣费核对筛选不支持计算总数，请逐页查看"))
+		return
+	}
 	where, err := buildUsageLogWhere(f, usageLogWhereList, m.usageLogsMySQL())
 	if err != nil {
 		usageLogsFail(c, err)

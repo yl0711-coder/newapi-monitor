@@ -66,7 +66,7 @@ func TestPortalTierBillingBoundaries(t *testing.T) {
 			if r.billingQuota != tc.q || r.CostUSD != float64(tc.q)/quotaPerUSD || r.PromptTokens != tc.p || r.CompletionTokens != tc.c {
 				t.Fatal("changed original charge or tokens")
 			}
-			if portalCSVRecord(r)[portalCSVBillingColumn] != portalCSVReadableBilling(r) {
+			if portalCSVRecord(r)[portalCSVBillingColumn] != portalCSVReadableBilling(portalCustomerLogRow(r)) {
 				t.Fatal("CSV formula diverged")
 			}
 			out, _ := json.Marshal(r.UsageDetails)

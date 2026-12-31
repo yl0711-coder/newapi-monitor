@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ const (
 	hkUsageStale = 20 * time.Minute // several missed five-minute imports
 	hkUsageQuiet = 24 * time.Hour   // no new record at all; upstream may have stopped
 	hkSourceLate = 2 * time.Hour    // the channel list is resent hourly
+	hkHourLate   = 3 * time.Hour    // an hour is checked shortly after it closed
 )
 
 var hkUsageParts = map[string]string{
@@ -273,5 +275,56 @@ func serveHKUsageStatus(c *gin.Context, path string, now time.Time) {
 	if view.Level == "ok" && view.NamesAt > 0 && now.Sub(time.Unix(view.NamesAt, 0)) > hkSourceLate {
 		view.Level, view.Message = "warn", "用量同步正常，但香港站用户名超过 2 小时没有更新，新注册的用户可能暂时只显示编号"
 	}
+	hours, err := store.ReadHourChecks(ctx, siteusage.HongKongSite, now.Add(-hkHourLate).Unix())
+	if err != nil {
+		hkUsageUnavailable(c, err)
+		return
+	}
+	if view.Level == "ok" {
+		if msg := hkHoursMessage(hours, now); msg != "" {
+			view.Level, view.Message = "warn", msg
+		}
+	}
+	if view.Level == "ok" {
+		msg, err := hkCustomerDataMessage(ctx, store, now)
+		if err != nil {
+			hkUsageUnavailable(c, err)
+			return
+		}
+		if msg != "" {
+			view.Level, view.Message = "warn", msg
+		}
+	}
 	c.JSON(http.StatusOK, view)
+}
+
+// hkHoursMessage is empty while the hourly check is current and adds up, and
+// also before the source ever sent one.
+func hkHoursMessage(st siteusage.HoursState, now time.Time) string {
+	switch {
+	case st.First == 0:
+		return ""
+	case st.Open+st.Missing > 0:
+		return fmt.Sprintf("有 %d 个小时的用量还没有与香港站源数据核对一致，这些小时的对账结果可能不完整", st.Open+st.Missing)
+	case now.Sub(time.Unix(st.Last, 0)) > hkHourLate:
+		return "香港站的按小时核对没有跟上，最近几个小时的用量还没有核对"
+	}
+	return ""
+}
+
+// hkCustomerDataMessage covers what only the customer pages show. Both checks
+// stay silent until the source first sent that kind of data.
+func hkCustomerDataMessage(ctx context.Context, s *siteusage.SQLiteStore, now time.Time) (string, error) {
+	at, err := s.AccountsAt(ctx, siteusage.HongKongSite)
+	if err != nil {
+		return "", err
+	}
+	if at > 0 && now.Sub(time.Unix(at, 0)) > hkSourceLate {
+		return "用量同步正常，但香港站余额超过 2 小时没有更新，客户页显示的余额可能不是最新", nil
+	}
+	n, err := s.DetailsMissing(ctx, siteusage.HongKongSite, now.Add(-hkHourLate).Unix())
+	if err != nil || n == 0 {
+		return "", err
+	}
+	return fmt.Sprintf("用量同步正常，但香港站有 %d 条记录还没有收到用时和计费说明，客户页日志里这些内容会留空", n), nil
 }
