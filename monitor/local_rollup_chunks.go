@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"database/sql"
+	"gorm.io/gorm"
 	"time"
 )
 
@@ -28,7 +29,7 @@ const (
 // sinceTs in table. table is a fixed internal identifier, never user input.
 func (m *Monitor) localRollupBucketSpan(table string, sinceTs int64) (first, last int64, ok bool, err error) {
 	var span struct{ First, Last sql.NullInt64 }
-	if err := m.storeDB.Raw("SELECT MIN(bucket_ts) AS first, MAX(bucket_ts) AS last FROM "+table+" WHERE bucket_ts >= ?", sinceTs).
+	if err := m.storeDB.Raw("SELECT (SELECT MIN(bucket_ts) FROM "+table+" WHERE bucket_ts>=?) AS first, (SELECT MAX(bucket_ts) FROM "+table+" WHERE bucket_ts>=?) AS last", sinceTs, sinceTs).
 		Scan(&span).Error; err != nil {
 		return 0, 0, false, err
 	}
@@ -81,4 +82,15 @@ func (m *Monitor) runLocalRollupChunks(table string, sinceTs int64, exec func(fr
 		}
 	}
 	return nil
+}
+
+// One transaction per hour. Release the shared writer before yielding.
+func (m *Monitor) writeRollupChunk(query string, args ...any) (int64, error) {
+	var n int64
+	err := m.runLocalWrite(m.taskContext(), localWriteBackground, func(tx *gorm.DB) error {
+		res := tx.Exec(query, args...)
+		n = res.RowsAffected
+		return res.Error
+	})
+	return n, err
 }

@@ -11,6 +11,8 @@ import (
 
 // Settings 是监控服务的独立配置,全部从环境变量读取——不依赖任何外部 config 包。
 type Settings struct {
+	Seedance                    SeedanceSettings
+	AlertCenter                 AlertCenterSettings
 	TokenMeterEnabled           bool
 	TokenMeterEmailEnabled      bool
 	TokenMeterConsoleURL        string
@@ -19,6 +21,7 @@ type Settings struct {
 	TokenMeterCacheUSD          float64
 	TokenMeterPageSize          int
 	TokenMeterMaxObservations   int
+	TokenMeterRepairGap         string // Optional exact source epoch and existing repair gap, never a free-form scan.
 	TokenMeterMinInput          int
 	TokenMeterMultiple          int
 	TokenMeterHistoricalSamples int
@@ -49,6 +52,7 @@ type Settings struct {
 	StoreBackupDailyAt       string // MONITOR_STORE_BACKUP_DAILY_AT，"HH:MM"(UTC)；设置后每天固定时刻备份，重启不改变时刻；空=按间隔
 	StoreBackupRetention     int    // MONITOR_STORE_BACKUP_RETENTION，默认 7
 	StoreBackupRetentionDays int    // MONITOR_STORE_BACKUP_RETENTION_DAYS，0 保留旧计数策略；正数按北京时间日期保留
+	StorageLimitPercent      int    // MONITOR_STORAGE_LIMIT_PERCENT，默认 70；在线备份后磁盘用量不得超过它，达到即发邮件；0 关闭
 	// 迁移前成套快照不受 StoreBackupEnabled 影响，独立限量保留，避免与日备份
 	// 叠加后无提示占满数据卷。
 	StoreMigrationBackupRetention int // MONITOR_STORE_MIGRATION_BACKUP_RETENTION，默认 3
@@ -329,9 +333,11 @@ type Settings struct {
 	GroupGovernanceSyncMinutes int    // MONITOR_GROUP_GOVERNANCE_SYNC_MINUTES，默认 10，最小 5
 	AWSRegion                  string // AWS_REGION,如 us-west-2；凭证使用 SDK 默认链（ECS 生产用 Task Role）
 
-	// AlertsDisabled 本地/测试用的硬开关:=true 时 evaluateAlerts 直接返回,一封都不发。
+	// AlertsDisabled 本地/测试用的硬开关:=true 时普通 evaluateAlerts 直接返回,一封都不发。
 	// 存在的理由是真实事故:本地测试实例连生产库、库里带真实 SMTP 与真实收件人,
 	// 隧道抖动被误判成"采样器掉线",用真实凭据连发了 9 封骚扰邮件。
+	// 该断路器仍拦截普通报警和旧报警页的手动测试。四区 acceptance 测试邮件
+	// 另有独立的显式环境开关和收件人白名单，不会开启普通投递。
 	// 不要用"默认配置里 Enabled=false"来代替这个开关——那是约定,这是断路器。
 	AlertsDisabled bool // MONITOR_ALERTS_DISABLED
 
@@ -354,6 +360,7 @@ type Settings struct {
 // LoadSettings 从环境变量装载配置(可配合 .env)。
 func LoadSettings() Settings {
 	return Settings{
+		Seedance: loadSeedanceSettings(), AlertCenter: loadAlertCenterSettings(),
 		ECSLogEnabled:                            env("MONITOR_ECS_LOG_ENABLED", "false") == "true",
 		ECSLogProductionEnabled:                  env("MONITOR_ECS_LOG_PRODUCTION_ENABLED", "false") == "true",
 		ECSLogOwnershipEnabled:                   env("MONITOR_ECS_LOG_OWNERSHIP_ENABLED", "false") == "true",
@@ -375,6 +382,7 @@ func LoadSettings() Settings {
 		TokenMeterClusterUSD:                     tokenMeterAmount("MONITOR_TOKEN_METER_CLUSTER_USD", 5),
 		TokenMeterCacheUSD:                       tokenMeterAmount("MONITOR_TOKEN_METER_CACHE_USD", 5),
 		TokenMeterPageSize:                       min(500, max(1, envInt("MONITOR_TOKEN_METER_PAGE_SIZE", 500))),
+		TokenMeterRepairGap:                      env("MONITOR_TOKEN_METER_REPAIR_GAP", ""),
 		TokenMeterMaxObservations:                min(5000000, max(1, envInt("MONITOR_TOKEN_METER_MAX_OBSERVATIONS", tokenMeterDefaultObservationLimit))),
 		TokenMeterMinInput:                       min(10000000, max(1, envInt("MONITOR_TOKEN_METER_MIN_INPUT", 20000))),
 		TokenMeterMultiple:                       min(1000, max(2, envInt("MONITOR_TOKEN_METER_MULTIPLE", 5))),
@@ -387,6 +395,7 @@ func LoadSettings() Settings {
 		StoreBackupDailyAt:                       strings.TrimSpace(env("MONITOR_STORE_BACKUP_DAILY_AT", "")),
 		StoreBackupRetention:                     envInt("MONITOR_STORE_BACKUP_RETENTION", 7),
 		StoreBackupRetentionDays:                 envInt("MONITOR_STORE_BACKUP_RETENTION_DAYS", 0),
+		StorageLimitPercent:                      envInt("MONITOR_STORAGE_LIMIT_PERCENT", 70),
 		StoreMigrationBackupRetention:            envInt("MONITOR_STORE_MIGRATION_BACKUP_RETENTION", 3),
 		LocalSnapshotOnly:                        env("MONITOR_LOCAL_SNAPSHOT_ONLY", "false") == "true",
 		UpstreamDiagnosticsLocalEnabled:          env("MONITOR_UPSTREAM_DIAGNOSTICS_LOCAL_ENABLED", "false") == "true",

@@ -189,6 +189,15 @@ func TestTokenMeterRevisesOnEntryAndCorrection(t *testing.T) {
 	if err := m.storeDB.Where("log_id=103").Order("revision").Find(&revisions).Error; err != nil || len(revisions) != 2 || !revisions[1].Current || revisions[1].Risk || !strings.Contains(revisions[1].EvidenceJSON, tokenMeterProjectionHash("late")) || !strings.Contains(revisions[1].EvidenceJSON, tokenMeterProjectionHash("conflicting")) {
 		t.Fatal("missing withdrawal or witnesses", err)
 	}
+	// Verify both orders: cleanup may not preempt the outstanding comparison.
+	if err := m.cleanupTokenMeter(t.Context(), now.Add(8*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var pending int64
+	if err := m.storeDB.Model(&TokenMeterObservation{}).Where("next_phase BETWEEN 1 AND 3").Count(&pending).Error; err != nil || pending != 4 {
+		t.Fatal("pending controls or target lost", pending, err)
+	}
+	tokenMeterDrain(t, m, now.Add(8*24*time.Hour))
 	if err := m.cleanupTokenMeter(t.Context(), now.Add(8*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}

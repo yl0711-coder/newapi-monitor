@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 
 const expectations=[
-  ['99','low'],['100','low'],['100001','sufficient'],['10001','sufficient'],['zero','low'],['negative','low'],
+  ['99','sufficient'],['120','sufficient'],['80','sufficient'],['4999','low'],['49999','low'],['50','sufficient'],
+  ['huge','sufficient'],['100','sufficient'],['100001','sufficient'],['10001','sufficient'],['zero','low'],['negative','low'],
   ['grouped','sufficient'],['grouped-partial','partial'],
   ['missing','partial'],['stale','partial'],['deleted','partial'],
   ['sparse','daily_spend_unknown'],['zero-baseline','daily_spend_unknown'],['weekend','sufficient'],
@@ -30,14 +31,16 @@ function checkCell(source,report,cell){
   assert.equal(b.verified_usd==null?null:dollars(b.verified_usd),verified.length?dollars(subtotal):null);
   assert.equal(cell.amount,verified.length?'$'+subtotal.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):null);
   assert.equal(cell.red,b.state==='low');
-  if(b.state==='low')assert.match(cell.text,/余额仅够约一天或更少/);
-  if(b.state==='partial')assert.ok(cell.text.includes('已核实 '+verified.length+'/'+members.length));
-  if(b.state==='daily_spend_unknown')assert.match(cell.text,/日耗待判断/);
+  assert.ok(cell.notes && !cell.text.includes('今日比较') && !cell.text.includes('低于今日已用'));
+  if(b.state==='low')assert.match(cell.notes,/余额不足典型全天消耗的 50%/);
+  if(b.state==='partial')assert.ok(cell.notes.includes('已核实 '+verified.length+'/'+members.length));
+  if(b.state==='daily_spend_unknown')assert.match(cell.notes,/日耗待判断/);
   if(b.state==='no_members')assert.match(cell.text,/无有效成员/);
   const pattern=source.spend_pattern,median=pattern[pattern.day_type].full.median_usd;
   if(b.state==='low'||b.state==='sufficient'){
     assert.ok(median>0);
-    assert.equal(cell.red,subtotal<=median);
+    const quota=verified.reduce((sum,m)=>sum+BigInt(m.balance.quota),0n);
+    assert.equal(cell.red,2n*quota<BigInt(median*500000));
     assert.ok(cell.title.includes((pattern.day_type==='weekend'?'周末':'工作日')+'典型全天净消耗 '+dollars(median)));
   }
   assert.equal(cell.spendLow,pattern.low);
@@ -69,13 +72,13 @@ export async function checkCompanyBalances(browser,origin,reports,setCase,captur
       setCase(name);
       // Recharging above the boundary must clear the red cell on the real
       // 60-second dashboard timer, while the same company's details stay open.
-      if(name!=='100001')await b.click('#chRefresh');
-      await b.waitFor('window.balanceReportRendered',name==='100001'?75000:8000);
+      if(name!=='50')await b.click('#chRefresh');
+      await b.waitFor('window.balanceReportRendered',name==='50'?75000:8000);
     }
     const rows=await b.evaluate(`(() => [...document.querySelectorAll('[data-ch-row]')].map(row=>{
       const cell=row.querySelector('td.ch-company-balance'),detail=row.nextElementSibling;
       return {id:Number(row.dataset.chRow),amount:cell.querySelector('b')?.textContent??null,
-        text:cell.innerText,title:cell.title,red:cell.classList.contains('ch-balance-low'),color:getComputedStyle(cell).color,
+        text:cell.innerText,notes:row.querySelector('.ch-company .ch-balance-notes')?.innerText,title:cell.title,red:cell.classList.contains('ch-balance-low'),color:getComputedStyle(cell).color,
         redRow:row.classList.contains('lc-err'),spendLow:!!row.querySelector('[data-ch-low]'),
         stability:row.querySelector('.ch-stability').innerText,expanded:row.querySelector('.ch-company-toggle').getAttribute('aria-expanded')==='true',
         members:detail?.classList.contains('lc-detail')?[...detail.querySelectorAll('.ch-member .ch-balance')].map(el=>({amount:el.querySelector('b').textContent,label:el.innerText})):[]};
@@ -100,9 +103,9 @@ export async function checkCompanyBalances(browser,origin,reports,setCase,captur
       assert.equal(a.spend_pattern.day_type,'weekend');assert.equal(a.spend_pattern.weekend.full.median_usd,10);
       assert.equal(a.company_balance.verified_usd,100);
     }
-    if(name==='100001'){
+    if(name==='50'){
       const before=records.at(-1).alpha;
-      assert.equal(before.amount,'$100.00');assert.equal(alphaCell.amount,'$100.00');
+      assert.equal(before.amount,'$50.00');assert.equal(alphaCell.amount,'$50.00');
       assert.equal(before.red,true);assert.equal(alphaCell.red,false);
       for(const field of ['stability','redRow','spendLow'])assert.equal(alphaCell[field],before[field]);
     }
@@ -111,8 +114,8 @@ export async function checkCompanyBalances(browser,origin,reports,setCase,captur
       if(name==='grouped')assert.ok(alphaCell.members.some(m=>m.amount==='$0.00'));
       else assert.match(alphaCell.text,/已核实小计\s+\$1,234\.50/);
     }
-    if(name==='100'||name==='100001')await capture(name);
-    records.push({name,refresh:!records.length?'initial':name==='100001'?'automatic':'manual',elapsed_ms:Date.now()-start,alpha:alphaCell,beta:betaCell});
+    if(['100','100001','49999','50','huge'].includes(name))await capture(name);
+    records.push({name,refresh:!records.length?'initial':name==='50'?'automatic':'manual',elapsed_ms:Date.now()-start,alpha:alphaCell,beta:betaCell});
   }
   assert.deepEqual(b.exceptions,[]);assert.deepEqual(b.external,[]);
   return records;

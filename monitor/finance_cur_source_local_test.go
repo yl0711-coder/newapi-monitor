@@ -33,6 +33,7 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := financeCURLocalExpected(t, dir)
 	artifacts := []financecur.Artifact{}
 	var originalKnown int64
 	var originalExcluded int64
@@ -41,6 +42,7 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		period := want.Periods[name]
 		h := sha256.New()
 		if _, err := io.Copy(h, file); err != nil {
 			file.Close()
@@ -85,15 +87,11 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 				} else {
 					negative += a.Entry.NanoUSD
 				}
-				if a.Entry.ResourceID == "arn:aws:lightsail:us-west-2:842806122225:Instance/6ec32c21-5ada-479d-93d6-03a6fa73588f" {
+				if a.Entry.ResourceID == want.VideoResourceID {
 					videoCost += a.NexusAPINanoUSD
 				}
 			}
-			wantNegative, wantVideo := int64(-20_000_000_000), int64(23_220_000_000)
-			if name == "2026-10.parquet" {
-				wantNegative, wantVideo = 0, 12_319_500_000
-			}
-			if positive+negative != r.TotalNanoUSD || negative != wantNegative || videoCost != wantVideo {
+			if positive+negative != r.TotalNanoUSD || negative != period.CreditNanoUSD || videoCost != period.VideoNanoUSD {
 				t.Fatal("account-wide policy dropped video-demo or deducted credits twice")
 			}
 		}
@@ -186,10 +184,7 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantIncluded, wantExcluded := int64(23_212_800_000), int64(23_220_000_000)
-			if name == "2026-10.parquet" {
-				wantIncluded, wantExcluded = 12_315_680_000, 12_319_500_000
-			}
+			wantIncluded, wantExcluded := period.HostIncludedNanoUSD, period.HostExcludedNanoUSD
 			if previous.TotalNanoUSD != r.TotalNanoUSD || r.NexusAPINanoUSD-previous.NexusAPINanoUSD != wantIncluded || r.ExcludedNanoUSD != wantExcluded || previous.UnallocatedNanoUSD-r.UnallocatedNanoUSD != wantIncluded+wantExcluded || r.Publishable || r.ConflictNanoUSD != 0 {
 				t.Fatal("host attribution changed source, double counted costs or published incomplete statement")
 			}
@@ -205,11 +200,11 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 					t.Fatal("unexpected host attribution transition")
 				}
 				switch after.Entry.ResourceID {
-				case "arn:aws:lightsail:us-west-2:842806122225:Instance/6ec32c21-5ada-479d-93d6-03a6fa73588f":
+				case want.VideoResourceID:
 					if after.ExcludedNanoUSD != after.Entry.NanoUSD || after.NexusAPINanoUSD != 0 {
 						t.Fatal("video-demo leaked into transit costs")
 					}
-				case "arn:aws:lightsail:us-west-2:842806122225:Instance/74d1d201-cd97-41a0-9326-81593fa87cf2", "arn:aws:lightsail:us-west-2:842806122225:Instance/09345293-3dfa-48be-b010-e82adc68b0e0":
+				case want.HostResourceIDs[0], want.HostResourceIDs[1]:
 					if after.NexusAPINanoUSD != after.Entry.NanoUSD || after.ExcludedNanoUSD != 0 {
 						t.Fatal("sub2api host cost missing")
 					}
@@ -231,18 +226,11 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantAdded := int64(6_267_651_570)
-			if name == "2026-10.parquet" {
-				wantAdded = 15_205_391_187
-			}
+			wantAdded := period.LinkedAddedNanoUSD
 			if previous.TotalNanoUSD != r.TotalNanoUSD || r.NexusAPINanoUSD-previous.NexusAPINanoUSD != wantAdded || previous.UnallocatedNanoUSD-r.UnallocatedNanoUSD != wantAdded || previous.ExcludedNanoUSD != r.ExcludedNanoUSD || r.Publishable || r.ConflictNanoUSD != 0 || len(previous.EntryAllocations) != len(r.EntryAllocations) {
 				t.Fatal("linked resource allocation changed unrelated totals or closure")
 			}
-			allowed := map[string]string{
-				"arn:aws:cloudfront::842806122225:distribution/E2NRPPOJNV9DL1":                                            "CloudFrontPlans",
-				"arn:aws:route53:::hostedzone/Z06203713MY7RACSMMOLC":                                                      "AmazonRoute53",
-				"arn:aws:secretsmanager:us-west-2:842806122225:secret:rds!db-ee970b24-06b4-448c-8831-a45b161d99c5-Sl7RM3": "AWSSecretsManager",
-			}
+			allowed := want.LinkedResources
 			for i, after := range r.EntryAllocations {
 				before := previous.EntryAllocations[i]
 				if reflect.DeepEqual(before, after) {
@@ -269,29 +257,17 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	expectedKnown := int64(871_709_437_272)
-	if policyName == "confirmed-account-wide-policy.json" {
-		expectedKnown = 1_063_603_128_367
+	expectedKnown, ok := want.KnownNanoUSD[policyName]
+	if !ok {
+		expectedKnown = want.KnownNanoUSD["default"]
 	}
-	if policyName == "confirmed-consolidated-transit-policy.json" {
-		expectedKnown = 933_486_788_164
-	}
-	if policyName == "confirmed-transit-host-policy.json" {
-		expectedKnown = 969_015_268_164
-		if originalExcluded != 35_539_500_000 {
-			t.Fatal("video-demo exclusions do not reconcile", originalExcluded)
-		}
-	}
-	if policyName == "confirmed-transit-linked-policy.json" {
-		expectedKnown = 990_488_310_921
-		if originalExcluded != 35_539_500_000 {
-			t.Fatal("linked resource policy changed video-demo exclusions", originalExcluded)
-		}
+	if (policyName == "confirmed-transit-host-policy.json" || policyName == "confirmed-transit-linked-policy.json") && originalExcluded != want.VideoExcludedNanoUSD {
+		t.Fatal("video-demo exclusions do not reconcile", originalExcluded)
 	}
 	if policyName != "confirmed-support-policy.json" && originalKnown != expectedKnown {
 		t.Fatal("confirmed resource amounts differ from separately reconciled review", originalKnown)
 	}
-	if policyName == "confirmed-resource-with-source-exclusions-v2-policy.json" && originalExcluded != 61_777_350_892 {
+	if policyName == "confirmed-resource-with-source-exclusions-v2-policy.json" && originalExcluded != want.SourceExcludedNanoUSD {
 		t.Fatal("excluded amounts differ from exact historical source review", originalExcluded)
 	}
 	path := filepath.Join(t.TempDir(), "source-set.json")
@@ -352,12 +328,11 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 		}
 		after := financeCURRangeReport(t, from, r.To)
 		m.applyFinanceCURArtifactToReport(after)
-		want := []string{"9.9999999968", "4.9999999995", "79.7693883741", "197.1008700236"}
-		if len(after.AWSMonthlyBills) != 4 {
+		if len(after.AWSMonthlyBills) != 4 || len(want.MonthlyNetUSD) != 4 {
 			t.Fatalf("historical month missing: %+v", after.CURCost)
 		}
 		for i, bill := range after.AWSMonthlyBills {
-			if bill.NetUSD != want[i] || bill.RangeRelation != "whole_utc_month" || bill.Status != "reconciled" {
+			if bill.NetUSD != want.MonthlyNetUSD[i] || bill.RangeRelation != "whole_utc_month" || bill.Status != "reconciled" {
 				t.Fatalf("monthly money or status changed: %+v", bill)
 			}
 		}
@@ -391,14 +366,14 @@ func TestFinanceCURSourceLocalEvidenceIntegration(t *testing.T) {
 				}
 				found = true
 				b := p.BillingResult
-				if b == nil || b.Status != "reconciled" || b.AWSCost.MicroUSD != "197100870" || b.Profit == nil || b.Profit.MicroUSD != "92714725462" || b.MarginPercent == nil || *b.MarginPercent != "59.11" {
+				if b == nil || b.Status != "reconciled" || b.AWSCost.MicroUSD != want.AugustAWSMicroUSD || b.Profit == nil || b.Profit.MicroUSD != want.AugustProfitMicroUSD || b.MarginPercent == nil || *b.MarginPercent != want.AugustMarginPercent {
 					t.Fatalf("retained August monthly result mismatch: %+v", b)
 				}
 			}
 			if !found || !reflect.DeepEqual(business.OperatingRevenue, saved.Report.Statement.OperatingRevenue) || !reflect.DeepEqual(business.RawCorrectedUpstreamCost, saved.Report.Statement.RawCorrectedUpstreamCost) {
 				t.Fatal("monthly mode changed business money")
 			}
-			t.Log("retained snapshot August PASS: revenue=156848.163912, upstream=63936.337580, AWS=197.100870, monthly_profit=92714.725462, margin=59.11%; other incomplete months do not block August")
+			t.Log("retained snapshot August PASS; other incomplete months do not block August")
 		}
 	}
 }
@@ -413,4 +388,42 @@ func financeCURLocalPolicyName(t *testing.T) string {
 		t.Fatal("unsupported local policy fixture")
 	}
 	return name
+}
+
+// financeCURLocalExpectations holds the reconciled real amounts and resource IDs.
+// They live beside the retained evidence, never in this public repository.
+type financeCURLocalExpectations struct {
+	VideoResourceID string            `json:"video_resource_id"`
+	HostResourceIDs []string          `json:"host_resource_ids"`
+	LinkedResources map[string]string `json:"linked_resources"`
+	Periods         map[string]struct {
+		CreditNanoUSD       int64 `json:"credit_nano_usd"`
+		VideoNanoUSD        int64 `json:"video_nano_usd"`
+		HostIncludedNanoUSD int64 `json:"host_included_nano_usd"`
+		HostExcludedNanoUSD int64 `json:"host_excluded_nano_usd"`
+		LinkedAddedNanoUSD  int64 `json:"linked_added_nano_usd"`
+	} `json:"periods"`
+	KnownNanoUSD          map[string]int64 `json:"known_nano_usd"`
+	VideoExcludedNanoUSD  int64            `json:"video_excluded_nano_usd"`
+	SourceExcludedNanoUSD int64            `json:"source_excluded_nano_usd"`
+	MonthlyNetUSD         []string         `json:"monthly_net_usd"`
+	AugustAWSMicroUSD     string           `json:"august_aws_micro_usd"`
+	AugustProfitMicroUSD  string           `json:"august_profit_micro_usd"`
+	AugustMarginPercent   string           `json:"august_margin_percent"`
+}
+
+func financeCURLocalExpected(t *testing.T, dir string) financeCURLocalExpectations {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "cur-local-expectations.json"))
+	if err != nil {
+		t.Fatal("evidence directory needs cur-local-expectations.json: ", err)
+	}
+	var want financeCURLocalExpectations
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	if want.VideoResourceID == "" || len(want.HostResourceIDs) != 2 || len(want.LinkedResources) == 0 || len(want.Periods) != 2 || want.KnownNanoUSD["default"] == 0 {
+		t.Fatal("cur-local-expectations.json is incomplete")
+	}
+	return want
 }

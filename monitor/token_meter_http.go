@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -75,7 +76,7 @@ func tokenMeterLocalError(c *gin.Context) {
 
 func tokenMeterStates(db *gorm.DB, epoch string) (map[string]TokenMeterState, error) {
 	var rows []TokenMeterState
-	err := db.Where("source_epoch = ? AND (task IN ? OR task GLOB 'rules/*')", epoch, []string{"live", "ingest", "assess", "repair", "notify"}).Find(&rows).Error
+	err := db.Where("source_epoch = ? AND (task IN ? OR task GLOB 'rules/*')", epoch, []string{"live", "ingest", "assess", "repair", "notify", "recent"}).Find(&rows).Error
 	out := make(map[string]TokenMeterState, len(rows))
 	for _, s := range rows {
 		if strings.HasPrefix(s.Task, "rules/") {
@@ -92,7 +93,11 @@ func (m *Monitor) tokenMeterSourceHealth(h gin.H, states map[string]TokenMeterSt
 	var failed int
 	var latestFailure int64
 	var lastError string
-	for _, task := range []string{"live", "ingest", "repair"} {
+	names := []string{"live", "ingest", "repair"}
+	if t := m.tokenMeterLastTiming("recent"); states["recent"].Task != "" || t != nil && t.Failure != "" {
+		names = append(names, "recent")
+	}
+	for _, task := range names {
 		s := states[task]
 		sample := m.tokenMeterLastTiming(task)
 		// A failed local claim or commit can also prevent the worker from
@@ -135,26 +140,33 @@ func (m *Monitor) tokenMeterSourceHealth(h gin.H, states map[string]TokenMeterSt
 	h["failed_windows"], h["last_error"] = failed, lastError
 }
 
-const tokenMeterIngestHealthLinkSQL = `SELECT link_status, count(*) AS n,
- count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active
- FROM token_meter_observations INDEXED BY idx_tm_ingest_health_cover
- WHERE source_epoch = ? GROUP BY link_status`
+type tokenHealthReadError struct {
+	stage string
+	cause error
+}
+
+func (e *tokenHealthReadError) Error() string { return "token health: " + e.stage }
+func (e *tokenHealthReadError) Unwrap() error { return e.cause }
 
 // tokenMeterIngestHealth fills h for /anomalies/token/health.
 func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string]TokenMeterState, epoch string, now int64) error {
 	s := states["ingest"]
 	type n struct {
-		LinkStatus string
-		N, Active  int64
+		LinkStatus          string
+		N, Active, FirstDue int64
 	}
 	var byLink []n
-	if err := db.Raw(tokenMeterIngestHealthLinkSQL, int64(math.MaxInt64), epoch).Scan(&byLink).Error; err != nil {
-		return err
+	if err := db.Raw(tokenHealthLinksSQL, epoch).Scan(&byLink).Error; err != nil {
+		return &tokenHealthReadError{"links", err}
 	}
 	var nobs, waiting, active int64
 	counts := map[string]int64{}
 	for _, v := range byLink {
 		counts[v.LinkStatus] = v.N
+		if v.LinkStatus == "pending" {
+			counts["pending_no_check"] = v.FirstDue
+			counts["pending_checked"] = v.N - v.FirstDue
+		}
 		nobs += v.N
 		active += v.Active
 		if v.LinkStatus != "linked" {
@@ -164,17 +176,34 @@ func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string
 	counts["unique"] = counts["linked"]
 	counts["waiting"] = counts["pending"]
 	m.tokenMeterSourceHealth(h, states)
+	h["pending_repair_gaps"] = int64(0)
 	var gap tokenMeterRepairGap
 	if err := db.Raw(tokenMeterGapSelect+" ORDER BY task DESC LIMIT 1", epoch, tokenMeterRepairGapKey(0), tokenMeterRepairGapKey(math.MaxInt64)).Scan(&gap).Error; err != nil {
-		return err
+		return &tokenHealthReadError{"repair_gaps", err}
 	}
 	if gap.To > gap.From {
 		h["last_repair_gap"] = gap
+		var pending int64
+		if err := db.Raw("SELECT count(*) FROM ("+tokenMeterGapSelect+")", epoch, tokenMeterRepairGapKey(0), tokenMeterRepairGapKey(math.MaxInt64)).Scan(&pending).Error; err != nil {
+			return &tokenHealthReadError{"repair_gaps", err}
+		}
+		h["pending_repair_gaps"] = pending
+	}
+	if m.cfg.TokenMeterRepairGap != "" {
+		if err := m.tokenGapHealth(db, h, time.Unix(now, 0)); err != nil {
+			return &tokenHealthReadError{"repair_checkpoint", err}
+		}
 	}
 	mode := nginxEvidenceMode(m.cfg.NginxEvidenceMode)
 	h["entry_source"] = gin.H{"mode": mode, "nginx_enabled": m.cfg.NginxEnabled, "reason": m.tokenMeterEntrySourceReason(mode)}
 	h["state"] = gin.H{"scan_through": states["live"].Through, "complete_through": s.Through, "coverage_from": s.CoverageFrom, "last_success_at": s.LastSuccess, "last_failure_at": s.LastFailure}
 	h["facts"] = nobs
+	h["entry_outcomes"] = gin.H{"pilot": counts["pilot"], "linked": counts["linked"], "identity_unavailable": counts["identity_unavailable"], "pending_including_unassessed": counts["pending"], "pending_no_check": counts["pending_no_check"], "pending_checked": counts["pending_checked"], "conflict": counts["conflict"], "source_unavailable": counts["source_off"] + counts["entry_store_unavailable"] + counts["source_failed"]}
+	capacity := m.cfg.TokenMeterMaxObservations
+	if capacity <= 0 {
+		capacity = tokenMeterDefaultObservationLimit
+	}
+	h["capacity_limit"], h["retention_seconds"] = capacity, tokenMeterObservationRetention
 	h["link_states"] = counts
 	h["unresolved_links"] = waiting
 	h["pending_links"] = active
@@ -194,24 +223,20 @@ func (m *Monitor) tokenMeterIngestHealth(db *gorm.DB, h gin.H, states map[string
 func (m *Monitor) tokenMeterDetectionHealth(db *gorm.DB, h gin.H, states map[string]TokenMeterState, epoch string, now int64) error {
 	var queue struct{ Unassessed, Recheck int64 }
 	var refs, propagation int64
-	const queueSQL = `SELECT COUNT(*) FILTER (WHERE unassessed) AS unassessed, COUNT(*) FILTER (WHERE NOT unassessed) AS recheck FROM (
-		SELECT (` + tokenMeterUnassessedObservationSQL + ` AND NOT EXISTS (SELECT 1 FROM token_meter_findings f
-		WHERE f.source_epoch=o.source_epoch AND f.log_id=o.log_id AND f.current=1)) AS unassessed
-		FROM token_meter_observations o WHERE o.source_epoch=? AND (COALESCE(o.checked_at,0)=0 OR o.next_check_at BETWEEN 1 AND ?))`
-	if err := db.Raw(queueSQL, epoch, now).Scan(&queue).Error; err != nil {
-		return err
+	if err := db.Raw(tokenHealthQueueSQL, now, epoch, epoch).Scan(&queue).Error; err != nil {
+		return &tokenHealthReadError{"queue", err}
 	}
 	if err := db.Model(&TokenMeterReference{}).Where("expires_at > ?", now).Count(&refs).Error; err != nil {
-		return err
+		return &tokenHealthReadError{"references", err}
 	}
 	if err := db.Model(&TokenMeterState{}).Where("source_epoch=? AND task GLOB 'peer/*'", epoch).Count(&propagation).Error; err != nil {
-		return err
+		return &tokenHealthReadError{"propagation", err}
 	}
 	a := states["assess"]
 	policy := m.tokenMeterRulePolicy(epoch)
 	coverage, err := tokenMeterRuleReadCoverage(db, epoch, 0, math.MaxInt64, policy, states["rules"], 128)
 	if err != nil {
-		return err
+		return &tokenHealthReadError{"policy", err}
 	}
 	h["policy_fingerprint"] = policy.Fingerprint
 	h["rule_policy_recheck_pending"] = coverage.Pending > 0
@@ -227,6 +252,10 @@ func (m *Monitor) tokenMeterDetectionHealth(db *gorm.DB, h gin.H, states map[str
 		}
 	}
 	a.Through = tokenMeterRuleThrough(a.Through, coverage.Pending)
+	a.Through, err = tokenReviewThrough(db, epoch, a.CoverageFrom, a.Through)
+	if err != nil {
+		return &tokenHealthReadError{"pending", err}
+	}
 	h["policy_configured"] = true
 	h["policy_version"] = tokenMeterRuleVersion
 	h["state"] = gin.H{"last_success_at": a.LastSuccess, "complete_through": a.Through, "coverage_from": a.CoverageFrom, "last_reason": a.Error}
@@ -234,20 +263,40 @@ func (m *Monitor) tokenMeterDetectionHealth(db *gorm.DB, h gin.H, states map[str
 	h["awaiting_first_assessment"] = queue.Unassessed
 	h["awaiting_reassessment"] = queue.Recheck
 	h["timing"] = m.tokenMeterLastTiming("assess")
+	// One locked snapshot: expiry_processed = expired + expiry_deferred.
+	h["committed_since_start"] = m.tokenFlow()
 	h["pending_reference_changes"] = propagation
 	h["active_references"] = refs
 	return nil
 }
 
 func (m *Monitor) tokenMeterHealth(c *gin.Context) {
+	started := time.Now()
+	stage := "open"
+	// The gateway cannot set this application marker. Keep diagnostic output
+	// independent of query arguments, source IDs, credentials and SQL text.
+	c.Header("X-Monitor-Health", "token")
+	var failure error
+	defer func() {
+		if c.Writer.Status() >= 500 || time.Since(started) > time.Second {
+			var query *tokenHealthReadError
+			if errors.As(failure, &query) {
+				stage = query.stage
+			}
+			slog.Warn("token health read", "stage", stage, "http", c.Writer.Status(), "elapsed_ms", time.Since(started).Milliseconds(), "failure", localWriteFailureType(failure))
+		}
+	}()
 	db, cancel, ok := m.tokenMeterReadDB(c)
 	if !ok {
+		failure = errors.New("main store unavailable")
 		return
 	}
 	defer cancel()
 	epoch := m.cfg.UsageFactsHistorySourceEpoch
+	stage = "states"
 	states, err := tokenMeterStates(db, epoch)
 	if err != nil {
+		failure = err
 		tokenMeterLocalError(c)
 		return
 	}
@@ -255,12 +304,14 @@ func (m *Monitor) tokenMeterHealth(c *gin.Context) {
 	h := gin.H{"available": true, "enabled": m.cfg.TokenMeterEnabled, "generated_at": now, "source_epoch": epoch}
 	switch c.FullPath() {
 	case "/anomalies/token/health":
-		if m.tokenMeterIngestHealth(db, h, states, epoch, now) != nil {
+		stage = "ingest_counts"
+		if failure = m.tokenMeterIngestHealth(db, h, states, epoch, now); failure != nil {
 			tokenMeterLocalError(c)
 			return
 		}
 	case "/anomalies/token/detection/health":
-		if m.tokenMeterDetectionHealth(db, h, states, epoch, now) != nil {
+		stage = "detection_counts"
+		if failure = m.tokenMeterDetectionHealth(db, h, states, epoch, now); failure != nil {
 			tokenMeterLocalError(c)
 			return
 		}
@@ -459,6 +510,11 @@ func (m *Monitor) tokenMeterDetail(c *gin.Context) {
 			return
 		}
 		o := saved.TokenMeterObservation
+		o.UsageJSON, err = tokenUsage(o.UsageJSON)
+		if err != nil {
+			tokenMeterLocalError(c)
+			return
+		}
 		model := o.MappedModel
 		if model == "" {
 			model = o.Model

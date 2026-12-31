@@ -603,7 +603,7 @@ func tokenMeterNoticeClaimWith(tx, main *gorm.DB, now int64, enabled bool) (Toke
 	if err := logs.Session(&gorm.Session{}).Where("ts>?", now-86400).Count(&attempts).Error; err != nil || attempts >= tokenMeterDailyAttempts {
 		return n, err
 	}
-	if err := logs.Session(&gorm.Session{}).Where("ts>?", now-30).Count(&attempts).Error; err != nil || attempts > 0 {
+	if err := logs.Session(&gorm.Session{}).Where("ts>?", now-tokenAttemptSpacing).Count(&attempts).Error; err != nil || attempts > 0 {
 		return n, err
 	}
 	var ready []TokenMeterNotice
@@ -614,6 +614,18 @@ func tokenMeterNoticeClaimWith(tx, main *gorm.DB, now int64, enabled bool) (Toke
 		return n, err
 	}
 	n = ready[0]
+	owned, err := acOwnedWindow(main, n)
+	if err != nil {
+		return TokenMeterNotice{}, err
+	}
+	if owned {
+		return TokenMeterNotice{}, tx.Model(&TokenMeterNotice{}).Where("id=? AND status=? AND attempts=?", n.ID, n.Status, n.Attempts).Updates(map[string]any{"status": "superseded", "last_error": "alert_center_owner"}).Error
+	}
+	// With a split store the main database has a different writer. The
+	// conditional INSERT serializes us with the alert center there too.
+	if reason, _, err := reserveTokenAttempt(main, now, n.EventKey, n.ID); err != nil || reason != "" {
+		return TokenMeterNotice{}, err
+	}
 	owner := randomSecret()
 	q = tx.Model(&TokenMeterNotice{}).Where("id=? AND status=? AND attempts=?", n.ID, n.Status, n.Attempts).
 		Updates(map[string]any{"status": "sending", "attempts": n.Attempts + 1, "lease_owner": owner, "lease_until": now + 60})
@@ -622,9 +634,6 @@ func tokenMeterNoticeClaimWith(tx, main *gorm.DB, now int64, enabled bool) (Toke
 	}
 	n.Attempts++
 	n.LeaseOwner = owner
-	if err := main.Create(&AlertLog{Ts: now, Kind: "token_meter_attempt", Target: n.EventKey, Detail: n.ID}).Error; err != nil {
-		return TokenMeterNotice{}, err
-	}
 	return n, nil
 }
 
@@ -703,4 +712,32 @@ func (m *Monitor) tokenMeterDeliver(ctx context.Context, now time.Time, send fun
 			return finishTokenMeterNoticeWith(tx, m.tokenMeterMainTx(tx), n, status, reason, ts)
 		})
 	}))
+}
+
+const tokenAttemptSpacing = 30
+
+// A single SQLite statement checks both rolling windows under the main
+// store's write lock. Attempts are never refunded on SMTP errors or loss of
+// acknowledgement. An aggregate has one reservation, independent of its size.
+func reserveTokenAttempt(main *gorm.DB, now int64, target, detail string) (string, int64, error) {
+	q := main.Exec(`INSERT INTO alert_logs(ts,kind,target,detail)
+	SELECT ?,'token_meter_attempt',?,?
+	WHERE NOT EXISTS(SELECT 1 FROM alert_logs WHERE kind='token_meter_attempt' AND ts>?)
+	AND (SELECT count(*) FROM (SELECT 1 FROM alert_logs WHERE kind='token_meter_attempt' AND ts>? LIMIT ?))<?`,
+		now, target, detail, now-tokenAttemptSpacing, now-86400, tokenMeterDailyAttempts, tokenMeterDailyAttempts)
+	if q.Error != nil || q.RowsAffected == 1 {
+		return "", 0, q.Error
+	}
+	var a []int64
+	if err := main.Model(&AlertLog{}).Where("kind='token_meter_attempt' AND ts>?", now-86400).Order("ts DESC").Limit(tokenMeterDailyAttempts).Pluck("ts", &a).Error; err != nil {
+		return "", 0, err
+	}
+	if len(a) == tokenMeterDailyAttempts {
+		return "token_daily", max(a[0]+tokenAttemptSpacing, a[len(a)-1]+86400), nil
+	}
+	next := now + tokenAttemptSpacing
+	if len(a) > 0 {
+		next = max(now+1, a[0]+tokenAttemptSpacing)
+	}
+	return "token_spacing", next, nil
 }

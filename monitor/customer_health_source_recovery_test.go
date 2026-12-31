@@ -343,7 +343,10 @@ func TestCustomerHealthReadCheckpointPreservesAtomicityAndLateReplay(t *testing.
 		t.Fatal(err)
 	}
 	injected := errors.New("checkpoint commit interrupted")
-	if err := m.storeDB.Callback().Update().Before("gorm:update").Register("fail_read_checkpoint", func(tx *gorm.DB) {
+	// File-backed cursor saves use the scheduler's own GORM handle.
+	// Inject the commit fault there, keeping the main reader independent.
+	writer := m.queuedWriteStore()
+	if err := writer.Callback().Update().Before("gorm:update").Register("fail_read_checkpoint", func(tx *gorm.DB) {
 		if tx.Statement.Table == "customer_health_source_cursors" {
 			_ = tx.AddError(injected)
 		}
@@ -351,7 +354,7 @@ func TestCustomerHealthReadCheckpointPreservesAtomicityAndLateReplay(t *testing.
 		t.Fatal(err)
 	}
 	err := m.saveCustomerHealthSourceReadCursor(day, through+60, target)
-	if removeErr := m.storeDB.Callback().Update().Remove("fail_read_checkpoint"); removeErr != nil {
+	if removeErr := writer.Callback().Update().Remove("fail_read_checkpoint"); removeErr != nil {
 		t.Fatal(removeErr)
 	}
 	if !errors.Is(err, injected) {

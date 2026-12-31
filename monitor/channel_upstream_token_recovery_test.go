@@ -217,7 +217,7 @@ func TestSub2TokenRecoveryGuardsMakeNoRequests(t *testing.T) {
 			case "legacy-cooldown":
 				must(f.m.storeDB.Model(&ChannelUpstreamPricingSyncState{}).Where("domain=?", f.account.Domain).UpdateColumn("status", upstreamStatusError).Error)
 			case "bad-key":
-				f.m.cfg.ChannelCostHMACKey = "wrong-key-0123456789abcdef01234567"
+				f.m.cfg.ChannelCostHMACKey = randomSecret()
 			case "account-disabled":
 				must(f.m.storeDB.Model(&ChannelUpstreamAccount{}).Where("domain=?", f.account.Domain).UpdateColumn("enabled", false).Error)
 			case "changed-account":

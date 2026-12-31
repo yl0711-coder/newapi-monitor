@@ -297,10 +297,8 @@ func stabilityProblemHash(source, message string) string {
 // durable and must be queued even though the pass returns an error.
 func (m *Monitor) rollupStabilityHours(sinceTs int64) error {
 	rollupErr := m.runLocalRollupChunks("metric_samples", sinceTs, m.rollupStabilityHourChunk)
-	enqueueErr := retryStabilityLocalWrite(context.Background(), func(ctx context.Context) error {
-		return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			return m.enqueueChangedEconomicsLocalHoursTx(tx, sinceTs, time.Now().Unix(), 16)
-		})
+	enqueueErr := m.runLocalWrite(m.taskContext(), localWriteBackground, func(tx *gorm.DB) error {
+		return m.enqueueChangedEconomicsLocalHoursTx(tx, sinceTs, time.Now().Unix(), 16)
 	})
 	if rollupErr != nil {
 		if enqueueErr != nil {
@@ -312,7 +310,7 @@ func (m *Monitor) rollupStabilityHours(sinceTs int64) error {
 }
 
 func (m *Monitor) rollupStabilityHourChunk(fromTs, toTs int64) (int64, error) {
-	res := m.storeDB.Exec(`INSERT INTO stability_hour_samples (
+	return m.writeRollupChunk(`INSERT INTO stability_hour_samples (
 		hour_ts, channel_id, model_name, grp, success, anomaly, failed,
 		anomaly_billed, anomaly_free, anomaly_stream, anomaly_quota,
 		sum_use_time, max_use_time, tokens, quota, refund_records, refund_quota, err_4xx, err_5xx, err_timeout, err_other,
@@ -346,19 +344,17 @@ func (m *Monitor) rollupStabilityHourChunk(fromTs, toTs int64) (int64, error) {
 		  traffic_class_version=excluded.traffic_class_version,
 		  ttft_semantics_version=excluded.ttft_semantics_version`,
 		stabilityTrafficClassificationVersion, fromTs, toTs, stabilityTrafficClassificationVersion, stabilityTrafficClassificationVersion)
-	return res.RowsAffected, res.Error
 }
 
 // rollupStabilityRejections upserts rejection hours one source hour at a time
 // (same rows as a single statement; see runLocalRollupChunks).
 func (m *Monitor) rollupStabilityRejections(sinceTs int64) error {
 	return m.runLocalRollupChunks("rejection_samples", sinceTs, func(fromTs, toTs int64) (int64, error) {
-		res := m.storeDB.Exec(`INSERT INTO stability_reject_hours (hour_ts, node, reason, model, grp, user_id, count)
+		return m.writeRollupChunk(`INSERT INTO stability_reject_hours (hour_ts, node, reason, model, grp, user_id, count)
 		SELECT (bucket_ts/3600)*3600 AS hour_ts, node, reason, model, grp, user_id, SUM(count)
 		FROM rejection_samples WHERE bucket_ts >= ? AND bucket_ts < ?
 		GROUP BY hour_ts, node, reason, model, grp, user_id
 		ON CONFLICT(hour_ts, node, reason, model, grp, user_id) DO UPDATE SET count=excluded.count`, fromTs, toTs)
-		return res.RowsAffected, res.Error
 	})
 }
 
@@ -368,8 +364,8 @@ func (m *Monitor) upsertStabilityProblems(rows []StabilityProblemSample) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	return retryStabilityLocalWrite(context.Background(), func(ctx context.Context) error {
-		return m.storeDB.WithContext(ctx).Clauses(clause.OnConflict{
+	return m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "bucket_ts"}, {Name: "source"}, {Name: "signature_hash"},
 				{Name: "channel_id"}, {Name: "model_name"}, {Name: "grp"},
@@ -404,31 +400,33 @@ func (m *Monitor) pruneStabilityOlderThan(cutoffTs int64) error {
 	if err != nil {
 		return err
 	}
-	if err := m.storeDB.Where("hour_ts < ?", financeCutoff).Delete(&StabilityHourSample{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性小时汇总: %w", err)
-	}
-	if err := m.storeDB.Where("hour_ts < ?", financeCutoff).Delete(&ChannelTestHourSample{}).Error; err != nil {
-		return fmt.Errorf("清理渠道内部测试小时汇总: %w", err)
-	}
-	if err := m.storeDB.Where("hour_ts < ?", cutoffTs).Delete(&StabilityRejectHour{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性拒绝汇总: %w", err)
-	}
-	if err := m.storeDB.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemSample{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性问题签名: %w", err)
-	}
-	if err := m.storeDB.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemStage{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性问题暂存: %w", err)
-	}
-	if err := m.storeDB.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemIngestState{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性问题采集状态: %w", err)
-	}
-	if err := m.storeDB.Where("hour_ts < ?", financeCutoff).Delete(&StabilityHourIngestState{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性小时覆盖状态: %w", err)
-	}
-	// 补数任务只保留审计摘要，不随小时明细无限增长。正在执行/等待续跑的任务不能删。
-	jobCutoff := cutoffTs - 30*86400
-	if err := m.storeDB.Where("updated_at < ? AND status = ?", jobCutoff, "complete").Delete(&StabilityBackfillJob{}).Error; err != nil {
-		return fmt.Errorf("清理稳定性补数任务: %w", err)
-	}
-	return nil
+	return m.runLocalWrite(context.Background(), localWriteBackground, func(tx *gorm.DB) error {
+		if err := tx.Where("hour_ts < ?", financeCutoff).Delete(&StabilityHourSample{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性小时汇总: %w", err)
+		}
+		if err := tx.Where("hour_ts < ?", financeCutoff).Delete(&ChannelTestHourSample{}).Error; err != nil {
+			return fmt.Errorf("清理渠道内部测试小时汇总: %w", err)
+		}
+		if err := tx.Where("hour_ts < ?", cutoffTs).Delete(&StabilityRejectHour{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性拒绝汇总: %w", err)
+		}
+		if err := tx.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemSample{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性问题签名: %w", err)
+		}
+		if err := tx.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemStage{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性问题暂存: %w", err)
+		}
+		if err := tx.Where("bucket_ts < ?", cutoffTs).Delete(&StabilityProblemIngestState{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性问题采集状态: %w", err)
+		}
+		if err := tx.Where("hour_ts < ?", financeCutoff).Delete(&StabilityHourIngestState{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性小时覆盖状态: %w", err)
+		}
+		// 补数任务只保留审计摘要，不随小时明细无限增长。正在执行/等待续跑的任务不能删。
+		jobCutoff := cutoffTs - 30*86400
+		if err := tx.Where("updated_at < ? AND status = ?", jobCutoff, "complete").Delete(&StabilityBackfillJob{}).Error; err != nil {
+			return fmt.Errorf("清理稳定性补数任务: %w", err)
+		}
+		return nil
+	})
 }

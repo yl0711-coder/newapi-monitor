@@ -290,11 +290,18 @@ func tencentBillBucket(item tencentBillItem) (hour int64, minute bool, err error
 	}
 	start := begin.Unix()
 	span := end.Unix() - start
-	if strings.TrimSpace(item.ActionType) == "按量计费实时结" {
-		if strings.TrimSpace(item.PayModeName) == "按量计费" && start%60 == 0 && (span == 59 || span == 60) {
+	aligned := start%60 == 0 && (span == 59 || span == 60)
+	hourly := start%3600 == 0 && (span == 3599 || span == 3600)
+	if item.adjustment() != 0 {
+		// An adjustment repeats the usage time of the rows it corrects.
+		if strings.TrimSpace(item.PayModeName) == "按量计费" && (aligned || hourly) {
+			return start - start%3600, aligned, nil
+		}
+	} else if strings.TrimSpace(item.ActionType) == "按量计费实时结" {
+		if strings.TrimSpace(item.PayModeName) == "按量计费" && aligned {
 			return start - start%3600, true, nil
 		}
-	} else if start%3600 == 0 && (span == 3599 || span == 3600) {
+	} else if hourly {
 		return start, false, nil
 	}
 	return 0, false, fmt.Errorf("腾讯云账单含不支持的 TokenHub 计费时段（%s），未发布账单", item.describe())
@@ -304,16 +311,45 @@ type tencentHourSum struct {
 	Cost   int64 // 1e-8 CNY, the precision of the bill
 	Tokens int64
 	Minute bool
+	// Adjusted is reissued minus reversed usage. It is zero once both halves of
+	// every adjustment have been read.
+	Adjusted int64
+}
+
+// adjustment is -1 for a reversal, 1 for a reissue and 0 for an ordinary row.
+// Tencent changes a price by reversing the old rows in full and charging the
+// same usage again; the original rows stay in the bill.
+func (item tencentBillItem) adjustment() int {
+	switch strings.TrimSpace(item.ActionType) {
+	case "调账补偿":
+		return -1
+	case "调账扣费":
+		return 1
+	}
+	return 0
+}
+
+// complete refuses an hour whose adjustment is only half billed: publishing it
+// would drop the cost or count it twice.
+func (s *tencentHourSum) complete(hour int64) error {
+	if s.Adjusted != 0 || s.Cost < 0 || s.Tokens < 0 {
+		return fmt.Errorf("腾讯云调账的冲销与重出尚未配齐（%s 北京时间），未发布账单，稍后重试", time.Unix(hour, 0).In(cstLocation).Format("2006-01-02 15:04"))
+	}
+	return nil
 }
 
 func (s *tencentHourSum) add(item tencentBillItem) error {
 	if len(item.Components) == 0 {
 		return fmt.Errorf("腾讯云账单行缺少金额明细，未发布账单")
 	}
+	adjust := item.adjustment()
 	for _, part := range item.Components {
 		amount, err := volcengineAmount(part.RealCost)
 		if err != nil || math.Abs(amount) > 1e9 {
 			return fmt.Errorf("腾讯云账单优惠后总价无效，未发布账单")
+		}
+		if amount*float64(adjust) < 0 {
+			return fmt.Errorf("腾讯云调账金额的正负号与交易类型不符（%s），未发布账单", item.describe())
 		}
 		delta := int64(math.Round(amount * 1e8))
 		if (delta > 0 && s.Cost > math.MaxInt64-delta) || (delta < 0 && s.Cost < math.MinInt64-delta) {
@@ -325,6 +361,9 @@ func (s *tencentHourSum) add(item tencentBillItem) error {
 			continue
 		}
 		used, err := volcengineAmount(part.UsedAmount)
+		if adjust < 0 {
+			used = math.Abs(used) // Subtracted below, however the bill signs it.
+		}
 		if err != nil || used < 0 || used > 1e12 {
 			return fmt.Errorf("腾讯云账单用量无效，未发布账单")
 		}
@@ -332,7 +371,13 @@ func (s *tencentHourSum) add(item tencentBillItem) error {
 		if units >= float64(math.MaxInt64) || s.Tokens > math.MaxInt64-int64(units) {
 			return fmt.Errorf("腾讯云小时用量超限")
 		}
+		if adjust < 0 {
+			units = -units
+		}
 		s.Tokens += int64(units)
+		if adjust != 0 {
+			s.Adjusted += int64(units)
+		}
 	}
 	return nil
 }
@@ -379,6 +424,9 @@ func (m *Monitor) fetchTencentUsageWindow(ctx context.Context, client *http.Clie
 		if sum == nil {
 			sum = &tencentHourSum{}
 		}
+		if err := sum.complete(hour); err != nil {
+			return upstreamUsageResult{}, err
+		}
 		cost := float64(sum.Cost) / 1e8
 		result.Hours = append(result.Hours, ChannelUpstreamUsageHour{
 			Domain: row.Domain, Provider: upstreamProviderTencent, SourceKind: upstreamUsageAdapterTencent,
@@ -393,6 +441,14 @@ func (m *Monitor) fetchTencentUsageWindow(ctx context.Context, client *http.Clie
 func tencentPublishThrough(now int64) int64 {
 	settled := now - tencentBillDelaySeconds
 	return settled - settled%3600
+}
+
+// tencentTailFrom starts at the first day of the bill month that has to be read
+// for the recent days anyway. Tencent can reprice any earlier hour of the month,
+// so all of them are refreshed; this costs no additional request.
+func tencentTailFrom(today int64) int64 {
+	day := time.Unix(today-tencentTailDays*86400, 0).In(cstLocation)
+	return time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, cstLocation).Unix()
 }
 
 // tencentBackfillEnd extends a history window to the end of its bill month:

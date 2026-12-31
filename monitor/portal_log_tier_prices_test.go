@@ -89,7 +89,7 @@ func TestPortalTierPricesDoNotClaimChargeVerification(t *testing.T) {
 			t.Fatal("raw expression leaked")
 		}
 		csv := portalCSVRecord(r)
-		if !strings.Contains(csv[portalCSVSupplementColumn], "阶梯计费") || !strings.Contains(csv[portalCSVBillingColumn], r.UsageDetails.Billing.Message) || strings.Contains(csv[portalCSVBillingColumn], "tier(") {
+		if !strings.Contains(csv[portalCSVSupplementColumn], "阶梯计费") || strings.Contains(csv[portalCSVBillingColumn], r.UsageDetails.Billing.Message) || strings.Contains(csv[portalCSVBillingColumn], "tier(") {
 			t.Fatal("CSV/display disagree")
 		}
 		prices := portalTierPriceItems(e)

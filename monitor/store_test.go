@@ -50,8 +50,17 @@ func newTestMonitor(t *testing.T) *Monitor {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = localDB.Close() })
+	registerTestWriterCleanup(t, m)
 	attachSQLAuditFixture(t, m)
 	return m
+}
+
+// Queued transactions open a separate immediate SQLite connection. Stop
+// the writer first and release this handle before t.TempDir removes its WAL.
+func registerTestWriterCleanup(t *testing.T, m *Monitor) {
+	t.Helper()
+	t.Cleanup(m.closeQueuedWriteStore)
+	t.Cleanup(m.closeLocalWriteScheduler)
 }
 
 func TestAttachSparkPropagatesReadFailure(t *testing.T) {

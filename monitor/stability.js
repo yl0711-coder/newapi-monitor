@@ -4,6 +4,7 @@
 const ST_HEADERS={
   sync:{title:'数据同步状态',subtitle:'全历史、实时 Tail、渠道、稳定性、备份与本地存储的统一健康视图',icon:'sync'},
   usage:{title:'用户用量',subtitle:'客户余额、每日消费、成员矩阵与用量明细',icon:'users'},
+  referral:{title:'代理商管理',subtitle:'推广伙伴、客户关联、分账配置与收入明细',icon:'finance'},
   'group-governance':{title:'分组治理',subtitle:'倍率 · 渠道 · 用户 · 令牌 · 订阅引用的只读审计',icon:'groups'},
   stability:{title:'稳定性报表',subtitle:'历史日志推断 · 问题样本 · 入口旁路观察',icon:'shield'},
   channels:{title:'渠道管理',subtitle:'主域名归并 · 厂商 / 实际渠道 / 服务分组 · 使用排行',icon:'globe'},
@@ -17,7 +18,9 @@ const ST_HEADERS={
   // 新增 tab 时必须同步加，否则页面标题静默串台。
   'usage-logs':{title:'使用日志',subtitle:'通用日志 · 与 new-api 管理员使用日志一致 · 只读查询 new-api 从库',icon:'logs'},
   logchain:{title:'客户排障',subtitle:'逐条请求 · 客户 / 令牌 / 分组 / 模型 · 渠道 → 上游主域名 · 上游返回原文',icon:'search'},
-  alerts:{title:'问题预警',subtitle:'未到达任何渠道的请求 · 哪个客户、请求什么、为什么被拒',icon:'alert'}
+  seedance:{title:'API 验收与诊断',subtitle:'Seedance · 交付记录、故障证据与单任务复测',icon:'search'},
+  'alert-center':{title:'问题预警',subtitle:'四区业务规则与事件记录',icon:'alert'},
+  alerts:{title:document.body?.dataset?.center==='on'?'前置错误':'问题预警',subtitle:'未到达任何渠道的请求 · 哪个客户、请求什么、为什么被拒',icon:'alert'}
 };
 const ST_ICONS={
   logs:'<svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',

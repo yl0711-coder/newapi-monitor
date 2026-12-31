@@ -118,16 +118,27 @@ func TestCustomerHealthCompanyBalanceReport(t *testing.T) {
 			customerMoneyTestAmount(t, a.SpendPattern.Weekend.Full.MedianUSD, 10)
 			continue
 		}
-		a := check("100", "low", 2, 100)
+		a := check("100", "sufficient", 2, 100)
 		customerMoneyTestAmount(t, a.SpendPattern.Weekday.Full.MedianUSD, 100)
 		customerMoneyTestAmount(t, a.SpendPattern.TypicalUSD, 40)
 		if !a.SpendPattern.Low || a.StabilityPct == nil || *a.StabilityPct != 80 {
 			t.Fatal("independent low usage or stability flag missing", a.SpendPattern.Reason, a.StabilityPct)
 		}
+		for _, tc := range []struct {
+			label, state string
+			q            int64
+		}{
+			{"120", "sufficient", 120 * quotaPerUSD}, {"80", "sufficient", 80 * quotaPerUSD},
+			{"50", "sufficient", 50 * quotaPerUSD}, {"49999", "low", 50*quotaPerUSD - quotaPerUSD/1000},
+			{"4999", "low", 50*quotaPerUSD - quotaPerUSD/100}, {"huge", "sufficient", 1234567890 * quotaPerUSD},
+		} {
+			setAlpha(tc.q)
+			check(tc.label, tc.state, 2, float64(tc.q)/quotaPerUSD)
+		}
 		setAlpha(99 * quotaPerUSD)
-		check("99", "low", 2, 99)
+		check("99", "sufficient", 2, 99)
 		setAlpha(100 * quotaPerUSD)
-		check("100", "low", 2, 100)
+		check("100", "sufficient", 2, 100)
 		setAlpha(100*quotaPerUSD + quotaPerUSD/1000)
 		check("100001", "sufficient", 2, 100.001)
 		setAlpha(100*quotaPerUSD + quotaPerUSD/100)
@@ -167,7 +178,7 @@ func TestCustomerHealthCompanyBalanceReport(t *testing.T) {
 				b := row.CompanyBalance
 				switch row.GroupID {
 				case alphaGroup:
-					if b.Members != 1 || b.VerifiedMembers != 1 || b.State != "low" {
+					if b.Members != 1 || b.VerifiedMembers != 1 || b.State != "sufficient" {
 						t.Fatal(b)
 					}
 					customerMoneyTestAmount(t, b.VerifiedUSD, 60)
@@ -203,7 +214,7 @@ func TestCustomerHealthCompanyBalanceQuotaPrecision(t *testing.T) {
 	for _, tc := range []struct {
 		q    int64
 		want string
-	}{{large, "low"}, {large + 1, "sufficient"}} {
+	}{{large / 2, "low"}, {large/2 + 1, "sufficient"}, {large, "sufficient"}, {math.MinInt64, "low"}, {math.MaxInt64, "sufficient"}} {
 		b := customerCompanyBalance([]CustomerHealthMember{member(1, tc.q, "current"), member(1, tc.q, "current"), member(0, 0, "missing")})
 		b.compareDailySpend(p)
 		if b.Members != 1 || b.VerifiedMembers != 1 || b.State != tc.want {
@@ -240,6 +251,27 @@ func TestCustomerHealthCompanyBalanceRequiresFreshAccountCheck(t *testing.T) {
 			member.Balance = customerBalanceView(CustomerHealthBalance{State: "not_found", CapturedAt: tc.at, ActiveChecked: tc.activeChecked, Quota: residue}, now)
 			if b := customerCompanyBalance([]CustomerHealthMember{member}); b.State != tc.want || b.VerifiedUSD != nil || member.Balance.USD != nil {
 				t.Fatal(tc, b, member.Balance)
+			}
+		}
+	}
+}
+
+func checkCustomerHealthHalfDayIndependentOfAlert(t *testing.T) {
+	const now = 1800000000
+	for _, q := range []int64{-1, 0, 49, 50, 80, 100, 120} {
+		row := rvCustomer(now)
+		row.Members[0].Balance.Quota = &q
+		row.CompanyBalance = customerCompanyBalance(row.Members)
+		row.CompanyBalance.compareDailySpend(row.SpendPattern)
+		if (row.CompanyBalance.State == "low") != (q < 50) || row.CompanyBalance.quota.Int64() != q {
+			t.Fatalf("quota %d: %v", q, row.CompanyBalance)
+		}
+		for _, inclusive := range []bool{false, true} {
+			rule := acTestRule()
+			rule.Kind, rule.Inclusive = "balance", inclusive
+			f := acMoneyFact(rule, row, now)
+			if f.Unknown || f.Hit != (q < 100 || inclusive && q == 100) {
+				t.Fatalf("alarm %d %t: %+v", q, inclusive, f)
 			}
 		}
 	}

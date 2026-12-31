@@ -20,6 +20,7 @@ func init() {
 }
 
 func TestTokenMeterSlowCursorRound(t *testing.T) {
+	t.Run("TransferFeedback", checkTokenMeterTransferFeedback)
 	m := tokenMeterTestMonitor(t)
 	m.cfg.TokenMeterPageSize = 500
 	const base = int64(1796631900)
@@ -175,18 +176,27 @@ func TestTokenMeterClosedWindowProfile(t *testing.T) {
 }
 
 func TestTokenMeterContinuousRoundRecovery(t *testing.T) {
+	t.Run("TailAfterSecondInterruption", checkTailAfterSecondInterruption)
+	t.Run("MultipleTailHandoffs", checkMultipleTailHandoffs)
+	t.Run("TailFirstPageFences", checkTailFirstPageFences)
+	t.Run("RecentRecheckShare", checkRecentRecheckShare)
+	t.Run("SourceCadence", checkSourceCadence)
+	t.Run("RecentRestart", checkTokenMeterRecentRestart)
+	t.Run("BacklogShares", checkTokenMeterBacklogShares)
+	t.Run("DelayedTail", checkTokenMeterDelayedTail)
 	m := tokenMeterTestMonitor(t)
 	const begin = int64(1796631900)
 	// Establish the true empty prefix before the late source rows arrive.
 	m.runTokenMeterSourceRound(t.Context(), time.Unix(begin+600, 0))
 	base, sizes := tokenMeterWindowFixture(t, m)
 	covered := 0
-	for tick := 0; tick < 45 && covered < 3; tick++ {
+	caughtUp := false
+	for tick := 0; tick < 45 && !caughtUp; tick++ {
 		now := time.Unix(base+1500+int64(30*tick), 0)
 		m.runTokenMeterSourceRound(t.Context(), now)
 		for local := range 6 {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			_, err := m.runTokenMeterAssessmentRound(ctx, now.Add(time.Duration(5*local)*time.Second))
+			_, err := m.tokenMeterAssessmentRound(ctx, now.Add(time.Duration(5*local)*time.Second))
 			cancel()
 			if err != nil {
 				t.Fatal(err)
@@ -211,8 +221,13 @@ func TestTokenMeterContinuousRoundRecovery(t *testing.T) {
 			t.Logf("real worker rounds, simulated clock: window=%d source=%d unique=%d first=%d source_round=%d fixed_target_gap_sec=%d moving_ingest_lag_sec=%d moving_assess_lag_sec=%d", covered, sizes[covered], check.N, check.First, tick+1, max(int64(0), base+900-min(scan.Through, assess.Through)), now.Unix()/60*60-600-scan.Through, now.Unix()/60*60-600-assess.Through)
 			covered++
 		}
+		target := now.Unix()/60*60 - tokenMeterSealDelay
+		caughtUp = covered == len(sizes) && scan.Through == target && assess.Through == target
+		if caughtUp {
+			t.Logf("simulated clock after final arrivals: round=%d ingest=assess=target=%d", tick+1, target)
+		}
 	}
-	if covered != 3 {
+	if !caughtUp {
 		t.Fatalf("only %d of 3 continuously closed windows caught up", covered)
 	}
 }

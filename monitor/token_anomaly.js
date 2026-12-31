@@ -131,7 +131,7 @@ function init(){
  $('taDetailClose').addEventListener('click',closeDetail);
  $('taUsageLog').addEventListener('click',()=>{
   const h=state.detailItem?.request;
-  if(!state.access?.is_root||!h?.source_epoch||!validLogID(h.log_id))return;
+  if(!state.access?.is_root||!h?.source_epoch||!validLogID(h.log_id)||$('taDetail').open===false)return;
   closeDetail();
   window.monitorNavigate('usage-logs',{source_epoch:h.source_epoch,log_id:String(h.log_id)});
  });
@@ -183,7 +183,7 @@ window.tokenAnomalyActivate=function(){
 
  if(!state.query){try{state.query=readFilters()}catch(e){showError(e.message);return}}load();scheduleRefresh();
 };
-window.tokenAnomalyDeactivate=function(){closeTimePicker();state.active=false;state.seq++;state.abort?.abort();state.abort=null;state.exportSeq++;state.exportAbort?.abort();state.exportAbort=null;closeDetail();if(state.refreshTimer){clearTimeout(state.refreshTimer);state.refreshTimer=null}syncExport()};
+window.tokenAnomalyDeactivate=function(){closeTimePicker();state.active=false;state.seq++;state.abort?.abort();state.abort=null;state.healthAbort?.abort();state.healthAbort=null;state.exportSeq++;state.exportAbort?.abort();state.exportAbort=null;closeDetail();if(state.refreshTimer){clearTimeout(state.refreshTimer);state.refreshTimer=null}syncExport()};
 function scheduleRefresh(){
  if(state.refreshTimer)clearTimeout(state.refreshTimer);
  state.refreshTimer=null;
@@ -191,7 +191,7 @@ function scheduleRefresh(){
  if(!state.active||state.invalidWindow||document.hidden||pane?.hidden)return;
  state.refreshTimer=setTimeout(()=>{
   state.refreshTimer=null;
-  if(state.active&&!document.hidden&&!pane?.hidden)load(false,true);
+  if(state.active&&!document.hidden&&!pane?.hidden&&!state.abort)load(false,true);
   scheduleRefresh();
  },30000);
  state.refreshTimer?.unref?.();
@@ -202,7 +202,7 @@ function ensureRefreshHandlers(){
  const refreshIfVisible=()=>{
   const pane=$('tab-anomalies');
   if(!state.active||document.hidden||pane?.hidden)return;
-  load(false,true);scheduleRefresh();
+  if(!state.abort)load(false,true);scheduleRefresh();
  };
  window.addEventListener?.('focus',refreshIfVisible);
  document.addEventListener?.('visibilitychange',()=>{
@@ -246,7 +246,7 @@ async function load(next=false,live=false){
  const applied={...state.query};
  if(!next&&applied.timePreset==='today')Object.assign(applied,beijingToday());
  $('taCandidateOnly').setAttribute('aria-pressed',String(applied.status==='candidate'));
- state.abort?.abort();const controller=new AbortController(),seq=++state.seq;state.abort=controller;if(!live)closeDetail();
+ state.healthAbort?.abort();state.abort?.abort();const controller=new AbortController(),seq=++state.seq;state.abort=controller;if(!live)closeDetail();
  if(!live&&!next){state.selected.clear();invalidateExport()}syncExport();
  const {timePreset,...filter}=applied;
  const q={...filter,newest_first:true,limit:50};
@@ -269,18 +269,15 @@ async function load(next=false,live=false){
   // advance one source second before issuing the first query of the day.
   $('taVisibleStatus').textContent='北京日期已更新，等待首秒结束';
   writeTimeBound('taFrom',inputTime(q.from));writeTimeBound('taTo',inputTime(q.to));
+  state.abort=null;
   setTimeout(()=>{if(state.active&&seq===state.seq)load(false,true)},1000-Date.now()%1000);
   return;
  }
- const paths=[['report','detection/query',q],['facts','health'],['detection','detection/health'],['notify','notifications/health'],['access','access']];
- const results=await Promise.allSettled(paths.map(([,path,body])=>api(path,body,controller)));
- if(seq!==state.seq||!state.active)return;
+ const report=api('detection/query',q,controller);
+ startHealthReads(seq);
  try{
-  const got={};results.forEach((r,i)=>got[paths[i][0]]=r);
-  if(results.some(r=>r.status==='rejected'&&r.reason?.status===401)){state.access=null;invalidateExport();location.href='/login';return}
-  if(got.access.status==='fulfilled'){state.access=got.access.value;renderAccess()}else{state.access=null;$('taExportNote').textContent='导出权限读取失败，暂不可导出'}
-  renderHealth(got);
-  if(got.report.status!=='fulfilled')throw got.report.reason;let r=got.report.value;
+  let r=await report;
+  if(seq!==state.seq||!state.active)return;
   if(r.available===false)throw Error('本地检测结果暂不可用，保留上次结果；当前覆盖未知');
   if(!r.summary||!Array.isArray(r.items)||!r.range||!r.analysis)throw Error('本地报告结构不完整');
   let pages=1,refreshed=r.items;
@@ -322,7 +319,7 @@ async function load(next=false,live=false){
   state.loadedPages=next?state.loadedPages+1:pages;state.loadedQuery=tokenQueryIdentity(state.query);
   renderReport(r);$('taUpdated').textContent=(r.available===false?'所选窗口覆盖未知':r.summary.source_complete?'所选窗口采集完整':'所选窗口采集未完整')+' · 实时读取游标 '+time(r.latest_progress?.live_cursor_at)+' · 历史修补游标 '+time(r.latest_progress?.repair_cursor_at)+' · 检测水位 '+time(r.latest_progress?.detected_through)+' · 最近判断提交 '+time(r.latest_progress?.decision_committed_at)+' · 延迟采集完整至 '+time(r.source_complete_through)+' · 响应生成于 '+time(r.generated_at)+'（北京时间）';
   if(liveView)restoreLiveView(liveView,seq);
- }catch(e){if(seq!==state.seq||!state.active)return;if(e?.name!=='AbortError'){state.reportReadFailed=true;$('taCoverage').textContent=coverageStatus();$('taCoverage').hidden=false;if(!state.items.length)renderList();showError(e?.message||'本地结果不可用');$('taUpdated').textContent='查询失败，不能据此确认无异常';$('taVisibleStatus').textContent='覆盖未知'}}
+ }catch(e){if(seq!==state.seq||!state.active)return;if(e?.status===401){state.access=null;invalidateExport();location.href='/login';return}if(e?.name!=='AbortError'){state.reportReadFailed=true;$('taCoverage').textContent=coverageStatus();$('taCoverage').hidden=false;if(!state.items.length)renderList();showError(e?.message||'本地结果不可用');$('taUpdated').textContent='查询失败，不能据此确认无异常';$('taVisibleStatus').textContent='覆盖未知'}}
  finally{if(seq===state.seq){state.abort=null;$('taList').setAttribute('aria-busy','false');$('taNext').disabled=!state.report?.has_more;syncExport()}}
 }
 
@@ -349,7 +346,7 @@ function restoreLiveView(view,seq){
  if(typeof requestAnimationFrame==='function')requestAnimationFrame(apply);else apply();
 }
 
-const scanTasks={live:'实时读取',ingest:'延迟封口',repair:'历史修补'};
+const scanTasks={recent:'近期补充读取（不计入完整覆盖）',live:'实时读取',ingest:'延迟封口',repair:'历史修补'};
 const taskReasons={source_query:'来源查询失败，旧记录未区分阶段',source_wait:'等待读取槽',source_connection:'获取来源连接',source_execute:'执行来源 SQL',source_receive:'接收来源行',source_decode:'解析来源行',source_unavailable:'读取来源未配置',local_claim:'获取本地任务许可失败',local_commit:'本地提交失败',entry_read:'本地入口读取失败',assessment_failed:'本地检测失败',capacity:'本地容量达到限制'};
 function scanError(code){
  if(!code)return '未记录';
@@ -361,7 +358,7 @@ function scanError(code){
 function taskDurations(t,fields){
  if(!t)return '';
  const values=fields.filter(([k])=>t[k]!=null).map(([k,label])=>label+' '+(Number(t[k])/1000).toLocaleString('zh-CN',{maximumFractionDigits:2})+' ms');
- const count=t.first_assess_us==null?'':' · 其中首判 '+whole(t.first_assess_rows)+' 笔';
+ const count=t.page_limit&&t.source_sql_us?' · 本页 '+whole(t.rows)+' / '+whole(t.page_limit)+' 条 · 估算 '+whole(t.source_bytes||0)+' 字节':t.first_assess_us==null?'':' · 其中首判 '+whole(t.first_assess_rows)+' 笔';
  return values.length?'<small>'+esc(time(t.observed_at)+' 实测 · '+values.join(' · ')+count)+'</small>':'';
 }
 function repairGapRanges(gaps){
@@ -372,14 +369,14 @@ function renderSourceTasks(tasks,latestGap){
  return '<dl>'+tasks.map(t=>{
   const failed=t.status==='failed';
   const stateText=failed?'失败 · '+scanError(t.last_failure_reason):t.status==='success'?'成功':'尚无完成记录';
-  const position=t.task==='repair'?'修补游标':t.task==='ingest'?'连续完整至':'实时读取至';
+  const position=t.task==='repair'?'修补游标':t.task==='ingest'?'连续完整至':t.task==='recent'?'本段从 '+time(t.coverage_from)+' 读取至':'实时读取至';
   const at=t.task==='repair'?t.cursor_at:t.through;
   const window=t.window_to>t.window_from?' · 当前窗口 '+time(t.window_from)+' 至 '+time(t.window_to)+'，已读至 '+time(t.cursor_at):'';
   const sweep=t.sweep_to?' · 本轮从 '+time(t.coverage_from)+' 起，完整扫描至 '+time(t.sweep_complete_through)+(t.sweep_complete_through<t.sweep_to?'，待扫至 '+time(t.sweep_to):'，本轮已完成'):'';
   const lastFailure=t.last_failure_at?' · 最近失败 '+time(t.last_failure_at)+' '+scanError(t.last_failure_reason):'';
   const gap=t.task==='repair'&&latestGap?'<br>'+esc('最近一段历史修补未覆盖：'+repairGapRanges([latestGap])):'';
   return '<dt>'+esc(scanTasks[t.task]||t.task)+'</dt><dd'+(failed?' class="ta-warning"':'')+'>'+esc(stateText)+'<br>'+esc(position+' '+time(at)+window+sweep)+gap+'<br>'+esc('最近成功 '+time(t.last_success_at)+lastFailure)+'<br>'+
-   taskDurations(t.timing,[['wait_us','等待读取槽'],['source_sql_us','来源读取合计'],['connection_us','获取连接'],['execute_us','执行 SQL'],['receive_us','收行'],['project_us','本地解析'],['write_us','本地写入']])+'</dd>';
+   taskDurations(t.timing,[['wait_us','等待读取槽'],['source_sql_us','来源读取合计'],['connection_us','获取连接'],['execute_us','执行 SQL'],['receive_us','收行'],['project_us','本地解析'],['claim_us','获取任务许可'],['compute_us','检测计算'],['queue_us','写入排队'],['begin_us','获取写锁'],['body_us','事务执行'],['finish_us','提交或回滚'],['transaction_wait_us','重试等待'],['write_us','本地写入']])+'</dd>';
  }).join('')+'</dl>';
 }
 function renderEntrySource(h){
@@ -388,14 +385,40 @@ function renderEntrySource(h){
   (s.mode==='pilot'?'入口证据处于试采模式':'入口证据已接入');
  return '<p>'+esc(note)+' · Nginx 采集'+(s.nginx_enabled?'已开启':'已关闭')+'</p>';
 }
+function startHealthReads(seq){
+ const controller=state.healthAbort=new AbortController();
+ const got={facts:{status:'pending'},detection:{status:'pending'},notify:{status:'pending'}};
+ renderHealth(got);
+ for(const [key,path] of [['facts','health'],['detection','detection/health'],['notify','notifications/health'],['access','access']]){
+  api(path,undefined,controller).then(value=>({status:'fulfilled',value}),reason=>({status:'rejected',reason})).then(result=>{
+   if(seq!==state.seq||!state.active||controller.signal.aborted)return;
+   if(result.reason?.status===401){controller.abort();state.abort?.abort();state.access=null;invalidateExport();location.href='/login';return}
+   if(key==='access'){
+    state.access=result.value||null;
+    if(state.access)renderAccess();else $('taExportNote').textContent='导出权限读取失败，暂不可导出';
+    syncExport();return;
+   }
+   got[key]=result;renderHealth(got);
+   if(state.report&&!state.reportReadFailed)showCoverage();
+  });
+ }
+}
+function showCoverage(){
+ const s=state.report.summary;
+ const unknown=['facts','detection'].some(k=>!state.health[k]||state.health[k].available===false);
+ const el=$('taCoverage');
+ el.textContent=(unknown?'健康信息未取得，当前覆盖未知。所选时段报告显示，':'')+coverageStatus();
+ el.hidden=false;
+ el.setAttribute('data-incomplete',String(unknown||s.source_complete===false||!!s.repair_gaps?.length||!!s.gaps?.includes('normal_fact_retention_limit')));
+}
 function renderHealth(got){
  state.health={facts:null,detection:null,notify:null,failed:[]};
  for(const key of ['facts','detection','notify']){
   if(got[key].status==='fulfilled')state.health[key]=got[key].value;else state.health.failed.push(key);
  }
- function block(key,id,title,render){const r=got[key];$(id).innerHTML='<h3>'+title+'</h3>'+(r.status==='fulfilled'?(r.value.available===false?'<p class="ta-warning">状态不可用，当前计数未知。'+esc((r.value.gap_reasons||[]).map(reason).join('；'))+'</p>':render(r.value)):'<p>状态查询失败，当前覆盖未知。</p>')}
+ function block(key,id,title,render){const r=got[key];$(id).innerHTML='<h3>'+title+'</h3>'+(r.status==='fulfilled'?(r.value.available===false?'<p class="ta-warning">状态不可用，当前计数未知。'+esc((r.value.gap_reasons||[]).map(reason).join('；'))+'</p>':render(r.value)):r.status==='pending'?'<p>正在查询，当前覆盖未知。</p>':'<p>状态查询失败，当前覆盖未知。</p>')}
  block('facts','taFactsHealth','事实与关联',h=>'<p>'+(h.enabled?'采集已配置启用':'采集未启用')+' · '+(h.source_configured===true?'已接入只读来源':h.source_available?'来源连接可用':'来源不可用或未接入')+'</p><p>扫描至 '+time(h.state?.scan_through)+'<br>完整至 '+time(h.state?.complete_through)+'</p><p>本地事实 '+whole(h.facts)+'；待执行关联复查 '+whole(h.pending_links)+'（含已唯一关联）；已结束复查 '+whole(h.closed_link_reviews)+'；未解决关联 '+whole(h.unresolved_links)+'；窗口待补 '+whole(h.pending_windows)+'</p><p>唯一 / 等待 / 多义 / 冲突 / 已过期：'+whole(h.link_states?.unique??(h.available===true?0:null))+' / '+whole(h.link_states?.waiting??(h.available===true?0:null))+' / '+whole(h.link_states?.ambiguous??(h.available===true?0:null))+' / '+whole(h.link_states?.conflict??(h.available===true?0:null))+' / '+whole(h.link_states?.expired??(h.available===true?0:null))+'</p><p>'+esc((h.gap_reasons||[]).map(reason).join('；'))+'</p>'+renderSourceTasks(h.tasks,h.last_repair_gap)+renderEntrySource(h));
- block('detection','taDetectionHealth','参考与检测',h=>'<p>'+(h.enabled?'检测已配置启用':'检测未启用')+' · '+(h.policy_configured?'规则版本已配置':'规则未配置')+'</p><p>最近完成 '+time(h.state?.last_success_at)+'；'+(h.awaiting_first_assessment!=null?'待首判 '+whole(h.awaiting_first_assessment)+'，待更新 '+whole(h.awaiting_reassessment):'待处理抽样 '+whole(h.pending_sample_count))+'</p><p>有效参考 '+whole(h.active_references)+'；待传播参考变更 '+whole(h.pending_reference_changes)+'；延后任务 '+whole(h.deferred_requests)+'</p><p>检测状态：'+esc(JSON.stringify(h.detection_states||{}))+'；重试原因：'+esc(JSON.stringify(h.retry_reasons||{}))+'</p><p>'+esc(reason(h.state?.last_reason))+'</p><p>'+esc((h.gap_reasons||[]).map(reason).join('；'))+'</p>'+taskDurations(h.timing,[['first_assess_us','本批首判合计'],['entry_us','入口读取'],['write_us','本地写入'],['assess_batch_us','整批检测']]));
+ block('detection','taDetectionHealth','参考与检测',h=>'<p>'+(h.enabled?'检测已配置启用':'检测未启用')+' · '+(h.policy_configured?'规则版本已配置':'规则未配置')+'</p><p>最近完成 '+time(h.state?.last_success_at)+'；'+(h.awaiting_first_assessment!=null?'待首判 '+whole(h.awaiting_first_assessment)+'，待更新 '+whole(h.awaiting_reassessment):'待处理抽样 '+whole(h.pending_sample_count))+'</p><p>有效参考 '+whole(h.active_references)+'；待传播参考变更 '+whole(h.pending_reference_changes)+'；延后任务 '+whole(h.deferred_requests)+'</p><p>检测状态：'+esc(JSON.stringify(h.detection_states||{}))+'；重试原因：'+esc(JSON.stringify(h.retry_reasons||{}))+'</p><p>'+esc(reason(h.state?.last_reason))+'</p><p>'+esc((h.gap_reasons||[]).map(reason).join('；'))+'</p>'+taskDurations(h.timing,[['first_assess_us','本批首判合计'],['entry_us','入口读取'],['claim_us','获取任务许可'],['compute_us','检测计算'],['queue_us','写入排队'],['begin_us','获取写锁'],['body_us','事务执行'],['finish_us','提交或回滚'],['transaction_wait_us','重试等待'],['write_us','本地写入'],['assess_batch_us','整批检测']]));
  block('notify','taNotifyHealth','通知',h=>'<p>'+(h.evaluation_enabled?'通知评估已配置启用':'通知评估关闭')+' · '+(h.delivery_enabled?'实际投递已配置启用':'实际投递关闭')+'</p><p>最近预算日尝试 '+whole(h.state?.budget_used??0)+'；最近评估 '+time(h.state?.last_evaluated_at)+'</p><p>'+esc((h.counts||[]).map(x=>(x.state||x.State)+': '+(x.count??x.Count)).join('；')||'尚无通知记录')+'</p><p>'+esc(reason(h.state?.last_reason))+'</p>');
  if(got.facts.status==='fulfilled'){const h=got.facts.value;$('taFactsHealth').innerHTML+='<details><summary>字段支持、关联原因与来源缺口</summary><div class="ta-table"><table><thead><tr><th>字段</th><th>各状态已知数量</th></tr></thead><tbody>'+Object.entries(h.field_states||{}).map(([key,counts])=>'<tr><td>'+esc(key)+'</td><td>'+Object.entries(counts).map(([k,v])=>esc(fieldStates[k]||k)+': '+whole(v)).join(' / ')+'</td></tr>').join('')+'</tbody></table></div><p>关联：'+esc(JSON.stringify(h.link_reasons||{}))+'</p><p>大小支持：'+esc(JSON.stringify(h.request_length_states||{}))+'</p><p>历史计价：'+esc(JSON.stringify(h.pricing_support||{}))+'</p><p>这里只展示本地已保留事实的字段分布；缺失不是 0。</p></details>'}
  const n=got.notify.status==='fulfilled'?got.notify.value.recent||[]:[];
@@ -415,8 +438,7 @@ function renderReport(r){
  const matches=s.matched_results??(state.query.status?a.status_counts?.[state.query.status]:s.observed_results);
  $('taMatches').textContent=matches==null?'匹配笔数待核':'当前筛选匹配 '+whole(matches)+' 笔';
  $('taCandidateCount').textContent=p?.states?.candidate==null?'异常候选数待核':'异常候选 '+whole(p.states.candidate)+' 笔';
- $('taCoverage').textContent=coverageStatus();$('taCoverage').hidden=false;
- $('taCoverage').setAttribute('data-incomplete',String(s.source_complete===false||!!s.repair_gaps?.length||!!archived));
+ showCoverage();
  const gaps=(s.gaps||[]).filter(g=>g!=='historical_repair_gap').map(reason);
  if(s.repair_gaps?.length)gaps.push('历史修补未覆盖：'+repairGapRanges(s.repair_gaps));
  $('taWindowGaps').textContent=gaps.join('；');

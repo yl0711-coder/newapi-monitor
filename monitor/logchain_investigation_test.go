@@ -102,6 +102,28 @@ func TestCloudWatchInvestigationAuditBumpsMigrationPlan(t *testing.T) {
 	}
 }
 
+func TestInvestigationResponseKeepsPrivateDiagnosticCopy(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	raw := logChainInvestigationResult{Evidence: []logChainCloudWatchEvidence{{
+		Evidence: []cloudWatchStructuredEvidence{{Diagnostic: &LogChainDiagnosticFacts{
+			Fields:     map[string]LogChainDiagnosticField{"request_id": {Value: "private-field"}, "status_code": {Value: "500"}},
+			RequestIDs: []LogChainDiagnosticRequestID{{Value: "private-list"}},
+		}}},
+	}}}
+	for range 2 {
+		view := m.investigationResponse(raw)
+		d := view.Evidence[0].Evidence[0].Diagnostic
+		if d == nil || d.Fields["request_id"].Value != "" || d.Fields["status_code"].Value != "500" || len(d.RequestIDs) != 1 || d.RequestIDs[0].Value != "" {
+			t.Fatal("incorrect public diagnostic projection")
+		}
+		stored := raw.Evidence[0].Evidence[0].Diagnostic
+		if stored == d || stored.Fields["request_id"].Value != "private-field" || stored.RequestIDs[0].Value != "private-list" {
+			t.Fatal("redaction modified evidence used by retries")
+		}
+	}
+}
+
 func TestAsyncInvestigationReturnsAllSourceStatesAndRedactedTimeline(t *testing.T) {
 	now := time.Now().UTC().Add(-2 * time.Minute)
 	requestID := "reqstage3fixture12345"

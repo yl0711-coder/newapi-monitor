@@ -104,7 +104,7 @@ func (m *Monitor) adoptStoreBackupSet(parent context.Context, now time.Time, mai
 	if manifest.SourceIdentity != identity {
 		return time.Time{}, nil
 	}
-	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
+	ctx, cancel := context.WithTimeout(parent, runtimeBackupBudget(manifest.totalBytes()))
 	defer cancel()
 	if _, err := verifyStoreBackupSetManifest(ctx, entry.path); err != nil {
 		return time.Time{}, err
@@ -281,6 +281,14 @@ func pruneStoreBackupSetsWithPolicy(ctx context.Context, dir string, count, days
 	}
 	// Re-verify the newest retained recovery points before any deletion. This
 	// is background-only; never invoked from readiness or an HTTP read path.
+	var verifyBytes int64
+	for i, entry := range entries {
+		if i < 2 && keep[entry.path] {
+			verifyBytes += entry.manifest.totalBytes()
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, runtimeBackupBudget(verifyBytes))
+	defer cancel()
 	for i, entry := range entries {
 		if i >= 2 {
 			break

@@ -161,7 +161,7 @@ type tokenMeterSchemaObject struct {
 func tokenMeterSchemaTables(db *gorm.DB) ([]tokenMeterSchemaObject, error) {
 	var rows []tokenMeterSchemaObject
 	err := db.Raw(`SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master
-WHERE type='table' AND name GLOB 'token_meter_*' AND name NOT IN (?,?) ORDER BY name`,
+WHERE type='table' AND (name GLOB 'token_meter_*' OR name IN ('ac_token_clock','ac_token_publication')) AND name NOT IN (?,?) ORDER BY name`,
 		tokenMeterLegacyCopyTableName(), TokenMeterStoreMigration{}.TableName()).Scan(&rows).Error
 	return rows, err
 }
@@ -283,6 +283,9 @@ func (m *Monitor) copyTokenMeterLegacy(ctx context.Context) error {
 	if err := migrateTokenMeterMain(m.tokenMeterDB.WithContext(ctx)); err != nil {
 		return fmt.Errorf("build metering indexes: %w", err)
 	}
+	if err := acInstallJournal(m.storeDB.WithContext(ctx), m.tokenMeterDB.WithContext(ctx), true); err != nil {
+		return fmt.Errorf("migrate Token publication cursor: %w", err)
+	}
 	if err := setTokenMeterStorePhase(m.tokenMeterDB.WithContext(ctx), tokenMeterPhaseCopied); err != nil {
 		return err
 	}
@@ -305,6 +308,10 @@ func copyTokenMeterLegacyTriggers(conn *gorm.DB) error {
 	}
 	return conn.Transaction(func(tx *gorm.DB) error {
 		for _, t := range triggers {
+			// The old publication trigger reads ac_rule in the same file.
+			if t.Name == "ac_token_publish" || t.Name == "ac_token_prune" {
+				continue
+			}
 			ddl, err := tokenMeterIfNotExists(t.SQL, "TRIGGER")
 			if err != nil {
 				return fmt.Errorf("%s: %w", t.Name, err)
@@ -437,7 +444,7 @@ func (m *Monitor) dropTokenMeterLegacy(ctx context.Context) error {
 	}
 	var objects []tokenMeterSchemaObject
 	if err := main.Raw(`SELECT type,name,tbl_name,'' AS sql FROM sqlite_master
-WHERE type IN ('trigger','index') AND tbl_name GLOB 'token_meter_*' AND sql IS NOT NULL ORDER BY type DESC,name`).Scan(&objects).Error; err != nil {
+WHERE type IN ('trigger','index') AND (tbl_name GLOB 'token_meter_*' OR tbl_name='ac_token_publication') AND sql IS NOT NULL ORDER BY type DESC,name`).Scan(&objects).Error; err != nil {
 		return err
 	}
 	for _, o := range objects {
@@ -450,7 +457,7 @@ WHERE type IN ('trigger','index') AND tbl_name GLOB 'token_meter_*' AND sql IS N
 		}
 	}
 	var tables []tokenMeterSchemaObject
-	if err := main.Raw("SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE type='table' AND name GLOB 'token_meter_*' ORDER BY name").Scan(&tables).Error; err != nil {
+	if err := main.Raw("SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE type='table' AND (name GLOB 'token_meter_*' OR name IN ('ac_token_clock','ac_token_publication')) ORDER BY name").Scan(&tables).Error; err != nil {
 		return err
 	}
 	for _, t := range tables {

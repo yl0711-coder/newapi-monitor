@@ -57,7 +57,7 @@ func TestPortalCacheRatioBillingCompatibility(t *testing.T) {
 				t.Fatal("changed original facts")
 			}
 			csv := portalCSVRecord(r)
-			if csv[portalCSVBillingColumn] != portalCSVReadableBilling(r) || (got.State != "matched" && !strings.Contains(csv[portalCSVBillingColumn], got.Message)) {
+			if csv[portalCSVBillingColumn] != portalCSVReadableBilling(portalCustomerLogRow(r)) || (got.State != "matched" && strings.Contains(csv[portalCSVBillingColumn], got.Message)) {
 				t.Fatal("API/CSV diverged")
 			}
 		})

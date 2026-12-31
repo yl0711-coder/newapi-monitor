@@ -763,3 +763,48 @@ test('deleting a shortcut needs a second confirming click',async()=>{
   v.onShortcutModalClick(ev);await new Promise(r=>setImmediate(r));
   assert.deepEqual(posts,['/usage-logs/shortcuts/1/delete']);assert.equal(v.st.shortcuts.length,1);
 });
+
+test('Hong Kong logs use their own endpoints and never ask the main site',async()=>{
+  const v=fixture(url=>ok(url.includes('/meta')?{quota_per_unit:500000,quota_display_type:'USD',groups:[],sync:{level:'ok',last_success_at:1794500000}}:url.includes('/stat')?{quota:500000,sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:{items:[{...row,other:'{"cache_tokens":3}'}],total:1,total_pending:false}),'#tab=usage-logs&site=hk');
+  v.context.window.MonitorSite={current:()=>'hk'};
+  await v.activate();await new Promise(r=>setImmediate(r));
+  const urls=v.calls.map(c=>c.url).filter(u=>!u.includes('/shortcuts'));
+  assert.ok(urls.length>=3);assert.ok(urls.every(u=>u.startsWith('/usage-logs/sites/hk/')),urls.join());
+  assert.match(v.location.hash,/site=hk/);
+  assert.match(v.el('ulStats').innerHTML,/\$1/);assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
+  for(const c of['ul-c-protocol','ul-c-reasoning','ul-c-stream','ul-c-time2','ul-c-rejection'])assert.ok(!v.el('ulTableWrap').innerHTML.includes(c),c);
+  assert.match(v.el('ulTableWrap').innerHTML,/ul-c-tokens/);
+});
+test('returning to the main site drops the other site\'s settings and rows',async()=>{
+  const v=fixture(()=>ok({items:[],total:0,total_pending:false}),'#tab=usage-logs');
+  v.st.site='hk';v.st.meta={quota_per_unit:1};v.st.items=[row];
+  v.context.window.MonitorSite={current:()=>'main'};await v.activate();
+  assert.equal(v.st.site,'main');assert.ok(v.calls.some(c=>c.url==='/usage-logs/meta'));assert.ok(!v.calls.some(c=>c.url.includes('/sites/hk/')));
+});
+test('an empty Hong Kong result still says when syncing has stopped',async()=>{
+  const v=fixture(url=>ok(url.includes('/meta')?{quota_per_unit:500000,quota_display_type:'USD',groups:[],sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:url.includes('/stat')?{quota:0,sync:{level:'bad',message:'同步已停滞',last_success_at:1794500000}}:{items:[],total:0,total_pending:false,has_more:false}),'#tab=usage-logs&site=hk');
+  v.context.window.MonitorSite={current:()=>'hk'};
+  await v.activate();await new Promise(r=>setImmediate(r));
+  assert.match(v.el('ulStats').innerHTML,/同步已停滞/);assert.doesNotMatch(v.el('ulStats').innerHTML,/RPM/);
+  assert.match(v.el('ulTableWrap').innerHTML,/没有香港站记录/);assert.match(v.el('ulTableWrap').innerHTML,/不能据此判断没有调用/);
+});
+
+test('charges that could not be explained are found and shown to staff only',async()=>{
+  const it={...row,id:30,billing_check:{state:'mismatch',message:'复算 <b>不同</b>'}};
+  const v=boundedFixture(q=>{assert.equal(q.get('diagnostic_scope'),'billing_mismatch');assert.equal(q.has('type'),false);return ok(batchReply([it],{scanned:9}))});
+  v.st.applied.message='';v.st.applied.type='billing_mismatch';v.prepareSearch();await v.loadList();await tick();
+  assert.equal(v.st.items.length,1);assert.doesNotMatch(v.el('ulPager').innerHTML,/计算总数/);
+  v.openDetail(it);const html=v.el('ulModalBody').innerHTML;
+  assert.match(html,/扣费核对/);assert.match(html,/与实际扣费不一致/);assert.match(html,/&lt;b&gt;不同/);assert.match(html,/仅 Monitor 后台可见/);
+  v.openDetail({...row});assert.doesNotMatch(v.el('ulModalBody').innerHTML,/扣费核对/);
+  v.context.location.hash='#tab=usage-logs&type=billing_unverified';assert.equal(v.readHash().type,'billing_unverified');
+});
+test('one explicit lookup coalesces repeated activation until it finishes',async()=>{
+  const read=deferred(),v=fixture(()=>read.promise),id='9007199254740993';
+  const first=v.openLinkedLog('fixture',id),next=v.openLinkedLog('fixture',id);
+  assert.equal(v.calls.length,1);
+  assert.equal(v.calls[0].options.cache,'no-store');
+  read.resolve(ok({...row,id,source_epoch:'fixture'}));
+  await Promise.all([first,next]);assert.equal(v.st.items[0].id,id);
+  assert.equal(v.calls.length,1);assert.match(v.el('ulStats').textContent,/当前值/);
+});

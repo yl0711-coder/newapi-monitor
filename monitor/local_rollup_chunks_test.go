@@ -221,14 +221,14 @@ func TestStartupRollupsAndProblemWritesDoNotSurfaceBusy(t *testing.T) {
 	seedRollupFixture(t, m, base)
 	var injected atomic.Int32
 	injected.Store(3)
-	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("test:problem_busy_snapshot", func(db *gorm.DB) {
+	if err := m.queuedWriteStore().Callback().Create().Before("gorm:create").Register("test:problem_busy_snapshot", func(db *gorm.DB) {
 		if db.Statement.Table == "stability_problem_samples" && injected.Add(-1) >= 0 {
 			_ = db.AddError(localBusyTestError{})
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.storeDB.Callback().Create().Remove("test:problem_busy_snapshot") })
+	t.Cleanup(func() { _ = m.queuedWriteStore().Callback().Create().Remove("test:problem_busy_snapshot") })
 
 	var wg sync.WaitGroup
 	rollupErr := make(chan error, 1)
@@ -322,7 +322,7 @@ func TestChunkedStabilityRollupEnqueuesWrittenHoursEvenOnFailure(t *testing.T) {
 
 	failing := newMonitor()
 	injected := errors.New("injected rollup failure (fixture)")
-	if err := failing.storeDB.Callback().Raw().Before("gorm:raw").Register("test:fail_third_hour", func(db *gorm.DB) {
+	if err := failing.queuedWriteStore().Callback().Raw().Before("gorm:raw").Register("test:fail_third_hour", func(db *gorm.DB) {
 		sqlText := db.Statement.SQL.String()
 		if len(db.Statement.Vars) > 2 && strings.Contains(sqlText, "INSERT INTO stability_hour_samples") && db.Statement.Vars[1] == base+2*h {
 			_ = db.AddError(injected)

@@ -4,6 +4,7 @@ package monitor
 
 import (
 	"context"
+	"math/big"
 	"sort"
 	"strconv"
 	"time"
@@ -19,9 +20,10 @@ const customerHealthQueryTimeout = 3 * time.Second
 
 // customerHealthCompany 是名单里的一家公司及其成员。
 type customerHealthCompany struct {
-	groupID int64
-	name    string
-	members []CustomerHealthMember
+	monthlyCard bool
+	groupID     int64
+	name        string
+	members     []CustomerHealthMember
 }
 
 // customerHealthUserFacts 一个用户今天的分渠道用量。
@@ -111,7 +113,7 @@ func (m *Monitor) customerHealthCompanies(ctx context.Context) ([]customerHealth
 			continue
 		}
 		sort.Slice(members, func(i, j int) bool { return members[i].UserID < members[j].UserID })
-		out = append(out, customerHealthCompany{groupID: g.ID, name: g.Name, members: members})
+		out = append(out, customerHealthCompany{groupID: g.ID, monthlyCard: g.MonthlyCard, name: g.Name, members: members})
 	}
 	return out, nil
 }
@@ -304,7 +306,7 @@ func (m *Monitor) attachCustomerHealthSpend(ctx context.Context, row *CustomerHe
 // attachCustomerHealthSpendBatch 一次读取整页成员金额，再按公司独立判断完整性。
 func (m *Monitor) attachCustomerHealthSpendBatch(ctx context.Context, rows []CustomerHealthRow, fromTs, toTs int64, now time.Time) {
 	for i := range rows {
-		rows[i].TodaySpendUSD = nil
+		rows[i].TodaySpendUSD, rows[i].spendQuota = nil, nil
 		rows[i].SpendFromTs, rows[i].SpendThroughTs = 0, 0
 		for j := range rows[i].Members {
 			rows[i].Members[j].TodaySpendUSD = nil
@@ -387,7 +389,7 @@ GROUP BY user_id`, queryArgs...).Scan(&netRows).Error
 	}
 	if through <= dayTs {
 		for i := range rows {
-			rows[i].TodaySpendUSD = nil
+			rows[i].TodaySpendUSD, rows[i].spendQuota = nil, nil
 			rows[i].SpendState = customerHealthSpendUnavailable
 			rows[i].SpendNote = "客户维护独立分钟事实缺少该统计日的连续覆盖证明，金额暂不展示。"
 		}
@@ -442,7 +444,9 @@ func (m *Monitor) customerHealthSpendCoverage(tx *gorm.DB, dayTs int64) (int64, 
 //     典型触发场景：某成员刚加进名单，用量事实还没为它发布完成。
 func applyCustomerHealthSpend(row *CustomerHealthRow, net map[int64]int64, state, note string) {
 	resolved := 0
-	total := int64(0)
+	row.spendQuota = nil
+	total := new(big.Int)
+	seen := map[int64]bool{}
 	for i := range row.Members {
 		q, ok := net[row.Members[i].UserID]
 		if !ok {
@@ -451,7 +455,10 @@ func applyCustomerHealthSpend(row *CustomerHealthRow, net map[int64]int64, state
 		}
 		usd := float64(q) / quotaPerUSD
 		row.Members[i].TodaySpendUSD = &usd
-		total += q
+		if id := row.Members[i].UserID; id > 0 && !seen[id] {
+			seen[id] = true
+			total.Add(total, big.NewInt(q))
+		}
 		resolved++
 	}
 	missing := len(row.Members) - resolved
@@ -464,7 +471,8 @@ func applyCustomerHealthSpend(row *CustomerHealthRow, net map[int64]int64, state
 			"已取到的成员金额单独列出。合计要等全部成员都有事实后才给，避免给出偏小的数。"
 		return
 	}
-	totalUSD := float64(total) / quotaPerUSD
+	row.spendQuota = total
+	totalUSD, _ := new(big.Rat).SetFrac(total, big.NewInt(quotaPerUSD)).Float64()
 	row.TodaySpendUSD = &totalUSD
 	row.SpendState = state
 	row.SpendNote = note

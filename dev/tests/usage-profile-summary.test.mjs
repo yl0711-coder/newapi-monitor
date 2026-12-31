@@ -4,14 +4,14 @@ import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 
 // Execute the shipped renderers, not a second implementation of their sums.
-function fixture(users){
+function fixture(users,usageGroups=[]){
   const page=readFileSync(new URL('../../monitor/page.html',import.meta.url),'utf8');
   const elements=new Map();
   const element=id=>{
     if(!elements.has(id))elements.set(id,{innerHTML:''});
     return elements.get(id);
   };
-  const context=vm.createContext({document:{getElementById:element},usageMxCache:{users},
+  const context=vm.createContext({document:{getElementById:element},usageMxCache:{users},usageGroups,
     usageFilterGid:null,usageGrpExpanded:true,usageRowCap:5,requestAnimationFrame(){},
     fmtCost:n=>`$${n.toFixed(2)}`,fmtNum:String,esc:String});
   for(const name of ['usageAccumulateProfile','usageProfileAmount','renderUsageSummary','renderGrpCards']){
@@ -56,4 +56,11 @@ test('negative balance remains a known amount, not missing data',()=>{
   const html=fixture([{group_id:1,total_used_usd:25,balance_usd:-5,total_usd:10}]);
   assert.match(html('usageSummary'),/\$-5\.00/);
   assert.doesNotMatch(html('usageSummary'),/已取得/);
+});
+
+test('companies are shared: one with only Hong Kong users is listed without main-site amounts',()=>{
+  const html=fixture([{group_id:1,group_name:'甲',total_used_usd:5,balance_usd:1,total_usd:2}],
+    [{id:1,name:'甲',hk_members:2},{id:2,name:'乙',hk_members:3},{id:3,name:'空',hk_members:0}])('usageGrpCards');
+  assert.match(html,/1 人（香港站另有 2）/);assert.match(html,/乙[^]*香港站 3 人/);assert.doesNotMatch(html,/>空</);
+  assert.doesNotMatch(html.slice(html.indexOf('data-gid="2"')),/\$/);
 });

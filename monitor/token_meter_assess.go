@@ -57,7 +57,8 @@ func (m *Monitor) tokenMeterSample(o TokenMeterObservation) (metering.Sample, er
 	if o.LinkStatus == "linked" && o.EdgeStatus != nil && *o.EdgeStatus == 200 && o.EdgeState == "valid" {
 		s.RequestBytes = o.EdgeBytes
 	}
-	err := json.Unmarshal([]byte(o.UsageJSON), &s.Snapshot)
+	var err error
+	s.Snapshot, err = tokenUsageSnapshot(o.UsageJSON)
 	return s, err
 }
 
@@ -118,10 +119,12 @@ func tokenMeterSupplierAt(db *gorm.DB, channel, at int64) (string, error) {
 }
 
 type tokenMeterDecision struct {
-	o           TokenMeterObservation
-	f           *TokenMeterFinding
-	ref         *TokenMeterReference
-	peerChanged bool
+	saved, initial, unchanged bool
+	before                    TokenMeterObservation
+	o                         TokenMeterObservation
+	f                         *TokenMeterFinding
+	ref                       *TokenMeterReference
+	peerChanged               bool
 }
 
 func (m *Monitor) decideTokenMeter(ctx context.Context, o TokenMeterObservation, edge tokenMeterEntry, now int64) (tokenMeterDecision, error) {
@@ -171,8 +174,24 @@ CASE json_extract(samples_json,'$.kind') WHEN 'historical' THEN ? ELSE ? END)`, 
 	return &ref, prior[0].Version, nil
 }
 
+// A first decision never looks ahead, including for a historical debit.
+// On recovery compare once at the latest elapsed horizon, without replaying
+// stale 5/10 minute timers. Entry and policy tickets are handled separately.
+func (o TokenMeterObservation) comparisonHorizon(now int64) int64 {
+	if o.FirstCheckedAt > 0 {
+		for _, delta := range [...]int64{3600, 600, 300} {
+			if now-o.CreatedAt >= delta {
+				return delta
+			}
+		}
+	}
+	return 0
+}
+
 // scheduleNextTokenMeterCheck stamps this check and picks the next comparison
-// phase (5 min, 10 min, 1 h). An unsettled entry is retried within 60s.
+// phase (5 min, 10 min, 1 h). A successful empty indexed lookup
+// with a working change journal is woken by an arriving witness. Retain a
+// final expiry check. Missing journal, failed and partial reads retry in 60s.
 func (o *TokenMeterObservation) scheduleNextTokenMeterCheck(edge tokenMeterEntry, now, forward int64) {
 	if o.FirstCheckedAt == 0 {
 		o.FirstCheckedAt = now
@@ -188,6 +207,10 @@ func (o *TokenMeterObservation) scheduleNextTokenMeterCheck(edge tokenMeterEntry
 			o.NextCheckAt = max(now+1, o.CreatedAt+delta)
 			break
 		}
+	}
+	if edge.Status == "pending" && edge.journal && !edge.ReadTruncated {
+		o.NextCheckAt = min(o.NextCheckAt, max(now+1, o.CreatedAt+tokenEntryLifetime+1))
+		return
 	}
 	if (edge.Status == "pending" || edge.Status == "source_failed" || edge.Status == "truncated" || edge.ReadTruncated) && o.NextCheckAt > now+60 {
 		o.NextCheckAt = now + 60
@@ -242,17 +265,7 @@ func (m *Monitor) decideTokenMeterWithPolicy(ctx context.Context, o TokenMeterOb
 			s.RequestBytes = nil
 		}
 	}
-	var forward int64
-	if o.FirstCheckedAt > 0 {
-		switch elapsed := now - o.CreatedAt; {
-		case elapsed >= 3600:
-			forward = 3600
-		case elapsed >= 600:
-			forward = 600
-		case elapsed >= 300:
-			forward = 300
-		}
-	}
+	forward := o.comparisonHorizon(now)
 	peers, truncated, err := m.tokenMeterPeers(ctx, o, now, forward)
 	if err != nil {
 		return tokenMeterDecision{}, err
@@ -303,7 +316,8 @@ func (m *Monitor) decideTokenMeterWithPolicy(ctx context.Context, o TokenMeterOb
 	}
 	peerChanged := (old.LinkStatus == "linked" || o.LinkStatus == "linked") &&
 		(old.EdgeJSON != o.EdgeJSON || old.Excluded != o.Excluded || old.Supplier != o.Supplier || old.PriceJSON != o.PriceJSON || old.CheckedAt == 0)
-	d := tokenMeterDecision{o: o, peerChanged: peerChanged}
+	o.WakeReasons = 0
+	d := tokenMeterDecision{o: o, before: old, peerChanged: peerChanged, unchanged: old.CheckedAt > 0 && old.CheckHash == o.CheckHash && old.PriceJSON == o.PriceJSON && old.AssessmentJSON == o.AssessmentJSON && old.EdgeJSON == o.EdgeJSON && old.Supplier == o.Supplier && old.Excluded == o.Excluded && old.LinkStatus == o.LinkStatus}
 	if a.Reference.Count > 0 && a.Reference.Version != "" {
 		d.ref = &TokenMeterReference{Version: tokenMeterProjectionHash([]string{bucket, a.Reference.Version}), BucketKey: bucket, CreatedAt: now, ExpiresAt: now + 30*86400, Frozen: a.Reference.Frozen, SamplesJSON: tokenMeterProjectionJSON(a.Reference)}
 	}
@@ -335,7 +349,7 @@ func persistTokenMeterDecision(tx *gorm.DB, d tokenMeterDecision) error {
 	if err != nil {
 		return err
 	}
-	return persistTokenMeterDecisionAgainst(tx, d, previous[d.o.LogID])
+	return persistTokenMeterDecisionAgainst(tx, &d, previous[d.o.LogID])
 }
 
 func tokenMeterPreviousFindings(tx *gorm.DB, epoch string, ids []int64) (map[int64]*TokenMeterFinding, error) {
@@ -355,7 +369,11 @@ func tokenMeterPreviousFindings(tx *gorm.DB, epoch string, ids []int64) (map[int
 	return found, nil
 }
 
-func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previous *TokenMeterFinding) error {
+func persistTokenMeterDecisionAgainst(tx *gorm.DB, d *tokenMeterDecision, previous *TokenMeterFinding) error {
+	return (&tokenMeterTaskTiming{}).persistDecision(tx, d, previous)
+}
+
+func (s *tokenMeterTaskTiming) persistDecision(tx *gorm.DB, d *tokenMeterDecision, previous *TokenMeterFinding) error {
 	o := d.o
 	if previous != nil && previous.VendorJSON != "" {
 		if err := tokenMeterInheritVendor(*previous, &o, d.f); err != nil {
@@ -364,19 +382,25 @@ func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previou
 	}
 	// Skip a superseded projection. Its source writer has already re-queued
 	// the new input and owns its next evaluation.
-	guard := func() *gorm.DB {
-		return tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id=? AND input_hash=? AND COALESCE(vendor_json,'')=?", o.SourceEpoch, o.LogID, o.InputHash, d.o.VendorJSON)
-	}
-	var stored []TokenMeterObservation
-	if err := guard().Select(tokenMeterDecisionAllColumns).Limit(1).Find(&stored).Error; err != nil || len(stored) == 0 {
-		return err
-	}
-	q := guard().Select(tokenMeterDecisionColumns(&stored[0], &o)).Updates(&o)
+	d.saved = false
+	start := time.Now()
+	q := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id=? AND input_hash=? AND COALESCE(vendor_json,'')=? AND work_version=?", o.SourceEpoch, o.LogID, o.InputHash, d.o.VendorJSON, d.before.WorkVersion)
+	// The input and work-version guard protects the full pre-decision row.
+	// Explicit column selection preserves zero values without rewriting evidence.
+	q = q.Select(tokenMeterDecisionColumns(&d.before, &o)).Updates(&o)
+	// Includes SQLite's index and trigger programs for this UPDATE.
+	elapsed := tokenMeterMicros(time.Since(start))
+	s.ObservationUS += elapsed
+	s.SlowestRowUS = max(s.SlowestRowUS, elapsed)
 	if q.Error != nil || q.RowsAffected == 0 {
 		return q.Error
 	}
+	d.saved = true
 	if d.ref != nil {
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(d.ref).Error; err != nil {
+		start = time.Now()
+		err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(d.ref).Error
+		s.ReferenceUS += tokenMeterMicros(time.Since(start))
+		if err != nil {
 			return err
 		}
 	}
@@ -391,6 +415,10 @@ func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previou
 			return nil
 		}
 		f.Revision = previous.Revision + 1
+	}
+	start = time.Now()
+	defer func() { s.RevisionUS += tokenMeterMicros(time.Since(start)) }()
+	if previous != nil {
 		if err := tx.Model(&TokenMeterFinding{}).Where("source_epoch=? AND log_id=? AND current=1", o.SourceEpoch, o.LogID).Update("current", false).Error; err != nil {
 			return err
 		}
@@ -406,31 +434,91 @@ func persistTokenMeterDecisionAgainst(tx *gorm.DB, d tokenMeterDecision, previou
 	return markTokenMeterEvent(tx, *f)
 }
 
-// Reserve part of each 32-row local batch for first decisions in the
-// continuous coverage interval. Older repairs, revisions and scheduled
-// rechecks retain at least eight ordinary FIFO slots under sustained arrivals.
-func (m *Monitor) tokenMeterDueObservations(ctx context.Context, epoch string, now int64) ([]TokenMeterObservation, error) {
+// Read short disjoint ranges from the due indexes. A long sequence of old
+// rechecks must not starve new or repaired facts. A backlog of first checks
+// must not starve revisions, corrections or ordinary FIFO work either.
+func (m *Monitor) tokenMeterDueObservations(ctx context.Context, epoch string, now int64, budget int) ([]TokenMeterObservation, error) {
+	// Round up at small writer sizes. At 4/8 decisions integer truncation
+	// otherwise leaves only 1/2 first checks and the tail can consume all
+	// of them. Keep an old first check, recent work and FIFO revisits.
+	firstQuota := max(1, (budget*3+7)/8)
+	recentQuota := max(1, budget/8)
 	db := m.tokenMeterStore().WithContext(ctx)
-	var first []TokenMeterObservation
-	err := db.Raw(`SELECT o.* FROM token_meter_states s CROSS JOIN token_meter_observations o INDEXED BY idx_tm_first_due
-WHERE s.source_epoch=? AND s.task='ingest' AND o.source_epoch=s.source_epoch AND o.created_at>=s.coverage_from
-AND `+tokenMeterUnassessedObservationSQL+` AND o.next_check_at<=?
-AND NOT EXISTS(SELECT 1 FROM token_meter_findings f WHERE f.source_epoch=o.source_epoch AND f.log_id=o.log_id AND f.current=1)
-ORDER BY o.created_at,o.log_id LIMIT 24`, epoch, now).Scan(&first).Error
-	if err != nil {
+	var rows []TokenMeterObservation
+	var ids []int64
+	take := func(q *gorm.DB, order string, limit int) error {
+		if limit <= 0 {
+			return nil
+		}
+		if len(ids) > 0 {
+			q = q.Where("o.log_id NOT IN ?", ids)
+		}
+		var batch []TokenMeterObservation
+		if err := q.Order(order).Limit(limit).Find(&batch).Error; err != nil {
+			return err
+		}
+		for _, o := range batch {
+			ids = append(ids, o.LogID)
+		}
+		rows = append(rows, batch...)
+		return nil
+	}
+	first := func() *gorm.DB {
+		return db.Table("token_meter_observations AS o INDEXED BY idx_tm_first_due").Select("o.*").
+			Where("o.source_epoch=? AND o.next_check_at<=? AND "+tokenMeterUnassessedObservationSQL, epoch, now).
+			Where("NOT EXISTS (SELECT 1 FROM token_meter_findings f WHERE f.source_epoch=o.source_epoch AND f.log_id=o.log_id AND f.current=1)")
+	}
+	const byTime = "o.created_at,o.log_id"
+	// An old continuous cursor may itself cover millions of first checks.
+	// Reserve a recent slice before selecting the oldest covered entries.
+	if err := take(first().Where("o.created_at>=?", now-tokenMeterRepairLookback-300), byTime, max(1, firstQuota*2/3)); err != nil {
 		return nil, err
 	}
-	q := db.Where("source_epoch=? AND next_check_at<=?", epoch, now)
-	if len(first) > 0 {
-		ids := make([]int64, len(first))
-		for i := range first {
-			ids[i] = first[i].LogID
-		}
-		q = q.Where("log_id NOT IN ?", ids)
+	if err := take(first().Where("o.created_at>=(SELECT coverage_from FROM token_meter_states WHERE source_epoch=? AND task='ingest')", epoch), byTime, firstQuota-len(rows)); err != nil {
+		return nil, err
 	}
-	var other []TokenMeterObservation
-	err = q.Order("next_check_at,created_at,log_id").Limit(32 - len(first)).Find(&other).Error
-	return append(first, other...), err
+	// Late first assessments can immediately create a due recheck. When
+	// both queues are deep, reserve at least half a batch for rechecks.
+	// Unused shares flow back into the ordinary FIFO at the end.
+	if err := take(first(), byTime, firstQuota-len(rows)); err != nil {
+		return nil, err
+	}
+	const fifo = "o.next_check_at,o.created_at,o.log_id"
+	due := func(index string) *gorm.DB {
+		return db.Table("token_meter_observations AS o INDEXED BY "+index).Select("o.*").Where("o.source_epoch=? AND o.next_check_at<=?", epoch, now)
+	}
+	firstPicked := len(rows)
+	recentLimit := min(recentQuota, budget-firstPicked)
+	if recentLimit > 0 {
+		// The timer slice is independent of first-check demand. Base its
+		// end on actual picks so unused first slots go back to FIFO.
+		recent := func() *gorm.DB {
+			// A historical first decision also produces a timer at now+1.
+			// Those timers already have the old FIFO share. Otherwise a
+			// restart flood can occupy every new comparison slot.
+			return due("idx_tm_recheck_due").Where("o.next_check_at>? AND o.created_at>=? AND NOT "+tokenMeterUnassessedObservationSQL, now-90, now-tokenMeterRepairLookback-300)
+		}
+		// A later phase can share its due second with a new five-minute
+		// recheck. Reserve half the places, using due order for a single slot.
+		if err := take(recent().Where("o.next_phase>=2"), fifo, recentLimit/2); err != nil {
+			return nil, err
+		}
+		if err := take(recent(), fifo, recentLimit-(len(rows)-firstPicked)); err != nil {
+			return nil, err
+		}
+	}
+	// Only a full first-check slice can still hide older rechecks behind
+	// more first checks. Otherwise go straight to the shared due order,
+	// including priority wakes, using every remaining place.
+	if firstPicked == firstQuota {
+		if err := take(due("idx_tm_recheck_due").Where("NOT "+tokenMeterUnassessedObservationSQL), fifo, budget-recentQuota-len(rows)); err != nil {
+			return nil, err
+		}
+	}
+	if err := take(due("idx_tm_epoch_due_order"), fifo, budget-len(rows)); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // retainedTokenMeterEntries rebuilds each row's entry from retained operands,
@@ -462,8 +550,21 @@ func (m *Monitor) decideTokenMeterBatch(ctx context.Context, rows []TokenMeterOb
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if retryEntryRead {
+		edge := entries[o.LogID]
+		// A successful late-only lookup is terminal for this ticket. Keep
+		// the ordinary phase timers and the guarded input/version commit.
+		if edge.needsEntryRetry(o, retryEntryRead) {
 			d.o.NextCheckAt = min(d.o.NextCheckAt, now+60)
+			if now > o.CreatedAt+tokenEntryLifetime {
+				d.o.NextCheckAt = now + 60
+			}
+			d.o.WakeReasons = o.WakeReasons | tokenWakeReadRetry
+			if o.tokenEntryTimely() {
+				d.o.WakeReasons |= tokenWakeBeforeExpiry
+			}
+			if o.NextCheckAt == tokenMeterRuleDue {
+				d.o.WakeReasons |= tokenWakeRule
+			}
 		}
 		decisions = append(decisions, d)
 		ids = append(ids, o.LogID)
@@ -473,11 +574,11 @@ func (m *Monitor) decideTokenMeterBatch(ctx context.Context, rows []TokenMeterOb
 
 // Keep this predicate identical to the partial index, including the two
 // reserved next_check_at values for peer changes and rule changes.
-const tokenMeterPendingAssessmentSQL = "checked_at=0 OR next_check_at IN (1,2)"
+const tokenMeterPendingAssessmentSQL = tokenPendingReviewSQL
 
 // The report index has the same leading keys. On a split store it can be
 // created last and win the planner tie, walking the entire evaluated history.
-const tokenMeterFirstPendingSQL = "SELECT created_at FROM token_meter_observations INDEXED BY idx_tm_assess_pending WHERE source_epoch=? AND (" +
+const tokenMeterFirstPendingSQL = "SELECT created_at FROM token_meter_observations INDEXED BY idx_tm_pending_through WHERE source_epoch=? AND (" +
 	tokenMeterPendingAssessmentSQL + ") AND created_at>=? AND created_at<? ORDER BY created_at,log_id LIMIT 1"
 
 // advanceTokenMeterAssessThrough moves the assess watermark to the earliest
@@ -491,13 +592,9 @@ func advanceTokenMeterAssessThrough(tx *gorm.DB, epoch string, rulesPending bool
 	if len(ingest) == 0 {
 		return nil
 	}
-	end := ingest[0].Through
-	var first []int64
-	if err := tx.Raw(tokenMeterFirstPendingSQL, epoch, ingest[0].CoverageFrom, end).Scan(&first).Error; err != nil {
+	end, err := tokenPendingThrough(tx, epoch, ingest[0].CoverageFrom, ingest[0].Through)
+	if err != nil {
 		return err
-	}
-	if len(first) > 0 {
-		end = first[0]
 	}
 	var watermark int64
 	if err := tx.Model(&TokenMeterState{}).Select("COALESCE(MIN(window_from),?)", end).Where("source_epoch=? AND task GLOB 'peer/*' AND window_to>=? AND window_from<?", epoch, ingest[0].CoverageFrom, end).Scan(&watermark).Error; err != nil {
@@ -510,30 +607,67 @@ func advanceTokenMeterAssessThrough(tx *gorm.DB, epoch string, rulesPending bool
 	return tx.Model(&TokenMeterState{}).Where("source_epoch=? AND task='assess'", epoch).Updates(map[string]any{"coverage_from": ingest[0].CoverageFrom, "through": end}).Error
 }
 
-func (m *Monitor) assessTokenMeter(ctx context.Context, now time.Time) (int, error) {
+func (s *tokenMeterTaskTiming) persistTokenMeterBatch(tx *gorm.DB, decisions []tokenMeterDecision, previous map[int64]*TokenMeterFinding) error {
+	if used, err := s.updateOrdinary(tx, decisions, previous); used {
+		return err
+	}
+	hasReference := false
+	for i := range decisions {
+		d := &decisions[i]
+		d.saved = false
+		hasReference = hasReference || d.ref != nil
+		if err := s.persistDecision(tx, d, previous[d.o.LogID]); err != nil {
+			return err
+		}
+	}
+	if !hasReference {
+		return nil
+	}
+	var n int64
+	if err := tx.Model(&TokenMeterReference{}).Count(&n).Error; err != nil {
+		return err
+	}
+	if n > tokenMeterReferenceLimit {
+		return errTokenMeterCapacity
+	}
+	return nil
+}
+
+func (m *Monitor) assessTokenMeter(ctx context.Context, now time.Time) (processed int, resultErr error) {
+	return m.assessTokenMeterLimit(ctx, now, 32)
+}
+
+func (m *Monitor) assessTokenMeterLimit(ctx context.Context, now time.Time, budget int) (processed int, resultErr error) {
 	batchStarted := time.Now()
 	epoch := strings.TrimSpace(m.cfg.UsageFactsHistorySourceEpoch)
 	if epoch == "" {
 		m.recordTokenMeterTiming("assess", tokenMeterTaskTiming{Failure: "source_unavailable"})
 		return 0, errors.New("source epoch missing")
 	}
-	if err := m.wakeTokenMeterEntries(ctx, epoch, now); err != nil && ctx.Err() != nil {
+	journalErr := m.wakeTokenMeterEntries(ctx, epoch, now)
+	if err := journalErr; err != nil && ctx.Err() != nil {
 		m.recordTokenMeterTiming("assess", tokenMeterTaskTiming{Failure: "entry_read"})
 		return 0, err
 	}
+	claimStarted := time.Now()
 	state, ok, err := m.claimTokenMeter(ctx, TokenMeterState{SourceEpoch: epoch, Task: "assess"})
 	if err != nil {
-		m.recordTokenMeterTiming("assess", tokenMeterTaskTiming{Failure: "local_claim"})
+		m.recordTokenMeterTiming("assess", tokenMeterTaskTiming{Failure: "local_claim", ClaimUS: tokenMeterMicros(time.Since(claimStarted)), FailureType: localWriteFailureType(err)})
 	}
 	if err != nil || !ok {
 		return 0, err
 	}
 	committed := false
 	failure := "assessment_failed"
-	var sample tokenMeterTaskTiming
+	stage := "peer_changes"
+	sample := tokenMeterTaskTiming{PageLimit: budget, ClaimUS: tokenMeterMicros(time.Since(claimStarted))}
 	defer func() {
 		if !committed {
 			sample.Failure = failure
+			if sample.FailureStage == "" {
+				sample.FailureStage = stage
+				sample.FailureType = localWriteFailureType(resultErr)
+			}
 			m.releaseTokenMeter(ctx, state, failure)
 		}
 		if !committed || sample.Rows > 0 {
@@ -545,82 +679,73 @@ func (m *Monitor) assessTokenMeter(ctx context.Context, now time.Time) (int, err
 		return 0, err
 	}
 	policy := m.tokenMeterRulePolicy(epoch)
+	stage = "rule_changes"
 	rulesPending, err := m.advanceTokenMeterRuleChanges(ctx, state, policy, now.Unix())
 	if err != nil {
 		return 0, err
 	}
-	rows, err := m.tokenMeterDueObservations(ctx, epoch, now.Unix())
+	stage = "due_read"
+	readStarted := time.Now()
+	rows, err := m.tokenMeterDueObservations(ctx, epoch, now.Unix(), budget)
+	sample.DueReadUS = tokenMeterMicros(time.Since(readStarted))
 	if err != nil {
 		return 0, err
 	}
 	if len(rows) > 0 {
 		if err := m.tokenMeterDiskRoom(); err != nil {
 			failure = "capacity"
+			sample.FailureStage, sample.FailureType = "disk_room", "disk_capacity"
 			return 0, err
 		}
 	}
 	sample.Rows = len(rows)
+	stage = "entry_read"
 	entryStarted := time.Now()
-	entries, err := m.tokenMeterEntries(ctx, rows, now.Unix())
+	entries, retryEntryRead, err := m.assessmentEntries(ctx, rows, now.Unix(), journalErr)
 	sample.EntryUS = tokenMeterMicros(time.Since(entryStarted))
-	retryEntryRead := err != nil
-	if err != nil {
-		// Independent format and price checks can run during an edge outage.
-		if entries, err = m.retainedTokenMeterEntries(rows); err != nil {
-			return 0, err
-		}
-	}
-	decisions, ids, firstTimes, err := m.decideTokenMeterBatch(ctx, rows, entries, now.Unix(), policy, retryEntryRead)
 	if err != nil {
 		return 0, err
 	}
+	stage = "compute"
+	compute := time.Now()
+	decisions, ids, firstTimes, err := m.decideTokenMeterBatch(ctx, rows, entries, now.Unix(), policy, retryEntryRead)
+	sample.ComputeUS = tokenMeterMicros(time.Since(compute))
+	if err != nil {
+		return 0, err
+	}
+	sample.BackupPhase = m.tokenBackupPhase()
+	sample.WALBefore = m.tokenWALSize()
 	writeStarted := time.Now()
-	err = m.tokenMeterLocalWrite(ctx, func(tx *gorm.DB) error {
+	writeStats, writeErr := m.tokenMeterLocalWriteWithStats(ctx, func(tx *gorm.DB) error {
+		if m.tokenMeterRulePolicy(epoch).Fingerprint != policy.Fingerprint {
+			return errWBConflict
+		}
+		sample.LocalStep = "lease"
 		if err := tokenMeterCommit(tx, state, map[string]any{"last_success": now.Unix(), "error": ""}); err != nil {
 			return err
 		}
 		// Read one consistent set after acquiring the write fence, also on
 		// busy-retry. A reinserted observation may already have a finding.
+		sample.LocalStep = "previous"
 		previous, err := tokenMeterPreviousFindings(tx, epoch, ids)
 		if err != nil {
 			return err
 		}
-		sample.FirstAssessRows, sample.FirstAssessUS = 0, 0
-		for id, elapsed := range firstTimes {
-			if previous[id] == nil {
-				sample.FirstAssessRows++
-				sample.FirstAssessUS += elapsed
-			}
+		sample.firstDecisions(firstTimes, previous)
+		for i, d := range decisions {
+			_, first := firstTimes[d.o.LogID]
+			decisions[i].initial = first && previous[d.o.LogID] == nil
 		}
-		hasReference := false
-		for _, d := range decisions {
-			hasReference = hasReference || d.ref != nil
-			if err := persistTokenMeterDecisionAgainst(tx, d, previous[d.o.LogID]); err != nil {
-				return err
-			}
-		}
-		if hasReference {
-			var n int64
-			if err := tx.Model(&TokenMeterReference{}).Count(&n).Error; err != nil {
-				return err
-			}
-			if n > tokenMeterReferenceLimit {
-				return errTokenMeterCapacity
-			}
-		}
-		for _, d := range decisions {
-			if !d.peerChanged {
-				continue
-			}
-			err := queueTokenMeterPeerChange(tx, d.o, now.Unix())
-			if err != nil {
-				return err
-			}
-		}
-		return advanceTokenMeterAssessThrough(tx, epoch, rulesPending)
+		return sample.persistDecisions(tx, epoch, decisions, previous, now.Unix(), rulesPending)
 	})
 	sample.WriteUS = tokenMeterMicros(time.Since(writeStarted))
+	sample.WALAfter = m.tokenWALSize()
+	sample.writeResult(writeStats, len(decisions), writeErr)
+	err = writeErr
 	committed = err == nil
+	if committed {
+		m.recordTokenDecisions(decisions, now.Unix())
+	}
 	if err != nil {
 		failure = "local_commit"
 	}
@@ -630,10 +755,132 @@ func (m *Monitor) assessTokenMeter(ctx context.Context, now time.Time) (int, err
 	return len(rows), err
 }
 
-var tokenMeterDecisionAllColumns = []string{"supplier", "price_json", "link_status", "edge_state", "edge_bytes", "edge_encoding", "edge_at", "edge_status", "edge_ref", "edge_json", "excluded", "assessment_json", "first_checked_at", "checked_at", "next_check_at", "next_phase", "check_hash", "vendor_json"}
+// The caller has fenced the lease and read the previous revisions in this
+// transaction. Keep the observations, peer corrections and watermark together.
+func (s *tokenMeterTaskTiming) persistDecisions(tx *gorm.DB, epoch string, decisions []tokenMeterDecision, previous map[int64]*TokenMeterFinding, now int64, rulesPending bool) error {
+	s.LocalStep = "decisions"
+	start := time.Now()
+	err := s.persistTokenMeterBatch(tx, decisions, previous)
+	s.PersistUS += tokenMeterMicros(time.Since(start))
+	if err != nil {
+		return err
+	}
+	s.LocalStep = "peer_changes"
+	for _, d := range decisions {
+		if !d.saved || !d.peerChanged {
+			continue
+		}
+		start = time.Now()
+		err := queueTokenMeterPeerChange(tx, d.o, now)
+		s.PeerUS += tokenMeterMicros(time.Since(start))
+		if err != nil {
+			return err
+		}
+	}
+	s.LocalStep = "watermark"
+	start = time.Now()
+	err = advanceTokenMeterAssessThrough(tx, epoch, rulesPending)
+	s.WatermarkUS += tokenMeterMicros(time.Since(start))
+	if err == nil {
+		s.LocalStep = ""
+	}
+	return err
+}
+
+func (m *Monitor) assessmentEntries(ctx context.Context, rows []TokenMeterObservation, now int64, journalErr error) (map[int64]tokenMeterEntry, bool, error) {
+	entries, err := m.tokenMeterEntries(ctx, rows, now)
+	if err != nil {
+		// Independent format and price checks continue during an edge outage.
+		entries, err = m.retainedTokenMeterEntries(rows)
+		return entries, true, err
+	}
+	if journalErr == nil {
+		for id, e := range entries {
+			e.journal = true
+			entries[id] = e
+		}
+	}
+	return entries, false, nil
+}
+
+// Keep decisions with findings, supplier receipts or peer dependencies on
+// the per-row path. Ordinary rows use one indexed UPDATE per projection shape
+// so SQLite compiles all index and trigger programs only once per statement.
+// RETURNING, not input order or batch length, identifies each successful fence.
+func (s *tokenMeterTaskTiming) updateOrdinary(tx *gorm.DB, ds []tokenMeterDecision, prior map[int64]*TokenMeterFinding) (bool, error) {
+	if len(ds) < 2 || len(ds) > 32 || len(prior) != 0 {
+		return false, nil
+	}
+	var groups [2][]int
+	epoch := ds[0].o.SourceEpoch
+	index := make(map[int64]int, len(ds))
+	for i := range ds {
+		d := &ds[i]
+		if d.o.SourceEpoch != epoch || d.ref != nil || d.peerChanged || d.f == nil || d.f.Risk || d.o.VendorJSON != "" || d.before.VendorJSON != "" {
+			return false, nil
+		}
+		if _, exists := index[d.o.LogID]; exists {
+			return false, nil
+		}
+		index[d.o.LogID] = i
+		d.saved = false
+		shape := 0
+		if d.unchanged && d.o.CheckHash == d.before.CheckHash {
+			shape = 1
+		}
+		groups[shape] = append(groups[shape], i)
+	}
+	for shape, ids := range groups {
+		if len(ids) == 0 {
+			continue
+		}
+		sql, args := tokenObservationUpdate(ds, ids, shape == 1)
+		var saved []int64
+		start := time.Now()
+		err := tx.Raw(sql, args...).Scan(&saved).Error
+		elapsed := tokenMeterMicros(time.Since(start))
+		s.ObservationUS += elapsed
+		s.BulkUpdateUS += elapsed
+		if err != nil {
+			return true, err
+		}
+		for _, id := range saved {
+			i, ok := index[id]
+			if !ok || ds[i].saved {
+				return true, errWBConflict
+			}
+			ds[i].saved = true
+		}
+		s.BulkRows += len(saved)
+	}
+	return true, nil
+}
+
+func tokenObservationUpdate(ds []tokenMeterDecision, ids []int, schedule bool) (string, []any) {
+	names := "id,digest,version,checked,due,phase,wake"
+	sets := "checked_at=d.checked,next_check_at=d.due,next_phase=d.phase,wake_reasons=d.wake"
+	width := 7
+	if !schedule {
+		names += ",supplier,price,link,edge_state,edge_bytes,encoding,edge_at,edge_status,edge_ref,edge_json,excluded,assessment,first_at,hash"
+		sets += ",supplier=d.supplier,price_json=d.price,link_status=d.link,edge_state=d.edge_state,edge_bytes=d.edge_bytes,edge_encoding=d.encoding,edge_at=d.edge_at,edge_status=d.edge_status,edge_ref=d.edge_ref,edge_json=d.edge_json,excluded=d.excluded,assessment_json=d.assessment,first_checked_at=d.first_at,check_hash=d.hash,vendor_json=''"
+		width += 14
+	}
+	args := make([]any, 0, len(ids)*width+1)
+	for _, i := range ids {
+		o := &ds[i].o
+		args = append(args, o.LogID, o.InputHash, ds[i].before.WorkVersion, o.CheckedAt, o.NextCheckAt, o.NextPhase, o.WakeReasons)
+		if !schedule {
+			args = append(args, o.Supplier, o.PriceJSON, o.LinkStatus, o.EdgeState, o.EdgeBytes, o.EdgeEncoding, o.EdgeAt, o.EdgeStatus, o.EdgeRef, o.EdgeJSON, o.Excluded, o.AssessmentJSON, o.FirstCheckedAt, o.CheckHash)
+		}
+	}
+	values := strings.Repeat("("+strings.Repeat("?,", width-1)+"?),", len(ids))
+	query := "WITH d(" + names + ") AS (VALUES " + strings.TrimSuffix(values, ",") + ") UPDATE token_meter_observations AS o INDEXED BY sqlite_autoindex_token_meter_observations_1 SET " + sets +
+		" FROM d WHERE o.source_epoch=? AND o.log_id=d.id AND o.input_hash=d.digest AND COALESCE(o.vendor_json,'')='' AND o.work_version=d.version RETURNING log_id"
+	return query, append(args, ds[0].o.SourceEpoch)
+}
 
 // tokenMeterDecisionColumns lists the assessment columns that differ from the
-// stored row read in the same transaction. Writing only those leaves exactly
+// version-guarded stored row. Writing only those leaves exactly
 // the row a full write would, but a routine recheck no longer rewrites the
 // receipt index entries or re-evaluates triggers keyed on unchanged evidence.
 // checked_at is always written so the guarded UPDATE proves the row matched.
@@ -659,6 +906,7 @@ func tokenMeterDecisionColumns(stored, o *TokenMeterObservation) []string {
 	add(stored.FirstCheckedAt != o.FirstCheckedAt, "first_checked_at")
 	add(stored.NextCheckAt != o.NextCheckAt, "next_check_at")
 	add(stored.NextPhase != o.NextPhase, "next_phase")
+	add(stored.WakeReasons != o.WakeReasons, "wake_reasons")
 	add(stored.CheckHash != o.CheckHash, "check_hash")
 	add(stored.VendorJSON != o.VendorJSON, "vendor_json")
 	return cols

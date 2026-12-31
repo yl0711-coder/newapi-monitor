@@ -20,6 +20,9 @@ type CustomerHealthMoneyDate struct {
 	SpendUSD       *float64 `json:"spend_usd"`
 	RefundUSD      *float64 `json:"refund_usd"`
 	NetUSD         *float64 `json:"net_usd"`
+	FullSpecial    string   `json:"full_special,omitempty"`
+	SameSpecial    string   `json:"same_special,omitempty"`
+	Charged        bool     `json:"charged"`
 	SameTimeNetUSD *float64 `json:"same_time_net_usd"`
 }
 type CustomerHealthMoneyStats struct {
@@ -41,6 +44,13 @@ type CustomerHealthMoneyCompare struct {
 	Reason    string   `json:"reason"`
 }
 type CustomerHealthSpendPattern struct {
+	Decision              string                     `json:"decision"`
+	Profile               string                     `json:"profile"`
+	ActiveDays            int                        `json:"active_days"`
+	ActiveMedian          *float64                   `json:"active_median_usd"`
+	MAD                   *float64                   `json:"mad_usd"`
+	Observation           string                     `json:"observation,omitempty"`
+	WithoutWeekLower      *float64                   `json:"without_week_lower_usd,omitempty"`
 	Days                  []CustomerHealthMoneyDate  `json:"days"`
 	CutoffTs              int64                      `json:"cutoff_ts"`
 	AsOfTs                int64                      `json:"as_of_ts"`
@@ -126,20 +136,22 @@ func (m *Monitor) attachCustomerHealthMoney(ctx context.Context, rows []Customer
 			member := &row.Members[j]
 			if unknownMembers[member.UserID] && actual < row.SpendThroughTs {
 				member.TodaySpendUSD = nil
+				row.spendQuota = nil
 				row.TodaySpendUSD, row.SpendState, row.SpendNote = nil, customerHealthSpendPartial, "成员扣费或退款额度缺失。"
 			}
 		}
-		if actual > today && actual >= row.SpendThroughTs {
+		if err == nil && actual > today && actual >= row.SpendThroughTs {
 			row.SpendFromTs, row.SpendThroughTs = today, actual
 			applyCustomerHealthSpend(row, memberNet, customerHealthSpendSampled, "客户维护成员金额已连续核对至 "+time.Unix(actual, 0).In(cstLocation).Format("2006-01-02 15:04")+"（北京时间），已扣退款。")
 		}
 		row.SpendPattern = customerMoneyPattern(*row, today, target, days)
 		if err != nil {
-			row.SpendPattern.Reason = "金额历史本地读取失败"
+			row.SpendPattern = CustomerHealthSpendPattern{Decision: "unknown", Reason: "金额历史本地读取失败"}
 			row.SpendPattern.Summary = row.SpendPattern.Reason
 		} else {
 			row.CompanyBalance.compareDailySpend(row.SpendPattern)
 		}
+		row.compareToday(today, target, now.Unix())
 	}
 }
 
@@ -243,7 +255,9 @@ func customerMoneyPattern(row CustomerHealthRow, day, target int64, amounts map[
 	if p.AsOfTs <= day {
 		p.AsOfTs = 0
 	}
-	if offset > 0 {
+	// AsOfTs can advance on every minute publication. Only complete,
+	// covered 15-minute prefixes are distinct observations of the pattern.
+	if offset > 0 && offset%customerMoneyStep == 0 && day+offset <= current.ThroughTs && day+offset <= target {
 		p.CutoffTs = day + offset
 	}
 	full := map[string][]int64{}
@@ -267,6 +281,7 @@ func customerMoneyPattern(row CustomerHealthRow, day, target int64, amounts map[
 				}
 			}
 			if offset > 0 && a.ThroughTs >= when+offset && a.SameUnknownQuota == 0 {
+				d.Charged = a.SameSpend > 0
 				d.SameTimeNetUSD = customerMoneyUSD(a.SameSpend - a.SameRefund)
 				if age > 0 {
 					same[class] = append(same[class], *d.SameTimeNetUSD)
@@ -291,7 +306,9 @@ func customerMoneyPattern(row CustomerHealthRow, day, target int64, amounts map[
 		label, stats = "周末", p.Weekend.SameTime
 	}
 	p.TypicalUSD = stats.MedianUSD
+	p.Decision = "unknown"
 	p.Reason = customerMoneyJudgment(&p, same[p.DayType], current, target)
+	p.classifyHistory(current, target)
 	cutoff := time.Unix(p.CutoffTs, 0).In(cstLocation).Format("15:04")
 	if p.TypicalUSD != nil && p.TodayUSD != nil {
 		p.Summary = fmt.Sprintf("近两周 %d 个可比%s，截至 %s 通常消耗 %.2f 美元，今天 %.2f 美元", stats.N, label, cutoff, *p.TypicalUSD, *p.TodayUSD)
@@ -331,6 +348,7 @@ func customerMoneyJudgment(p *CustomerHealthSpendPattern, values []float64, a cu
 		absDev = append(absDev, math.Abs(v-median))
 	}
 	mad := *ggQuantile(absDev, .5)
+	p.MAD = &mad
 	lower := median - max(minUSD, fraction*median, 3*1.4826*mad)
 	p.LowerUSD = &lower
 	switch {
@@ -341,8 +359,10 @@ func customerMoneyJudgment(p *CustomerHealthSpendPattern, values []float64, a cu
 	case *p.LastWeek.NetUSD <= 0:
 		return "上周同期缺少正消费基期"
 	case *p.TodayUSD >= lower:
+		p.Decision = "normal"
 		return "净消耗达到本公司预警下限"
 	case *p.LastWeek.NetUSD-*p.TodayUSD <= max(minUSD, fraction**p.LastWeek.NetUSD):
+		p.Decision = "normal"
 		return "与上周同期接近"
 	}
 	gross := float64(a.SameSpend) / quotaPerUSD
@@ -351,6 +371,7 @@ func customerMoneyJudgment(p *CustomerHealthSpendPattern, values []float64, a cu
 		*p.LastWeek.NetUSD-gross <= max(minUSD, fraction**p.LastWeek.NetUSD) || refund > (median-*p.TodayUSD)/2) {
 		return "退款主导净消耗下降"
 	}
+	p.Decision = "hit"
 	p.Low = true
 	return "消耗偏低"
 }

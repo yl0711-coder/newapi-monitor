@@ -400,8 +400,9 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	r.POST("/internal/nginx-source/v2/heartbeat", m.nginxSourceHeartbeatHTTPV2)
 	r.GET("/login", m.loginPage)
 	r.POST("/login", m.loginSubmit)
-	r.GET("/logout", logout)
-	r.POST("/logout", logout)
+	r.GET("/logout", m.referralLogout)
+	r.POST("/logout", m.referralLogout)
+	m.registerReferralAuth(r)
 
 	// 需登录(管理员及以上):看监控
 	view := r.Group("/", m.requireRole(roleAdmin))
@@ -409,6 +410,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	// 不关闭服务端计算缓存/SQLite 快照，不改变其他模块的路由和鉴权。
 	reports := r.Group("/", noStoreSensitive, m.requireRole(roleAdmin))
 	m.registerTokenMeterRoutes(r)
+	m.registerWorkbenches(r)
 	{
 		view.GET("/", m.servePage)
 		view.GET("/monitor", m.servePage)
@@ -475,9 +477,10 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		view.GET("/model-statistics/frt", noStoreSensitive, m.serveModelFRTReport)
 		view.GET("/model-statistics/report", noStoreSensitive, m.serveModelStatisticsReport) // 模型统计:分组模型请求次数(只读本地事实)
 		m.registerUsageReportRoutes(r, reports)                                              // 用户用量与客户分析:只读报表(含排队/耗时诊断/发布校验)
-		view.GET("/usage/cache-stats", m.serveUsageCacheStats)                               // 用户用量缓存:无敏感信息的运维计数
-		view.GET("/usage/facts-status", m.serveUsageFactsStatus)                             // 用户用量本地事实层:覆盖率/同步状态(只读 Monitor SQLite)
-		view.GET("/usage/facts-history", m.serveUsageFactHistoryStatus)                      // 全历史逐成员阶段/水位/失败原因(只读本地)
+		m.registerHKUsageRoutes(r, reports)
+		view.GET("/usage/cache-stats", m.serveUsageCacheStats)          // 用户用量缓存:无敏感信息的运维计数
+		view.GET("/usage/facts-status", m.serveUsageFactsStatus)        // 用户用量本地事实层:覆盖率/同步状态(只读 Monitor SQLite)
+		view.GET("/usage/facts-history", m.serveUsageFactHistoryStatus) // 全历史逐成员阶段/水位/失败原因(只读本地)
 		view.GET("/me", m.serveMe)
 	}
 
@@ -892,7 +895,16 @@ func (m *Monitor) testAlertHandler(c *gin.Context) {
 }
 
 func (m *Monitor) servePage(c *gin.Context) {
-	page := pageHTML
+	page := m.workbenchPage(pageHTML)
+	if m.referralAuth != nil {
+		page = strings.Replace(page, `<html`, `<html data-referral-enabled="true"`, 1)
+		page = strings.Replace(page, `<!-- referral-desktop-navigation -->`, `<div class="tab" data-tab="referral" title="代理商管理"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12a22 22 0 0 0 18 0M10 14h4"/></svg></span><span class="monitor-nav-label">代理商管理</span></div>`, 1)
+		page = strings.Replace(page, `<!-- referral-mobile-navigation -->`, `<div class="tab" data-tab="referral">代理商管理</div>`, 1)
+		page = strings.Replace(page, `<!-- referral-management-pane -->`, referralManagementHTML, 1)
+		page = strings.Replace(page, `</head>`, `<link rel="stylesheet" href="/referral/management.css"></head>`, 1)
+		page = strings.Replace(page, `<script src="/finance.js?v=59"></script>`, `<script src="/finance.js?v=59"></script><script src="/referral/management.js"></script>`, 1)
+	}
+	page = hkUsagePage(page, m.hkUsageDB)
 	if m.cfg.LogChainOnDemandOnly {
 		page = strings.Replace(page, `data-logchain-on-demand-minutes="0"`,
 			`data-logchain-on-demand-minutes="`+strconv.Itoa(logChainOnDemandMaxMinutes)+`"`, 1)

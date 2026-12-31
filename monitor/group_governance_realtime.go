@@ -235,7 +235,7 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 			return err
 		}
 		local := &Monitor{cfg: m.cfg, storeDB: tx}
-		report, err = local.readGroupGovernanceMetrics(ctx, now)
+		report, err = local.readGroupGovernanceMetrics(withReportProjectionCache(ctx), now)
 		return err
 	})
 	if err != nil {
@@ -301,7 +301,7 @@ func (m *Monitor) syncGroupGovernanceRealtime(parent context.Context, now time.T
 	// The expensive reads and rule evaluation finish before the short writer
 	// transaction. CAS on both rows prevents two instances (or an older binary
 	// during a rollout) from consuming a pass twice.
-	return ggReadBudgetError(parent, ctx, m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return ggReadBudgetError(parent, ctx, m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error {
 		if prior.pub.ID == 0 {
 			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&pub)
 			if res.Error != nil {
@@ -358,8 +358,10 @@ func (m *Monitor) pruneGroupGovernanceErrorMinutes(ctx context.Context, now time
 	if !m.cfg.GroupGovernanceEnabled || m.storeDB == nil {
 		return nil
 	}
-	return m.storeDB.WithContext(ctx).Exec("DELETE FROM group_governance_error_minutes WHERE rowid IN (SELECT rowid FROM group_governance_error_minutes WHERE bucket_ts < ? ORDER BY bucket_ts LIMIT ?)",
-		now.Unix()-86400, ggErrorMinuteRetentionBatch).Error
+	return m.runLocalWrite(ctx, localWriteBackground, func(tx *gorm.DB) error {
+		return tx.Exec("DELETE FROM group_governance_error_minutes WHERE rowid IN (SELECT rowid FROM group_governance_error_minutes WHERE bucket_ts < ? ORDER BY bucket_ts LIMIT ?)",
+			now.Unix()-86400, ggErrorMinuteRetentionBatch).Error
+	})
 }
 
 // recordGroupGovernanceRealtimeDeferral marks the current publication as not
@@ -377,10 +379,13 @@ func (m *Monitor) recordGroupGovernanceRealtimeDeferral(ctx context.Context, now
 		message += "（原因：" + string(detail) + "）"
 	}
 	updates := map[string]any{"last_attempt_at": now.Unix(), "last_error": message}
-	res := m.storeDB.WithContext(ctx).Model(&GroupGovernanceRealtimePublication{}).Where("id=?", 1).Updates(updates)
-	if res.Error == nil && res.RowsAffected == 0 {
-		m.storeDB.WithContext(ctx).Model(&GroupGovernanceRealtimeState{}).Where("id=?", 1).Updates(updates)
-	}
+	_ = m.runLocalWrite(ctx, localWriteBackground, func(tx *gorm.DB) error {
+		res := tx.Model(&GroupGovernanceRealtimePublication{}).Where("id=?", 1).Updates(updates)
+		if res.Error == nil && res.RowsAffected == 0 {
+			return tx.Model(&GroupGovernanceRealtimeState{}).Where("id=?", 1).Updates(updates).Error
+		}
+		return res.Error
+	})
 }
 
 func (m *Monitor) loadGroupGovernanceRealtime(ctx context.Context) (*ggRealtimeReport, error) {

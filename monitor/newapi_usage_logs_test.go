@@ -1069,6 +1069,17 @@ func TestUsageLogsExactConsumption(t *testing.T) {
 			t.Fatalf("wrong consumption for %s: %+v", row.id, d)
 		}
 	}
+	// A historic observation identifies a source row, never a cached
+	// copy. A changed or removed log must not fall back to its neighbour.
+	_, err = m.prodDB.Exec("UPDATE logs SET quota=31 WHERE id=9007199254740993")
+	rvCheck(t, err)
+	if !strings.Contains(get("fixture", "9007199254740993", roleRoot, 200).Body.String(), `"quota":31`) {
+		t.Fatal("stale original")
+	}
+	_, err = m.prodDB.Exec("DELETE FROM logs WHERE id=9007199254740993")
+	rvCheck(t, err)
+	get("fixture", "9007199254740993", roleRoot, 404)
+	get("fixture", "9007199254740992", roleRoot, 200)
 	get("fixture", "73", 0, 401)
 	get("fixture", "73", roleAdmin, 403)
 	get("fixture", "74", roleRoot, 404) // A matching refund/error ID is not a consumption.

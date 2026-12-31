@@ -331,6 +331,9 @@ func TestCustomerHealthMoneyMidnightFinalization(t *testing.T) {
 
 func TestCustomerHealthMoneySourceReadInterleavedMinute(t *testing.T) {
 	m := newTestMonitor(t)
+	// A deferred fallback allows a second writer between BEGIN and the
+	// first proof read. A replay cannot recursively use the same scheduler.
+	m.queuedWriteRetryAt = time.Now().Add(time.Minute)
 	src := customerMoneyTestMinuteSource(t, m)
 	customerMoneyTestMember(t, m, "interleave", 1)
 	day := customerHealthDayStart(time.Now().Unix())
@@ -347,6 +350,9 @@ func TestCustomerHealthMoneySourceReadInterleavedMinute(t *testing.T) {
 	}
 	// After the direct read, replay the very same minute, changing its money
 	// but retaining its coverage mask, before the outer publisher reads SQLite.
+	peer := &Monitor{cfg: m.cfg, storeDB: m.storeDB, prodDB: m.prodDB}
+	defer peer.closeQueuedWriteStore()
+	defer peer.closeLocalWriteScheduler()
 	var proofReads int
 	if err := m.storeDB.Callback().Query().Before("gorm:query").Register("test:replay_newer_minute", func(tx *gorm.DB) {
 		if tx.Statement.Table != "customer_health_money_minute_coverages" {
@@ -357,10 +363,11 @@ func TestCustomerHealthMoneySourceReadInterleavedMinute(t *testing.T) {
 			return
 		}
 		if _, err := src.Exec("INSERT INTO logs(user_id,created_at,type,model_name,quota) VALUES(1,?,6,'m',NULL)", day+2); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
-		if _, err := m.sampleCustomerHealthRangeLow(t.Context(), day, day+60); err != nil {
-			t.Fatal(err)
+		if _, err := peer.sampleCustomerHealthRangeLow(t.Context(), day, day+60); err != nil {
+			t.Error(err)
 		}
 	}); err != nil {
 		t.Fatal(err)

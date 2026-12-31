@@ -17,6 +17,10 @@ type backgroundSourceReadTiming struct {
 	Query                                time.Duration
 	Connection, Execute, Receive, Decode time.Duration
 	Stage                                string
+	PayloadBytes, PageLimit              int
+	PoolIdle, PoolInUse, PoolLimit       int
+	PoolWaits                            int64
+	PoolWait                             time.Duration
 }
 
 // The callback must consume and close its source rows before returning. Local
@@ -36,6 +40,7 @@ func (m *Monitor) withBackgroundSourceLowOperation(ctx context.Context, waitBudg
 	cancelWait()
 	timing.Wait = time.Since(started)
 	if err != nil {
+		timing.Stage = "wait"
 		return timing, fmt.Errorf("source gate wait: %w", err)
 	}
 	defer release()

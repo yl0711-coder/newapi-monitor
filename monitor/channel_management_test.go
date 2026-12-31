@@ -78,7 +78,7 @@ func TestChannelManagementFlattensLegacyVendorTypeLayer(t *testing.T) {
 		`domain.vendors.flatMap(vendor=>vendor.channels||[])`,
 		`展开后直接查看服务分组及实际渠道`,
 		`${channels.length} 个实际渠道 · ${enabled} 个启用`,
-		`${channelStateText} · ${groups.length} 个服务分组`,
+		`${stateText} · ${groups.length+hkGroupCount} 个服务分组`,
 	} {
 		if !strings.Contains(js, marker) {
 			t.Fatalf("渠道管理缺少扁平化渠道展示标记 %q", marker)
@@ -503,7 +503,7 @@ func TestChannelManagementSummaryUsesTwoBalancedRows(t *testing.T) {
 		`.cm-kpis{display:grid;grid-template-columns:repeat(var(--cm-kpi-columns,5),minmax(0,1fr))`,
 		`.cm-kpis[data-count="9"] article:nth-child(-n+5){grid-column:span 4}`,
 		`.cm-kpis[data-count="9"] article:nth-child(n+6){grid-column:span 5}`,
-		`.cm-kpis,.cm-kpis[data-count="9"]{grid-template-columns:1fr 1fr}`,
+		`.cm-kpis,.cm-kpis[data-count="9"]{grid-template-columns:repeat(2,minmax(0,1fr))}`,
 	} {
 		if !strings.Contains(js, marker) && !strings.Contains(css, marker) {
 			t.Fatalf("渠道概览两行布局缺少 %q", marker)

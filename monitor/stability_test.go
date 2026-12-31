@@ -21,6 +21,15 @@ func newStabilityTestMonitor(t *testing.T) *Monitor {
 	if err := m.openStore(t.TempDir() + "/stability.db"); err != nil {
 		t.Fatalf("openStore: %v", err)
 	}
+	// Close only the handle this fixture opened. Tests may replace the
+	// source and shut down the Monitor independently. Otherwise deleted
+	// SQLite, WAL and SHM files remain pinned across repeated cases.
+	db, err := m.storeDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	registerTestWriterCleanup(t, m)
 	attachSQLAuditFixture(t, m)
 	return m
 }

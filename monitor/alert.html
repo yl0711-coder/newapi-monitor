@@ -6,6 +6,9 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📈%3C/text%3E%3C/svg%3E">
 <title>报警设置 · new-api 监控</title>
 <script>
+// The server answers an expired login with 403 plus this mark, because a 401
+// makes the browser forget the site's access password and ask for it again.
+(()=>{const send=window.fetch;window.fetch=async(...args)=>{const r=await send.apply(window,args);return r.status===403&&r.headers.get('X-Monitor-Login')==='required'?new Response(r.body,{status:401,headers:r.headers}):r;};})();
 // Apply the saved theme before first paint (per browser; light / dark / follow system).
 (function(){var p='dark';try{var v=localStorage.getItem('monitor-theme');if(v==='light'||v==='dark'||v==='system')p=v}catch(e){}
 var d=p==='dark'||(p==='system'&&!!(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches));
@@ -57,7 +60,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 </head>
 <body>
 <!-- 返回:从监控页跳来的优先走 history.back()(保留来时的 tab/窗口);直接打开本页时回首页 -->
-<h1>🔔 报警设置 <span class="muted">· <a href="/" onclick="if(document.referrer&&history.length>1){history.back();return false}">← 返回监控看板</a></span></h1>
+<h1>🔔 报警设置 <span class="muted">· <a href="/" onclick="if(location.hash==='#center'){location.href='/#tab=alert-center&view=rules';return false}if(document.referrer&&history.length>1){history.back();return false}">← 返回监控看板</a></span></h1>
 <p class="muted">配置后,监控会按下面的规则评估,命中且过冷却就给所有收件人发邮件。阈值都是建议值,可自行调整;上线跑一两周后按真实基线再调更准。</p>
 
 <div id="errBox"></div>
@@ -66,7 +69,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   <h2>总开关</h2>
   <label class="ck"><input type="checkbox" id="enabled"> 启用报警(关闭时只看看板、不发邮件)</label>
   <h2 style="margin-top:18px">报警栏目开关</h2>
-  <p class="muted" style="margin:-6px 0 10px">各栏目独立控制。关闭的栏目命中规则时<b>不发邮件</b>,但仍会写入报警记录。</p>
+  <p class="muted" style="margin:-6px 0 10px">各栏目独立控制。关闭的栏目命中规则时<b>不发邮件</b>,但仍会写入报警记录。磁盘空间不足和备份异常只要启用报警就会发邮件，同一问题 6 小时内不重复。</p>
   <label class="ck"><input type="checkbox" id="model_alerts_enabled"> 📈 模型监控·错误 <span class="muted">· 错误率 / 错误突发 / 采样器掉线 / SLO 燃烧</span></label><br>
   <label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="anomaly_alerts_enabled"> 📉 模型监控·交付异常 <span class="muted">· 异常率 / 已扣费未交付 / 异常成簇(独立于上一项)</span></label><br>
   <label class="ck" style="margin-top:6px;display:inline-block"><input type="checkbox" id="server_alerts_enabled"> 运行保障告警 <span class="muted">· 采集异常、快照校验等内部告警</span></label>

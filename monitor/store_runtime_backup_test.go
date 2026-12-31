@@ -17,12 +17,35 @@ func TestRuntimeBackupBudgetBounds(t *testing.T) {
 		size int64
 		want time.Duration
 	}{
-		{1, 10 * time.Minute}, {2 << 30, 10 * time.Minute}, {(2 << 30) + 1, 12 * time.Minute},
-		{5 << 30, 16 * time.Minute}, {64 << 30, 20 * time.Minute},
+		{1, 10 * time.Minute}, {2 << 30, 10 * time.Minute}, {(2 << 30) + 1, time.Hour},
+		{10 << 30, time.Hour}, {11 << 30, 64 * time.Minute},
+		{9498000000, time.Hour}, // The set that no longer fit in 20 minutes.
+		{64 << 30, StoreBackupMaxDuration}, {1 << 62, StoreBackupMaxDuration},
 	} {
 		if got := runtimeBackupBudget(tc.size); got != tc.want {
 			t.Errorf("size %d: got %s want %s", tc.size, got, tc.want)
 		}
+	}
+}
+
+// A backup that can be made but not restored in time is not a recovery point.
+func TestStoreBackupRestoreBudgetFollowsDeclaredSize(t *testing.T) {
+	dir := t.TempDir()
+	file := func(n int64) *storeBackupFileManifest { return &storeBackupFileManifest{File: "x.db", Bytes: n} }
+	set := storeBackupSetManifest{SetID: "big", Main: file(3 << 30), Facts: file(1 << 30), Meter: file(5 << 30)}
+	path, err := writeStoreBackupSetManifest(dir, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := storeBackupRestoreBudget(path), 2*runtimeBackupBudget(9<<30); got != want || got <= 2*storeBackupTimeout {
+		t.Fatalf("restore budget %s, want %s", got, want)
+	}
+	if got := storeBackupRestoreBudget(filepath.Join(dir, "missing.json")); got != storeBackupTimeout {
+		t.Fatalf("missing manifest budget %s", got)
+	}
+	set.Meter.Bytes, set.Main.Bytes, set.Facts.Bytes = 1<<62, 1<<62, 1<<62
+	if got := runtimeBackupBudget(set.totalBytes()); got != StoreBackupMaxDuration {
+		t.Fatalf("oversized declaration escaped the bound: %s", got)
 	}
 }
 

@@ -57,7 +57,7 @@ func (m *Monitor) advanceTokenMeterPeers(ctx context.Context, epoch string, now 
 				for i, r := range rows {
 					ids[i] = r.LogID
 				}
-				if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ? AND next_check_at NOT IN (1,2)", epoch, ids).Update("next_check_at", 1).Error; err != nil {
+				if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ?", epoch, ids).Updates(tokenWake(tokenWakePeer)).Error; err != nil {
 					return err
 				}
 			}

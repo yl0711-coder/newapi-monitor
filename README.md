@@ -90,6 +90,7 @@ docker run -d --name newapi-monitor \
 | `MONITOR_STORE_BACKUP_DAILY_AT` | 每天固定时刻（UTC，`HH:MM`）做成套备份；重启不改变时刻，重启时若已错过最近一次时刻会在启动 5 分钟后补做一次。设置后取代按间隔备份；格式无效时记录警告并回退间隔模式 | 空 |
 | `MONITOR_STORE_BACKUP_RETENTION` | 已验证 main+facts `backup-set` 成套备份保留数 | `7` |
 | `MONITOR_STORE_BACKUP_RETENTION_DAYS` | `0` 保持按套数保留；正数改为保留最近 N 个有备份的北京时间自然日，每日最新一套，另保护最近两套（最多 N+1 套）。停机不清空旧恢复点；启用后重启可延续同一数据卷经核验的备份周期。仅管理在线 `backup-set`，不管理发布/迁移/修复备份 | `0` |
+| `MONITOR_STORAGE_LIMIT_PERCENT` | 磁盘用量上限（%）。在线备份会让磁盘超过它时跳过，等下次再试；磁盘达到它或 85% 时发邮件；`0` 关闭 | `70` |
 | `MONITOR_STORE_MIGRATION_BACKUP_RETENTION` | main+facts 同一 manifest 的迁移前快照批次保留数 | `3` |
 | `MONITOR_USAGE_FACTS_ENABLED` | 后台按成员、按小时构建本地用量事实；生产部署示例固定开启 | `false` |
 | `MONITOR_USAGE_FACTS_READ_ENABLED` | 聚合页面只读取完整发布的本地事实；未完成时 fail-closed，不回扫 logs | `false` |

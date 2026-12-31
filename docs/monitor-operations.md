@@ -2,7 +2,7 @@
 
 本文只涉及 `newapi-monitor` 容器及其独立数据卷。本次发布不修改、不构建、不部署 NewAPI 代码或镜像；Monitor 只兼容现有 NewAPI 接口和只读数据。NewAPI `logs` 复合索引若需增加，属于独立 DBA 变更，必须另行审批，不在 Monitor 容器启动或发布中自动执行。
 
-> 用户用量事实层在进入任何生产变更前，必须先使用隔离的本地 MySQL 合成/脱敏数据集完成容量、并发、一致性和故障注入验收。不得把 SSH 隧道、线上 DSN 或线上 NewAPI URL 用作“本机验收”数据源；当前阻断项见 [`test-reports/2026-08-14-usage-facts-local-director-acceptance.md`](test-reports/2026-08-14-usage-facts-local-director-acceptance.md)。
+> 用户用量事实层在进入任何生产变更前，必须先使用隔离的本地 MySQL 合成/脱敏数据集完成容量、并发、一致性和故障注入验收。不得把 SSH 隧道、线上 DSN 或线上 NewAPI URL 用作“本机验收”数据源；当前阻断项见 `test-reports/2026-08-14-usage-facts-local-director-acceptance.md`（原记录：`2026-08-14-usage-facts-local-director-acceptance.md`，已清理）。
 
 ## 数据边界
 
@@ -481,6 +481,12 @@ unset audit_json audit_ready candidate_image_id live_verified ready_verified
 published revision/fingerprint/generation 和 Portal 聚合；日志必须证明
 没有来源连接。上述任一步失败都丢弃恢复目标卷，不能在原卷上手修后
 冒充演练成功；只有失败且明确丢弃整卷时才允许强制删容器。
+
+### 迁移前快照已外传时
+
+支持的镜像带标签 `newapi-monitor.snapshot-offload=1`。版本稳定、快照在短期备份机和 S3 都已核验后，`deploy/monitor_backup_bundle.py` 会删除快照里的两个数据库文件，只留 `manifest.json`、`READY` 和 `OFFLOADED` 记录；这类镜像重启时核对记录和线上两库，不再需要快照文件。没有记录而文件缺失，仍然拒绝启动。
+
+不带该标签的旧镜像必须先有快照文件才能启动。退回旧镜像前二选一：由发布脚本写入 `force_fresh_snapshot` 标记，重新生成快照；或用 `monitor_backup_bundle.py fetch` 取回，把 `snapshot__monitor.db`、`snapshot__usage-facts.db` 放回快照目录并改名为 `monitor.db`、`usage-facts.db`（属主、权限同目录内其他文件），再删除 `OFFLOADED`。
 
 ### 迁移前快照回滚
 

@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"slices"
 	"sort"
 	"strings"
@@ -85,6 +86,9 @@ type CustomerHealthMember struct {
 // and customer-portal domain.  Existing installations are copied once by
 // migrateLegacyCustomerHealthTables when this table is first introduced.
 type CustomerHealthGroup struct {
+	MonthlyCard     bool  `gorm:"not null;default:false" json:"monthly_card"`
+	BalanceRevision int64 `gorm:"not null;default:0" json:"-"`
+
 	ID        int64  `gorm:"primaryKey" json:"id"`
 	Name      string `gorm:"uniqueIndex;size:64" json:"name"`
 	Note      string `gorm:"size:500" json:"note"`
@@ -110,11 +114,13 @@ type CustomerHealthPrimaryModel struct {
 
 // CustomerHealthRow 一个公司今天的稳定性。
 type CustomerHealthRow struct {
-	CompanyBalance CustomerHealthCompanyBalance `json:"company_balance"`
-	SpendPattern   CustomerHealthSpendPattern   `json:"spend_pattern"`
-	GroupID        int64                        `json:"group_id"`
-	Company        string                       `json:"company"`
-	Members        []CustomerHealthMember       `json:"members"`
+	BalanceRevision int64                        `json:"-"`
+	MonthlyCard     bool                         `json:"monthly_card"`
+	CompanyBalance  CustomerHealthCompanyBalance `json:"company_balance"`
+	SpendPattern    CustomerHealthSpendPattern   `json:"spend_pattern"`
+	GroupID         int64                        `json:"group_id"`
+	Company         string                       `json:"company"`
+	Members         []CustomerHealthMember       `json:"members"`
 	// MetricsReady 表示日志记录数/记录稳定率已建立可信的连续来源覆盖。
 	// false 时数值字段只是 Go 零值，前端必须显示“—”，不得解释为真实零。
 	MetricsReady bool   `json:"metrics_ready"`
@@ -164,6 +170,7 @@ type CustomerHealthRow struct {
 	// ★ nil = 取不到，绝不写 0 ★ 本地事实层未启用、水位未就绪、成员未全部
 	// 签收时都取不到。显示 $0.00 会被读成"这家今天没花钱"，而实际是"不知道"。
 	// 这是系统定位宪法「缺失绝不显示为零」在本字段上的形态。
+	spendQuota    *big.Int
 	TodaySpendUSD *float64 `json:"today_spend_usd"`
 	// SpendState 金额的可信状态，取值见 customerHealthSpend* 常量。
 	SpendState     string `json:"spend_state"`

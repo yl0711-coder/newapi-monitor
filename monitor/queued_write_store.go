@@ -45,7 +45,10 @@ func (m *Monitor) queuedWriteStore() *gorm.DB {
 	if m.queuedWriteClosed || (!m.queuedWriteRetryAt.IsZero() && time.Now().Before(m.queuedWriteRetryAt)) {
 		return m.storeDB
 	}
-	dsn := m.cfg.StorePath + "?_pragma=busy_timeout(" + queuedWriteBusyTimeout + ")&_pragma=journal_mode(WAL)&_pragma=temp_store(2)&_txlock=immediate"
+	// One connection owns the background writer. Retain its hot index pages
+	// across short transactions even during a streaming snapshot. This cache
+	// is per connection, so never apply it to the unbounded reader pool.
+	dsn := m.cfg.StorePath + "?_pragma=busy_timeout(" + queuedWriteBusyTimeout + ")&_pragma=journal_mode(WAL)&_pragma=temp_store(2)&_pragma=cache_size(-16384)&_txlock=immediate"
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err == nil {
 		if sqlDB, dbErr := db.DB(); dbErr == nil {

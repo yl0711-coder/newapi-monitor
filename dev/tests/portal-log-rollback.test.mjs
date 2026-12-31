@@ -18,7 +18,7 @@ function harness(){
     exporting:false,expHeaders:false,expCtrl:null,expTimer:null,pendingExportTicket:'stale-ticket',billExportClient:null,
     $(id){if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',style:{},disabled:false});return elements.get(id);},
     logQuery:()=> 'from=2026-10-14&to=2026-10-14&type=7',
-    hideLogRawTip(){},renderLogRows(rows){rendered.push(rows);},renderLogPager(){},
+    domain:'',domainQuery:()=>'',merged:()=>false,memberUnsure:()=>false,logCols:()=>11,hideLogRawTip(){},renderLogRows(rows){rendered.push(rows);},renderLogPager(){},
     setInterval:()=>1,clearInterval(){},setExpBar(){},expStatus(){},closeExp(){},askExportConfirm(){},updateBillResumeButton(){},
     beginNativeExport(ticket,confirm){downloads.push({ticket,confirm});},
     expFail(message){failures.push(message);},

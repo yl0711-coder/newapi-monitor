@@ -207,7 +207,7 @@ func customerHealthChannelScope(channelID int, usage *customerHealthUsageIndex, 
 func buildCustomerHealthRow(company customerHealthCompany, usage *customerHealthUsageIndex,
 	problems *customerHealthProblemIndex) CustomerHealthRow {
 	row := CustomerHealthRow{
-		GroupID: company.groupID, Company: company.name, Members: company.members,
+		GroupID: company.groupID, MonthlyCard: company.monthlyCard, Company: company.name, Members: company.members,
 		MetricsReady: true,
 	}
 	memberIDs := make(map[int64]struct{}, len(company.members))

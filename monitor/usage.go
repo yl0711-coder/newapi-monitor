@@ -2097,40 +2097,45 @@ func (m *Monitor) queryGroupLogsWithLane(ctx context.Context, ids []int64, fromT
 		r.billingQuota, r.billingFactsValid = quota, billingValid != 0
 		r.IsStream = isStream.Int64 != 0
 		r.streamFlagUnknown = !isStream.Valid || (isStream.Int64 != 0 && isStream.Int64 != 1)
-		o := parseLogOther(other)
-		// 退款也有原始 quota；只展示退款原值，绝不参与消费聚合或重新计费。
-		if portalLogHasRecordedAmount(r.Type) {
-			r.CostUSD = float64(quota) / quotaPerUSD
-		}
-		if r.IsStream && o != nil && o.FRT > 0 {
-			r.FirstByteMs = int64(o.FRT)
-		}
-		if o != nil {
-			r.CacheReadTokens = int64(o.CacheTokens)
-			// 缓存写:5m/1h 拆分优先(有拆分即用其和),否则回退未拆分的 cache_creation_tokens——
-			// 同 buildLogDetail 的 hasSplit 判断口径,避免写 tokens 展示与计价明细数字不一致
-			cw5m, cw1h := int64(o.CacheCreationTokens5m), int64(o.CacheCreationTokens1h)
-			if cw5m > 0 || cw1h > 0 {
-				r.CacheWriteTokens = cw5m + cw1h
-			} else {
-				r.CacheWriteTokens = int64(o.CacheCreationTokens)
-			}
-		}
-		r.Detail = buildLogDetail(r.Type, o, content)
-		populateExpandFields(&r, o, content)
-		legacyBillingText := r.BillingProcess
-		populatePortalLogEvidence(&r, other)
-		// The old task renderer deduplicates content into BillingProcess. If the
-		// new checker withholds that formula, keep the original task explanation.
-		if r.Type == 2 && r.OtherContent == "" && legacyBillingText != "" && legacyBillingText == scrubContent(content) && legacyBillingText != r.BillingProcess {
-			r.OtherContent = scrubContent(content)
-		}
+		fillLogRow(&r, quota, content, other)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// fillLogRow 由原始 content/other 填充一行日志的展示字段；两个站点共用，保证口径一致。
+func fillLogRow(r *LogRow, quota int64, content, other string) {
+	o := parseLogOther(other)
+	// 退款也有原始 quota；只展示退款原值，绝不参与消费聚合或重新计费。
+	if portalLogHasRecordedAmount(r.Type) {
+		r.CostUSD = float64(quota) / quotaPerUSD
+	}
+	if r.IsStream && o != nil && o.FRT > 0 {
+		r.FirstByteMs = int64(o.FRT)
+	}
+	if o != nil {
+		r.CacheReadTokens = int64(o.CacheTokens)
+		// 缓存写:5m/1h 拆分优先(有拆分即用其和),否则回退未拆分的 cache_creation_tokens——
+		// 同 buildLogDetail 的 hasSplit 判断口径,避免写 tokens 展示与计价明细数字不一致
+		cw5m, cw1h := int64(o.CacheCreationTokens5m), int64(o.CacheCreationTokens1h)
+		if cw5m > 0 || cw1h > 0 {
+			r.CacheWriteTokens = cw5m + cw1h
+		} else {
+			r.CacheWriteTokens = int64(o.CacheCreationTokens)
+		}
+	}
+	r.Detail = buildLogDetail(r.Type, o, content)
+	populateExpandFields(r, o, content)
+	legacyBillingText := r.BillingProcess
+	populatePortalLogEvidence(r, other)
+	// The old task renderer deduplicates content into BillingProcess. If the
+	// new checker withholds that formula, keep the original task explanation.
+	if r.Type == 2 && r.OtherContent == "" && legacyBillingText != "" && legacyBillingText == scrubContent(content) && legacyBillingText != r.BillingProcess {
+		r.OtherContent = scrubContent(content)
+	}
 }
 
 // serveUsageStats GET /usage/stats?from=&to=&user_id=[&token_id=](管理员):对名单(或其中一人/其单个令牌)做每日/分组/模型聚合。

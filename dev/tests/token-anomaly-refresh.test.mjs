@@ -324,3 +324,20 @@ test('Beijing midnight starts a fresh list and keeps verifying the issued packag
     assert.equal(h.state.receipt,null,change);assert.equal(h.element('taDownloadExport').disabled,true,change);
   }
 });
+
+test('slow first report survives timer and focus, stalled health does not hide it',async()=>{
+ const h=fixture();h.tokenAnomalyActivate();
+ await h.tick(30000);await h.emit('window','focus');await h.emit('document','visibilitychange');
+ assert.equal(h.requests.length,5);assert.equal(h.requests[0].options.signal.aborted,false);
+ const first=report();h.requests[0].resolve({ok:true,json:async()=>first});
+ await new Promise(setImmediate);
+ assert.equal(h.state.loadedPages,1);assert.equal(h.element('taList').attrs['aria-busy'],'false');
+ assert.match(h.element('taCoverage').textContent,/覆盖未知/);
+ h.requests[1].resolve({ok:false,status:503,json:async()=>({})});
+ await new Promise(setImmediate);assert.equal(h.state.items.length,first.items.length);
+ await h.tick(30000);assert.equal(h.requests.length,10);assert.equal(h.requests[2].options.signal.aborted,true);
+ h.settle(5);await new Promise(setImmediate);
+ const text=h.element('taCoverage').textContent;
+ h.requests[2].reject(new Error('late'));await new Promise(setImmediate);
+ assert.equal(h.element('taCoverage').textContent,text);assert.doesNotMatch(text,/健康信息未取得/);
+});

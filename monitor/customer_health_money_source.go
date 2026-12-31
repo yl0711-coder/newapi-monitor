@@ -70,9 +70,7 @@ type CustomerHealthMemberBalance struct {
 func (m *Monitor) writeCustomerHealthMoney(ctx context.Context, write func(*gorm.DB) error) error {
 	local, cancel := context.WithTimeout(ctx, customerHealthQueryTimeout)
 	defer cancel()
-	return retryUpstreamLocalStore(local, func() error {
-		return m.storeDB.WithContext(local).Transaction(write)
-	})
+	return m.runLocalWrite(local, localWriteNormal, write)
 }
 
 func (m *Monitor) runCustomerHealthBalanceTurn(ctx context.Context, now time.Time) error {
@@ -151,7 +149,7 @@ func customerBalanceView(saved CustomerHealthBalance, now int64) CustomerHealthM
 	if b.Quota != nil {
 		amount := float64(*b.Quota) / quotaPerUSD
 		b.USD = &amount
-		if !saved.ActiveChecked || b.State == "failed" || now-b.CapturedAt > 3*customerBalanceInterval {
+		if !saved.ActiveChecked || b.CapturedAt > now || b.State == "failed" || now-b.CapturedAt > 3*customerBalanceInterval {
 			b.State = "stale"
 		}
 	}

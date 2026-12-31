@@ -47,6 +47,9 @@ type TokenMeterObservation struct {
 	VendorJSON       string `json:"-"` // Local receipts are independent from the source projection and its input hash.
 	ConfigVersion    string
 	NextPhase        int
+	// Scheduling metadata is not part of the immutable source digest.
+	WorkVersion int64 `gorm:"not null;default:0" json:"-"`
+	WakeReasons int64 `gorm:"not null;default:0" json:"-"`
 }
 
 // Each revision is immutable except for the current flag. A partial unique
@@ -191,20 +194,31 @@ func migrateTokenMeterMain(db *gorm.DB) error {
 		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_epoch_due_order ON token_meter_observations(source_epoch,next_check_at,created_at,log_id)").Error; err != nil {
 			return err
 		}
-		// Find the assessment frontier without walking the already checked
-		// history (including large evidence rows) inside each write transaction.
-		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_assess_pending ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenMeterPendingAssessmentSQL).Error; err != nil {
-			return err
+		// Keep wide evidence JSON off the health reads and watermark lookups.
+		for _, sql := range []string{
+			"CREATE INDEX IF NOT EXISTS idx_tm_recheck_due ON token_meter_observations(source_epoch,next_check_at,created_at,log_id) WHERE NOT (COALESCE(first_checked_at,0)=0 AND COALESCE(checked_at,0)=0 AND COALESCE(check_hash,'')='')",
+			"CREATE INDEX IF NOT EXISTS idx_tm_wake_through ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenPendingWakeSQL,
+			"CREATE INDEX IF NOT EXISTS idx_tm_health ON token_meter_observations(source_epoch,link_status,next_check_at,checked_at)",
+			"CREATE INDEX IF NOT EXISTS idx_tm_pending_through ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenPendingReviewSQL,
+		} {
+			if err := tx.Exec(sql).Error; err != nil {
+				return err
+			}
 		}
-		// The ingest health endpoint groups every retained observation for the epoch.
-		// A covering index avoids paging in the much larger JSON/evidence rows after a cold boot.
-		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_ingest_health_cover ON token_meter_observations(source_epoch,link_status,next_check_at)").Error; err != nil {
-			return err
+		// Both parent schemas have equivalent covering and frontier indexes.
+		// The retained frontier also covers legacy NULL checks and wake tickets.
+		for _, old := range []string{"idx_tm_assess_pending", "idx_tm_ingest_health_cover"} {
+			if err := tx.Exec("DROP INDEX IF EXISTS " + old).Error; err != nil {
+				return err
+			}
 		}
 		if err := migrateTokenMeterReport(tx); err != nil {
 			return err
 		}
 		if err := migrateTokenMeterCounts(tx); err != nil {
+			return err
+		}
+		if err := migrateTokenHealthCounts(tx); err != nil {
 			return err
 		}
 		return seedTokenMeterEvalCases(tx)

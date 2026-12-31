@@ -248,7 +248,9 @@ func (m *Monitor) readGroupGovernanceMetrics(ctx context.Context, now time.Time)
 		return r, errModelFRTLimit
 	}
 	coverage := map[int]ggWindowCoverage{}
-	for _, n := range []int{p.WindowMinutes, p.ExpandedMinutes, p.WindowMinutes + p.BaselineMinutes, p.ExpandedMinutes + p.BaselineMinutes} {
+	// Read the widest proof first so narrower windows can reuse its
+	// per-minute rows in this read transaction only.
+	for _, n := range []int{p.ExpandedMinutes + p.BaselineMinutes, p.WindowMinutes + p.BaselineMinutes, p.ExpandedMinutes, p.WindowMinutes} {
 		from := end - int64(n)*60
 		if !m.cfg.CustomerHealthSourceEnabled {
 			complete := proofFrom > 0 && proofFrom <= from && end <= target

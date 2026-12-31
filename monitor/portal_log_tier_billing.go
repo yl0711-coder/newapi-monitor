@@ -235,5 +235,5 @@ func checkPortalTierBillingMode(r LogRow, e portalLogEvidence, sameVariableRefer
 	}
 	semantics += "\n计价输入：" + normalization + " = " + input.Num().String()
 	usd := new(big.Rat).SetFrac(quota, big.NewInt(500000)).FloatString(6)
-	return portalBillingCheck{baseUSD: portalBillingBaseUSD(displayTerms), State: "matched", Message: "按日志档位、Token、单价和分组倍率复核，与本条实际扣费一致；不代表计费证据已完整审计。", Readable: portalReadableBilling(displayTerms, group, quota.Int64(), false), Formula: fmt.Sprintf("%s\n上下文长度 %s，核验命中第 %d 档\n（%s）÷ 1000000 × 分组倍率 %s × 500000\n按整数额度四舍五入 = %s 额度（阶梯不套用普通倍率最低 1 额度）\n实际扣费：%s ÷ 500000 = $%s", semantics, length.Num().String(), index, strings.Join(terms, " + "), e.Numbers["group_ratio"].Text, quota.String(), quota.String(), usd)}
+	return portalBillingCheck{baseUSD: portalBillingBaseUSD(displayTerms), State: "matched", Message: "按日志档位、Token、单价和分组倍率复核，与本条实际扣费一致。", Readable: portalReadableBilling(displayTerms, group, quota.Int64(), false), Formula: fmt.Sprintf("%s\n上下文长度 %s，核验命中第 %d 档\n（%s）÷ 1000000 × 分组倍率 %s × 500000\n按整数额度四舍五入 = %s 额度（阶梯不套用普通倍率最低 1 额度）\n实际扣费：%s ÷ 500000 = $%s", semantics, length.Num().String(), index, strings.Join(terms, " + "), e.Numbers["group_ratio"].Text, quota.String(), quota.String(), usd)}
 }

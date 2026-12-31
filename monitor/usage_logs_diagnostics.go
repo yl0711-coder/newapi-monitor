@@ -32,7 +32,7 @@ func appendUsageLogDiagnosticWhere(w *usageLogWhere, f usageLogFilter, mysql boo
 	if !usageLogsHasDiagnosticFilter(f) {
 		return nil
 	}
-	if f.DiagnosticScope != "" && f.DiagnosticScope != "issues" && f.DiagnosticScope != "rejected" {
+	if f.DiagnosticScope != "" && f.DiagnosticScope != "issues" && f.DiagnosticScope != "rejected" && !f.billingScope() {
 		return errors.New("排障筛选无效")
 	}
 	if !utf8.ValidString(f.Message) || utf8.RuneCountInString(f.Message) > 128 || len(f.Message) > 512 {
@@ -40,6 +40,9 @@ func appendUsageLogDiagnosticWhere(w *usageLogWhere, f usageLogFilter, mysql boo
 	}
 	if f.Start <= 0 || f.End < f.Start || f.End-f.Start > 26*3600 {
 		return errors.New("错误或拒绝信息搜索每次最多26小时，请缩小时间范围；可增加用户名、渠道或请求ID定位")
+	}
+	if f.billingScope() {
+		w.add("type = 2")
 	}
 	reason := usageLogsRejectReasonSQL(mysql)
 	// Ignore ASCII-only blank reasons consistently with the list renderer.

@@ -93,7 +93,7 @@ func tokenMeterInvalidateOneReceipt(tx *gorm.DB, epoch string, id int64, frozen 
 		if err != nil || !changed {
 			return err
 		}
-		return tx.Model(&o).Updates(map[string]any{"vendor_json": v, "next_check_at": 1}).Error
+		return tx.Model(&o).Updates(tokenWakeReceipt(v)).Error
 	}
 	var f TokenMeterFinding
 	if err := tx.Where("source_epoch=? AND log_id=? AND current=1", epoch, id).Take(&f).Error; err != nil {

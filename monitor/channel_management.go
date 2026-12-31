@@ -141,7 +141,7 @@ type ChannelManagementChannel struct {
 	Name             string                   `json:"name"`
 	Host             string                   `json:"host"`
 	Vendor           string                   `json:"vendor"`
-	Status           int                      `json:"status"`
+	Status           int                      `json:"status"` // -1: Hong Kong channel whose status is not synced yet
 	Current          bool                     `json:"current"`
 	ConfiguredGroups []string                 `json:"configured_groups"`
 	SavedRate        *channelEditorRate       `json:"saved_rate,omitempty"`
@@ -180,6 +180,10 @@ type ChannelManagementDomain struct {
 	FinanceGroups  []ChannelManagementFinanceGroup `json:"finance_groups"`
 	Groups         []ChannelManagementGroup        `json:"groups"`
 	Vendors        []ChannelManagementVendor       `json:"vendors"`
+	// HKChannels stay out of Vendors: channel IDs repeat across sites, and
+	// every cost and rate calculation above is main-site only.
+	HKChannels []ChannelManagementChannel `json:"hk_channels,omitempty"`
+	HKOnly     bool                       `json:"hk_only,omitempty"`
 }
 
 type ChannelManagementFilters struct {
@@ -228,6 +232,8 @@ type ChannelManagementReport struct {
 	// including suppliers whose channels all use another address (the
 	// typical domain alias target), which are absent from Domains.
 	AliasTargets []string `json:"alias_targets,omitempty"`
+	// HK is absent where no Hong Kong data is imported.
+	HK *hkChannelSummary `json:"hk,omitempty"`
 }
 
 // ChannelCostClosureCapability is an explicit, read-only UI capability. The
@@ -1353,6 +1359,7 @@ func (m *Monitor) serveChannelManagementReport(c *gin.Context) {
 		writeStabilityReadError(c, err)
 		return
 	}
+	m.addHKChannels(c.Request.Context(), report, time.Now())
 	report.Finance.CanEdit = canEdit
 	report.CostClosure = ChannelCostClosureCapability{
 		Enabled: m.cfg.ChannelCostClosureEnabled,

@@ -72,7 +72,7 @@ func (m *Monitor) loadCloudWatchPreRouteCursor(now time.Time) (CloudWatchPreRout
 			state.ThroughTs = state.CoverageFromTs
 		}
 		state.UpdatedAt = now.Unix()
-		if saveErr := m.storeDB.Save(&state).Error; saveErr != nil {
+		if saveErr := m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error { return tx.Save(&state).Error }); saveErr != nil {
 			return CloudWatchPreRouteCursor{}, saveErr
 		}
 		return state, nil
@@ -87,7 +87,7 @@ func (m *Monitor) loadCloudWatchPreRouteCursor(now time.Time) (CloudWatchPreRout
 	}
 	// 语义升级只清理这条 CloudWatch lane 自己写入的行；历史旁路采集器数据
 	// 属于另一来源，不能顺手删除。
-	if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
+	if err := m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 		if err := tx.Where("node = ?", cloudWatchPreRouteNode).Delete(&RejectionSample{}).Error; err != nil {
 			return err
 		}
@@ -98,7 +98,19 @@ func (m *Monitor) loadCloudWatchPreRouteCursor(now time.Time) (CloudWatchPreRout
 	return state, nil
 }
 
+type preRoutePublishError struct {
+	stage string
+	cause error
+}
+
+func (e *preRoutePublishError) Error() string { return e.stage + "_" + localWriteFailureType(e.cause) }
+func (e *preRoutePublishError) Unwrap() error { return e.cause }
+
 func cloudWatchPreRouteErrorCode(err error) string {
+	var local *preRoutePublishError
+	if errors.As(err, &local) {
+		return local.Error()
+	}
 	if err == nil {
 		return ""
 	}
@@ -117,6 +129,24 @@ func cloudWatchPreRouteErrorCode(err error) string {
 	}
 }
 
+func preRouteFailureStage(err error) string {
+	var local *preRoutePublishError
+	if errors.As(err, &local) {
+		return local.stage
+	}
+	var query *cloudWatchLogsError
+	if errors.As(err, &query) {
+		switch query.Operation {
+		case "start_query", "get_query_results", "query_status", "query_result_pagination", "poll_query":
+			return "cloudwatch_" + query.Operation
+		}
+	}
+	if cloudWatchPreRouteErrorCode(err) == "parse_failed" {
+		return "parse"
+	}
+	return "cloudwatch_query"
+}
+
 func (m *Monitor) recordCloudWatchPreRouteFailure(state *CloudWatchPreRouteCursor, cause error, now int64) {
 	m.cloudWatchPreRouteLastFailure.Store(now)
 	if state == nil || m.storeDB == nil {
@@ -126,7 +156,14 @@ func (m *Monitor) recordCloudWatchPreRouteFailure(state *CloudWatchPreRouteCurso
 	state.LastFailureAt = now
 	state.LastError = cloudWatchPreRouteErrorCode(cause)
 	state.UpdatedAt = now
-	_ = m.storeDB.Save(state).Error
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error {
+		return tx.Model(&CloudWatchPreRouteCursor{}).Where("id=? AND through_ts=?", state.ID, state.ThroughTs).
+			Select("status", "last_failure_at", "last_error", "updated_at", "target_through_ts").Updates(state).Error
+	}); err != nil {
+		slog.Warn("前置拒绝失败状态写入延期", "class", localWriteFailureType(err))
+	}
 }
 
 func (m *Monitor) queryCloudWatchPreRouteRange(ctx context.Context, parser *cloudWatchEvidenceParser,
@@ -181,7 +218,7 @@ func (m *Monitor) publishCloudWatchPreRouteWindow(ctx context.Context, state *Cl
 	if to > next.ThroughTs {
 		next.ThroughTs = to
 	}
-	next.NextTs = to
+	next.NextTs = next.ThroughTs
 	next.TargetThroughTs = target
 	next.Status = "running"
 	if next.ThroughTs >= target {
@@ -190,20 +227,30 @@ func (m *Monitor) publishCloudWatchPreRouteWindow(ctx context.Context, state *Cl
 	next.LastSuccessAt = finishedAt
 	next.LastError = ""
 	next.UpdatedAt = finishedAt
-	err := m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if from > state.ThroughTs || to <= from || to > target {
+		return &preRoutePublishError{"window_gap", errors.New("noncontiguous window")}
+	}
+	stage := "facts_delete"
+	stats, err := m.runLocalWriteWithStats(ctx, localWriteNormal, func(tx *gorm.DB) error {
+		stage = "facts_delete"
 		if err := tx.Where("node = ? AND bucket_ts >= ? AND bucket_ts < ?", cloudWatchPreRouteNode, from, to).
 			Delete(&RejectionSample{}).Error; err != nil {
 			return err
 		}
 		if len(rows) > 0 {
-			if err := tx.Create(&rows).Error; err != nil {
+			stage = "facts_insert"
+			if err := tx.CreateInBatches(&rows, 250).Error; err != nil {
 				return err
 			}
 		}
+		stage = "cursor_save"
 		return tx.Save(&next).Error
 	})
 	if err != nil {
-		return err
+		if stats.Stage != "write" {
+			stage = "transaction_" + stats.Stage
+		}
+		return &preRoutePublishError{stage, err}
 	}
 	*state = next
 	return nil
@@ -294,7 +341,7 @@ func (m *Monitor) startCloudWatchPreRoute(ctx context.Context) {
 			if runErr != nil {
 				m.recordCloudWatchPreRouteFailure(&state, runErr, time.Now().Unix())
 				slog.Warn("CloudWatch 前置拒绝持续采集失败(保留水位重试)",
-					"from", from, "to", to, "queries", queries, "class", cloudWatchPreRouteErrorCode(runErr))
+					"from", from, "to", to, "queries", queries, "class", cloudWatchPreRouteErrorCode(runErr), "stage", preRouteFailureStage(runErr), "duration_ms", time.Since(started).Milliseconds())
 				if !waitSourceLifecycle(ctx, poll) {
 					return
 				}

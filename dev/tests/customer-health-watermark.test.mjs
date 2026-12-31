@@ -15,9 +15,9 @@ function healthView() {
     async fetch(){assert.ok(replies.length,'unexpected fetch');return {ok:true,json:async()=>replies.shift()}}});
   const source=readFileSync(new URL('../../monitor/customer_health.js',import.meta.url),'utf8');
   const end=source.lastIndexOf('})();');
-  vm.runInContext(source.slice(0,end)+'\nglobalThis.healthTest={render,ch,load};\n'+source.slice(end),context);
+  vm.runInContext(source.slice(0,end)+'\nglobalThis.healthTest={render,ch,load,toggleMonthly,saveCompany,addCustomer};\n'+source.slice(end),context);
   const {render,ch,load}=context.healthTest;
-  return {element,ch,window,replies,load,render(report){ch.report=report;render()}};
+  return {...context.healthTest,element,ch,window,replies,load,render(report){ch.report=report;render()}};
 }
 
 const through=Date.UTC(2026,9,8,7,56)/1000;
@@ -161,4 +161,73 @@ test('offline snapshot shows the actual reporting day and separate amount cutoff
   assert.match(view.element('chMeta').textContent,/统计日 未知.*快照没有连续覆盖证明/);
   assert.doesNotMatch(view.element('chMeta').textContent,/正在采集/);
   assert.doesNotMatch(view.element('chRows').innerHTML,/\$1\.00|\$0\.00/);
+});
+
+test('balance explanations stay with the company without a chart or a complete balance',()=>{
+  const view=healthView(), data=report(), row=data.rows[0];
+  row.company_balance={state:'low',today_comparison:'below',verified_usd:1234567890.25,earliest_balance_ts:through};
+  row.spend_through_ts=through-60;
+  function cells(){
+    view.render(data);
+    const html=view.element('chRows').innerHTML;
+    return [html.match(/<td class="ch-company">.*?<\/td>/s)[0],html.match(/<td class="ch-company-balance.*?<\/td>/s)[0]];
+  }
+  let [company,amount]=cells();
+  assert.match(company,/ch-balance-notes.*余额不足典型全天消耗的 50%.*典型全天消耗待核实.*余额最早核实.*已用截至.*余额低于今日已用/s);
+  assert.match(amount,/ch-balance-low.*<b>\$1,234,567,890.25<\/b>/);
+  assert.doesNotMatch(amount,/余额最早核实|已用截至|余额低于今日已用/);
+  row.company_balance={...row.company_balance,state:'partial',members:3,verified_members:2};
+  [company,amount]=cells();
+  assert.match(company,/余额未核全（已核实 2\/3）.*今日比较不可判断/s);
+  assert.doesNotMatch(company,/余额低于今日已用/);
+  assert.doesNotMatch(amount,/ch-balance-low/);
+  row.monthly_card=true;
+  [company,amount]=cells();
+  assert.doesNotMatch(company,/ch-balance-notes|余额低于今日已用/);
+  assert.match(amount,/>月卡用户<\/td>/);
+});
+
+test('half-day display uses the exact server decision independently of rounded amounts',()=>{
+  const v=healthView(),data=report();
+  for(const [usd,state] of [[120,'sufficient'],[80,'sufficient'],[50,'sufficient'],[49.999,'low'],[49.99,'low'],[0,'low'],[-1,'low'],[0,'daily_spend_unknown']]){
+    data.rows[0].company_balance={state,verified_usd:usd};
+    v.render(data);
+    const html=v.element('chRows').innerHTML;
+    assert.equal(html.includes('ch-balance-low'),state==='low');
+    assert.equal(html.includes('余额不足典型全天消耗的 50%'),state==='low');
+    assert.equal(html.includes('日耗待判断'),state==='daily_spend_unknown');
+  }
+});
+
+test('monthly switch is independent of creation and rename, and recovers from a rejected save',async()=>{
+  const v=healthView(),data=report(),calls=[];
+  const snapshot=monthly_card=>({...data,rows:[{...data.rows[0],monthly_card,company_balance:{state:'low',verified_usd:0}}]});
+  v.ch.expanded.add(1);
+  v.render(snapshot(false));
+  const html=()=>v.element('chRows').innerHTML;
+  assert.match(html(),/role="switch".*aria-checked="false"/s);
+  assert.doesNotMatch(html(),/chEditMonthly/);
+  let fail=true;
+  v.window.usageMutationPost=async(path,body,key)=>{
+    calls.push([path,JSON.parse(JSON.stringify(body)),key]);
+    return {res:{ok:!fail},data:fail?{error:'保存被拒绝'}:{ok:true}};
+  };
+  await v.toggleMonthly(1);
+  assert.match(html(),/aria-checked="false".*role="alert">保存被拒绝/s);
+  fail=false;v.replies.push(snapshot(true));
+  await Promise.all([v.toggleMonthly(1),v.toggleMonthly(1)]);
+  assert.equal(calls.length,2);
+  assert.deepEqual(calls[1][1],{id:1,monthly_card:true});
+  assert.equal(calls[1][2],calls[0][2]);
+  assert.match(html(),/aria-checked="true"/);
+  assert.doesNotMatch(html(),/ch-balance-low/);
+  v.element('chEditName-1').value='改名';v.replies.push(snapshot(true));
+  await v.saveCompany(1);
+  assert.deepEqual(calls.at(-1)[1],{id:1,name:'改名'});
+  v.replies.push(snapshot(false));await v.toggleMonthly(1);
+  assert.deepEqual(calls.at(-1)[1],{id:1,monthly_card:false});
+  assert.match(html(),/ch-balance-low/);
+  v.element('chUsername').value='17';v.element('chCompany').value='新增';
+  v.replies.push(snapshot(false));await v.addCustomer();
+  assert.deepEqual(calls.at(-1)[1],{input:'17',company:'新增'});
 });

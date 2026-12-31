@@ -156,7 +156,7 @@ function renderCoverageWarning(){
   }
   const source=lastMeta.source||"未知来源";
   const srcName={cloudwatch:"CloudWatch 直采",collector:"旁路采集器",mixed:"CloudWatch 直采 + 旁路采集器",unknown:"本地采集"}[source]||source;
-  let text="数据不完整：当前问题预警只覆盖已采集部分，数量不能作为最终总数（来源："+srcName+"）。";
+  let text="数据不完整：当前前置错误只覆盖已采集部分，数量不能作为最终总数（来源："+srcName+"）。";
   if(lastMeta.through_ts||lastMeta.target_ts){
     text+="已覆盖至 "+(lastMeta.through_ts?fmtTs(lastMeta.through_ts):"—")+
       "，目标至 "+(lastMeta.target_ts?fmtTs(lastMeta.target_ts):"—")+"。";

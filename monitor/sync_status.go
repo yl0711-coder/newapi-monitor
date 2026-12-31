@@ -53,6 +53,7 @@ type syncUpstreamStatus struct {
 }
 
 type syncOverviewResponse struct {
+	AlertCenter    gin.H                                      `json:"alert_center,omitempty"`
 	Version        int                                        `json:"version"`
 	SnapshotAt     int64                                      `json:"snapshot_at"`
 	ECSLogsEnabled bool                                       `json:"ecs_logs_enabled"`
@@ -344,7 +345,9 @@ func (m *Monitor) serveSyncOverview(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, snapshot.Overview)
+	overview := snapshot.Overview
+	overview.AlertCenter = m.acHealth(c.Request.Context())
+	c.JSON(http.StatusOK, overview)
 }
 
 type syncUsageWorkloadsResponse struct {

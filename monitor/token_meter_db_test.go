@@ -37,6 +37,8 @@ func openTokenMeterTestStore(t *testing.T, p tokenMeterStorePaths, meter string)
 
 func closeTokenMeterTestStore(t *testing.T, m *Monitor) {
 	t.Helper()
+	m.closeLocalWriteScheduler()
+	m.closeQueuedWriteStore()
 	for _, db := range []*gorm.DB{m.tokenMeterDB, m.usageFactsDB, m.storeDB} {
 		if db == nil {
 			continue
@@ -130,6 +132,7 @@ func TestTokenMeterStoreFreshStartKeepsMainStoreFree(t *testing.T) {
 }
 
 func TestTokenMeterStoreMovesLegacyRowsAndResumesPartialCopy(t *testing.T) {
+	t.Run("AlertJournal", checkSplitMeterAlertJournal)
 	p := newTokenMeterStorePaths(t)
 	const observations = 2*tokenMeterLegacyCopyBatch + 123
 	legacy := openTokenMeterTestStore(t, p, "")

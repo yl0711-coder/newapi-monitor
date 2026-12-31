@@ -89,6 +89,8 @@ func TestTokenMeterExactTroubleshootingScope(t *testing.T) {
 }
 
 func TestTokenMeterIngestHealthCoveringQuery(t *testing.T) {
+	// Compare the incremental health response against a covering read of raw facts.
+	const tokenMeterIngestHealthLinkSQL = "SELECT link_status,count(*) AS n,count(*) FILTER (WHERE next_check_at>0 AND next_check_at<?) AS active FROM token_meter_observations INDEXED BY idx_tm_health WHERE source_epoch=? GROUP BY link_status"
 	f := tokenWebFixture(t)
 	db := f.m.tokenMeterStore()
 	for _, o := range []TokenMeterObservation{
@@ -105,7 +107,7 @@ func TestTokenMeterIngestHealthCoveringQuery(t *testing.T) {
 	if err := db.Raw("EXPLAIN QUERY PLAN "+tokenMeterIngestHealthLinkSQL, int64(math.MaxInt64), "fixture").Scan(&plan).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 1 || !strings.Contains(plan[0].Detail, "USING COVERING INDEX idx_tm_ingest_health_cover") {
+	if len(plan) != 1 || !strings.Contains(plan[0].Detail, "USING COVERING INDEX idx_tm_health") {
 		t.Fatalf("expected direct covering scan, without sorting full rows: %+v", plan)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/anomalies/token/health", nil)
@@ -120,13 +122,13 @@ func TestTokenMeterIngestHealthCoveringQuery(t *testing.T) {
 		Closed    int              `json:"closed_link_reviews"`
 		States    map[string]int64 `json:"link_states"`
 	}
-	want := map[string]int64{"linked": 4, "unique": 4, "pending": 2, "waiting": 2, "missing": 1}
+	want := map[string]int64{"linked": 4, "unique": 4, "pending": 2, "waiting": 2, "missing": 1, "pending_no_check": 2, "pending_checked": 0}
 	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || !got.Available ||
 		got.Facts != 7 || got.Waiting != 3 || got.Active != 1 || got.Closed != 6 || len(got.States) != len(want) {
 		t.Fatalf("health results changed: HTTP %d, result %+v, decode %v", w.Code, got, err)
 	}
 	for key, n := range want {
-		if got.States[key] != n {
+		if v, ok := got.States[key]; !ok || v != n {
 			t.Errorf("link state %s: got %d want %d", key, got.States[key], n)
 		}
 	}

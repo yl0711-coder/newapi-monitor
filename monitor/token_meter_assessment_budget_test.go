@@ -82,7 +82,7 @@ func TestTokenMeterPendingIndexUpgradeAndWatermark(t *testing.T) {
 	m := openTokenMeterTestStore(t, p, p.meter)
 	db := m.tokenMeterDB
 	// Simulate an existing split database from before the index was added.
-	if err := db.Exec("DROP INDEX idx_tm_assess_pending").Error; err != nil {
+	if err := db.Exec("DROP INDEX idx_tm_pending_through").Error; err != nil {
 		t.Fatal(err)
 	}
 	const epoch = "budget"
@@ -125,7 +125,7 @@ func TestTokenMeterPendingIndexUpgradeAndWatermark(t *testing.T) {
 	if err := db.Raw("EXPLAIN QUERY PLAN "+tokenMeterFirstPendingSQL, epoch, 100, 200).Scan(&plan).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 1 || !strings.Contains(plan[0].Detail, "idx_tm_assess_pending") || !strings.Contains(plan[0].Detail, "SEARCH") {
+	if len(plan) != 1 || !strings.Contains(plan[0].Detail, "idx_tm_pending_through") || !strings.Contains(plan[0].Detail, "SEARCH") {
 		t.Fatalf("expected ordered pending-index seek without sorting: %+v", plan)
 	}
 	check := func(want int64, pendingRules bool) {
@@ -150,4 +150,9 @@ func TestTokenMeterPendingIndexUpgradeAndWatermark(t *testing.T) {
 	}
 	check(120, false)
 	check(100, true)
+}
+
+// Exercise the original eight-batch, 32-row policy against the common budget loop.
+func runTokenMeterBatches(ctx context.Context, now time.Time, assess func(context.Context, time.Time) (int, error)) (int, error) {
+	return runMeterAssessmentBatches(ctx, now, 8, func(int) int { return 32 }, func(c context.Context, t time.Time, _ int) (int, error) { return assess(c, t) })
 }

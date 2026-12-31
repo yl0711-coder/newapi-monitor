@@ -2,9 +2,9 @@
 
 - 用途：让接手的 AI / 开发者**在不重读全部代码的前提下**继续这项工作
 - 覆盖范围：P1 客户排障链路（后端 + 前端 + 异常日志）
-- 最后更新：2026-08-21
+- 最后更新：2026-10-19
 - 相关文档：[upstream-downstream-log-chain-dev-spec.md](upstream-downstream-log-chain-dev-spec.md)（需求与现状调研）、
-  [QUALITY_REVIEW_AND_TEST_SOP.md](QUALITY_REVIEW_AND_TEST_SOP.md)、
+  [开发守则](开发守则.md)、
   [../使用手册.md](../使用手册.md)（本地环境安装）
 
 > 本文只记**已跑通并验证过的做法**。踩过的坑写成"为什么这样做"，
@@ -237,7 +237,7 @@ created_at > ? OR (created_at = ? AND id > ?)
 
 | 显示 | 含义 |
 |---|---|
-| `AWS-CH1 → 208.98.41.154` | 正常 |
+| `AWS-CH1 → <上游IP>` | 正常 |
 | `⚠ 渠道快照缺失` | 本地快照查不到该渠道，**不等于没有上游** |
 | `未打到渠道` | `channel_id=0`，请求在选渠道前就失败了 |
 
@@ -459,19 +459,19 @@ SUM 跳过该行
 一条命令走完：交叉编译自验 → 构建镜像 → 重启 → 校验 `/login` 与隔离日志。
 
 **不要用 `.local-test-kit/start.sh`**：它跑 `up -d --build`，构建阶段会拉
-`golang:1.26-alpine3.23` —— 本机未缓存且拉不到，必然失败；
+`golang:1.26.9-alpine3.23` —— 本机未缓存且拉不到，必然失败；
 而且它的 EXIT trap 会在失败时 `down` 一次，白折腾。
 
 `rebuild-8202.sh` 绕开的办法（三个 build arg，全用本机已缓存镜像，**不访问任何镜像仓库**）：
 
 | 参数 | 值 | 作用 |
 |---|---|---|
-| `BUILDER_IMAGE` | `golang:1.25` | 产物是 `CGO_ENABLED=0` 静态二进制，构建镜像的发行版不影响运行结果 |
+| `BUILDER_IMAGE` | `golang:1.26.9-alpine3.23` | 产物是 `CGO_ENABLED=0` 静态二进制，构建镜像的发行版不影响运行结果 |
 | `RUNTIME_IMAGE` | `newapi-monitor:intern-main` | 已装好 ca-certificates + tzdata |
 | `OFFLINE_RUNTIME` | `true` | 跳过 `apk upgrade/add`（**那才是真正要联网的一步**），但仍校验两份运行资产存在 |
 
-`BUILDER_IMAGE` 是本轮给 [Dockerfile](../Dockerfile) 加的一行 ARG（默认值不变，
-原构建方式不受影响）；`RUNTIME_IMAGE` / `OFFLINE_RUNTIME` 是仓库原有设计。
+`BUILDER_IMAGE` 是给 [Dockerfile](../Dockerfile) 提供的构建参数，当前默认值为
+`golang:1.26.9-alpine3.23`；`RUNTIME_IMAGE` / `OFFLINE_RUNTIME` 是仓库原有设计。
 
 ### 5.2 跑测试（Windows 本地跑不了）
 
@@ -481,9 +481,9 @@ SUM 跳过该行
 ```bash
 MSYS_NO_PATHCONV=1 docker run --rm --tmpfs /tmp:rw,exec,size=6g \
   -v "//d/monitorcode/newapi-monitor://src" \
-  -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
-  golang:1.25 go test ./... 
+  golang:1.26.9-alpine3.23 go test ./...
 ```
 
 两个必需项：
@@ -527,9 +527,9 @@ fixture 目录 `.local-test-kit/logchain-fixture/`（不入库）：
 ```bash
 # 1. 编二进制
 MSYS_NO_PATHCONV=1 docker run --rm --tmpfs /tmp:rw,exec,size=4g \
-  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/86177/go/pkg/mod://go/pkg/mod" \
+  -v "//d/monitorcode/newapi-monitor://src" -v "//c/Users/<用户名>/go/pkg/mod://go/pkg/mod" \
   -w //src -e GOFLAGS=-mod=mod -e GOCACHE=/tmp/gocache -e GOPROXY=off \
-  golang:1.25 sh -c 'CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o .local-test-kit/logchain-fixture/monitor-bin .'
+  golang:1.26.9-alpine3.23 sh -c 'CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o .local-test-kit/logchain-fixture/monitor-bin .'
 
 # 2. 装进运行基座（**不要 cd**，否则相对路径失效）
 MSYS_NO_PATHCONV=1 docker build -q -f .local-test-kit/logchain-fixture/Dockerfile.prebuilt \

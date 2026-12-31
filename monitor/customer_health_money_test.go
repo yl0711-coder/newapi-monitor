@@ -394,6 +394,8 @@ func TestCustomerHealthMoneyPatternSourceReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.closeLocalWriteScheduler()
+	m.closeQueuedWriteStore()
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}

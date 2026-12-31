@@ -52,6 +52,7 @@ func newPortalTestMonitor(t *testing.T) (*Monitor, *gin.Engine, *gin.Engine) {
 	if err := m.openStore(t.TempDir() + "/t.db"); err != nil {
 		t.Fatalf("openStore: %v", err)
 	}
+	t.Cleanup(m.Close)
 	admin := gin.New()
 	m.RegisterRoutes(admin)
 	portal := gin.New()

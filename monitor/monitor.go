@@ -40,23 +40,42 @@ const minSample = 20
 // Monitor 是一个监控实例:持有配置、生产库只读连接、本地采样库与采样心跳。
 // 用 New 创建,Start 启动后台采样,RegisterRoutes 挂载页面与接口。零包级全局,可多实例、易测。
 type Monitor struct {
-	tokenMeterLifecycle   tokenMeterLifecycle
-	ecsLogPolicies        []ECSLogPolicy
-	ecsLogOwnershipActive atomic.Bool
-	ecsLogVerify          func(context.Context, ecsLogRegistration, ECSLogPolicy) (ECSLogSource, error)
-	ecsLogVerifications   atomic.Int32
-	ecsLogRequests        atomic.Int32
-	cfg                   Settings
-	prodDB                *sql.DB              // new-api 生产库【只读】连接(采样器周期查询 + 用户用量按需查询);nil = 未连接
-	portalLogColumns      portalLogColumnCache // Usage 可选来源列元数据缓存；不迁移业务表
-	storeDB               *gorm.DB             // 本地采样库
-	modelReportReads      modelReportReadGate  // Model statistics and FRT share one heavy local read.
-	queuedWriteMu         sync.Mutex           // guards queuedWriteDB
-	queuedWriteDB         *gorm.DB             // 后台排队写连接(BEGIN IMMEDIATE，单连接)
-	queuedWriteClosed     bool                 // set by Close; no reopen afterwards
-	queuedWriteRetryAt    time.Time            // after a failed open, fall back until then
-	samplePublishMu       sync.Mutex
-	samplePublishQueue    []samplePublication // completed sampler reads waiting to publish, in source order
+	hkUsageDB                         string          // 香港站用量库路径；空=未启用，页面不显示香港站
+	hkImportNow                       chan chan error // 立即导入一轮香港站数据；nil=导入未启用
+	referralAuth                      *referralAuth
+	sdProvider                        seedanceProvider
+	sdBootOnce                        sync.Once
+	sdBootID                          string
+	acErrorGap                        atomic.Int64
+	acFailures, acFailedAt, acCleanAt atomic.Int64
+	acSender                          func(context.Context, AlertConfig, string, string, string) error
+	tokenMeterLifecycle               tokenMeterLifecycle
+	ecsLogPolicies                    []ECSLogPolicy
+	ecsLogOwnershipActive             atomic.Bool
+	ecsLogVerify                      func(context.Context, ecsLogRegistration, ECSLogPolicy) (ECSLogSource, error)
+	ecsLogVerifications               atomic.Int32
+	ecsLogRequests                    atomic.Int32
+	cfg                               Settings
+	prodDB                            *sql.DB              // new-api 生产库【只读】连接(采样器周期查询 + 用户用量按需查询);nil = 未连接
+	portalLogColumns                  portalLogColumnCache // Usage 可选来源列元数据缓存；不迁移业务表
+	storeDB                           *gorm.DB             // 本地采样库
+	modelReportReads                  modelReportReadGate  // Model statistics and FRT share one heavy local read.
+	queuedWriteMu                     sync.Mutex           // guards queuedWriteDB
+	queuedWriteDB                     *gorm.DB             // 后台排队写连接(BEGIN IMMEDIATE，单连接)
+	queuedWriteClosed                 bool                 // set by Close; no reopen afterwards
+	queuedWriteRetryAt                time.Time            // after a failed open, fall back until then
+	// localWriteScheduler serializes the shared SQLite writers that used to
+	// open deferred transactions independently.  Aged background work is
+	// promoted so a continuously refilled Token queue cannot starve the other
+	// projections.
+	localWriteInitOnce sync.Once
+	localWriteStopOnce sync.Once
+	localWriteRequests chan *localWriteRequest
+	localWriteStop     chan struct{}
+	localWriteDone     chan struct{}
+	localWriteClosed   atomic.Bool
+	samplePublishMu    sync.Mutex
+	samplePublishQueue []samplePublication // completed sampler reads waiting to publish, in source order
 	// 使用日志页独立的从库查询闸门（容量 usageLogsGateCapacity），不占 usageDetailGate。
 	usageLogsGateOnce       sync.Once
 	usageLogsGate           chan struct{}
@@ -876,6 +895,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.startStoreMaintenance(ctx)
 	m.startLocalStoreProbe(ctx)
 	m.startTokenMeterLocal(ctx)
+	m.startWorkbenches(ctx)
 	m.startNginxEvidenceMaintenance(ctx)
 	if m.cfg.GroupGovernanceEnabled && !m.cfg.LocalSnapshotOnly && !m.cfg.LogChainOnDemandOnly {
 		m.goSupervised(ctx, "group_governance_realtime", m.runGroupGovernanceRealtime)
@@ -914,6 +934,8 @@ func (m *Monitor) Start(ctx context.Context) {
 			m.goSupervised(ctx, "ecs_archive_recovery", m.startECSArchiveRecovery)
 		}
 	}
+	// 香港站用量只读 S3 归档、写独立 SQLite；未配置时不启动。
+	m.startHKUsageImport(ctx)
 	m.startSourceSupervisor(ctx)
 }
 
@@ -1182,6 +1204,7 @@ func (m *Monitor) Close() {
 				_ = db.Close()
 			}
 		}
+		m.closeLocalWriteScheduler()
 		m.closeQueuedWriteStore()
 		if m.storeDB != nil {
 			if db, err := m.storeDB.DB(); err == nil {

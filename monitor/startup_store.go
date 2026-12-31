@@ -60,8 +60,9 @@ func (m *Monitor) prepareStartupStore(ctx context.Context, path string) (preMigr
 	}
 	// A file appearing after the gate may belong to another writer, not a new DB.
 	if !checked && storeUsesFile(path) {
-		// Keep this fallback's original60s budget; only add parent cancellation.
-		checkCtx, cancel := context.WithTimeout(ctx, storeIntegrityTimeout)
+		// A file that appeared after the first gate still needs a bounded
+		// integrity read, but the budget must scale with a multi-GiB store.
+		checkCtx, cancel := context.WithTimeout(ctx, storeStartupIntegrityBudget(path))
 		appeared, err := preflightStoreIntegrityContext(checkCtx, path)
 		cancel()
 		if err != nil {

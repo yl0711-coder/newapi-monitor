@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 func TestUpstreamLaneStartCountRetriesInsteadOfGivingUp(t *testing.T) {
@@ -16,8 +18,13 @@ func TestUpstreamLaneStartCountRetriesInsteadOfGivingUp(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		_ = m.storeDB.AutoMigrate(&ChannelUpstreamAccount{})
-		_ = m.storeDB.Create(&ChannelUpstreamAccount{Domain: "example.com", Provider: upstreamProviderNewAPI}).Error
+		// One transaction, so the retry never reads the table before its row.
+		_ = m.storeDB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&ChannelUpstreamAccount{}); err != nil {
+				return err
+			}
+			return tx.Create(&ChannelUpstreamAccount{Domain: "example.com", Provider: upstreamProviderNewAPI}).Error
+		})
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
