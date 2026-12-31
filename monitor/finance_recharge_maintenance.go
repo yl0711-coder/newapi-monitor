@@ -121,8 +121,11 @@ func (m *Monitor) prepareConfiguredFinanceRecharge(ctx context.Context) (finance
 		if out.ProposalSHA256 != m.cfg.FinanceRechargeProposalSHA256 || !rechargeTaskDigestValid(out.TaskID) {
 			return out, errors.New("prepared task binding changed")
 		}
-		_, err = loadFinanceRechargeTask(ctx, m.storeDB, filepath.Join(root, out.TaskID), out.TaskID)
-		return out, err // No renewal, automatic retry or write after restart.
+		replaced, err := m.retireStoppedFinanceRechargeTask(ctx, root, out.TaskID)
+		if err != nil || !replaced {
+			return out, err // No renewal, automatic retry or write after restart.
+		}
+		out = financeRechargePreparedTask{}
 	} else if !os.IsNotExist(err) {
 		return out, err
 	}
@@ -161,6 +164,27 @@ func (m *Monitor) prepareConfiguredFinanceRecharge(ctx context.Context) (finance
 		return out, err
 	}
 	return out, nil
+}
+
+// retireStoppedFinanceRechargeTask lets an explicit prepare replace the
+// prepared task only after an operator stopped it uncommitted (stopped.json
+// blocks its execution for good). Any other task stays the prepared one.
+func (m *Monitor) retireStoppedFinanceRechargeTask(ctx context.Context, root, id string) (bool, error) {
+	dir := filepath.Join(root, id)
+	plan, err := loadFinanceRechargeTask(ctx, m.storeDB, dir, id)
+	if err != nil {
+		return false, err
+	}
+	lock, err := giftLocalLock(dir)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	status, err := inspectFinanceRechargeTask(ctx, m.storeDB, dir, id, plan)
+	if err != nil || status.Committed || status.Status != "stopped" {
+		return false, err
+	}
+	return true, os.Rename(filepath.Join(root, "prepared.json"), filepath.Join(root, "prepared-"+id+".stopped.json"))
 }
 
 func (m *Monitor) serveFinanceRechargePrepare(c *gin.Context) {
@@ -214,5 +238,13 @@ func (m *Monitor) serveFinanceRechargeConfiguredTask(c *gin.Context) {
 			return
 		}
 	}
-	serveFinanceRechargeTask(c, m.storeDB, filepath.Join(m.cfg.FinanceRechargeTaskDir, id), action)
+	db := m.storeDB
+	if action == "execute" {
+		// Execute reads, then writes money rows in one transaction. On the main
+		// connection (deferred) a background write committed in between fails
+		// it with SQLITE_BUSY or BUSY_SNAPSHOT (12-08); the queued writer takes the
+		// writer slot up front and waits instead.
+		db = m.queuedWriteStore()
+	}
+	serveFinanceRechargeTask(c, db, filepath.Join(m.cfg.FinanceRechargeTaskDir, id), action)
 }

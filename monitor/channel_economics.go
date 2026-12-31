@@ -175,6 +175,12 @@ func economicsFinanceAt(tx *gorm.DB, domain string, hourTs int64) (int64, float6
 		if jsonErr := json.Unmarshal([]byte(version.SnapshotJSON), &snapshot); jsonErr != nil {
 			return 0, 0, 0, false, fmt.Errorf("解析历史计价版本 %d: %w", version.Version, jsonErr)
 		}
+		if snapshot.UpstreamRechargePaid == 0 && snapshot.UpstreamRechargeCredit == 0 && strings.HasPrefix(version.UpdatedBy, "guarded-recovery:") {
+			// Undoing a correction that began before the domain's first ratio
+			// restores "no record from here": the hour is unknown again, as
+			// before the correction, not a configuration error.
+			return 0, 0, 0, false, nil
+		}
 		if snapshot.UpstreamRechargePaid <= 0 || snapshot.UpstreamRechargeCredit <= 0 {
 			return version.Version, 0, 0, false, errors.New("历史计价版本缺少有效充值比例")
 		}

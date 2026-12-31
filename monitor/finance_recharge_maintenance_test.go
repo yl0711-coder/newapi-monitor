@@ -4,6 +4,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func rechargeMaintenanceFixture(t *testing.T) (*Monitor, *gin.Engine, financeRechargeGuardPlan) {
@@ -296,4 +300,114 @@ func TestFinanceRechargeMaintenanceApplicationFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("synthetic closed SQLite and fixed proposal exported; no external source")
+}
+
+// 12-08 on production a background write committed between the execute
+// transaction's reads and its insert: the deferred transaction failed with
+// SQLITE_BUSY_SNAPSHOT (SQLITE_BUSY while the other writer still holds the
+// slot), rolled back, and the operator saw only a 409. Execute
+// must take the writer slot up front and wait for the other writer instead.
+func TestFinanceRechargeMaintenanceExecuteWaitsForConcurrentWriter(t *testing.T) {
+	m, r, _ := rechargeMaintenanceFixture(t)
+	// Same connection settings as the production store (deferred transactions).
+	prod, err := gorm.Open(sqlite.Open(m.cfg.StorePath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=temp_store(2)"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if conn, err := prod.DB(); err == nil {
+			_ = conn.Close()
+		}
+	})
+	m.storeDB = prod
+	t.Cleanup(m.closeQueuedWriteStore)
+	before := guardedVersionRows(t, m.storeDB)
+	id := prepareRechargeMaintenanceHTTP(t, m, r)
+	base := "/finance/recharge-maintenance/tasks/" + id + "/"
+	if w := rechargeMaintenanceHTTP(m, r, base+"approve", id, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	m.cfg.FinanceRechargeExecutionEnabled = true
+	locker, err := sql.Open("sqlite", m.cfg.StorePath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = locker.Close() })
+	locker.SetMaxOpenConns(1)
+	if _, err := locker.Exec("CREATE TABLE recharge_lock_fixture(x INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Exec("INSERT INTO recharge_lock_fixture(x) VALUES (1)"); err != nil {
+		_, _ = locker.Exec("ROLLBACK")
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_, err := locker.Exec("COMMIT")
+		committed <- err
+	}()
+	w := rechargeMaintenanceHTTP(m, r, base+"execute", id, roleRoot)
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"committed":true`) {
+		t.Fatal("execute failed under a concurrent writer:", w.Code, w.Body.String())
+	}
+	if after := guardedVersionRows(t, m.storeDB); len(after) <= len(before) {
+		t.Fatal("execute reported success without new versions")
+	}
+}
+
+// A failed or expired task no longer needs a host-side archive: once the
+// operator stops it (uncommitted), a new explicit prepare replaces it. The
+// stopped task can never execute; an unstopped task is never replaced.
+func TestFinanceRechargeMaintenanceStoppedTaskCanBeReplaced(t *testing.T) {
+	m, r, _ := rechargeMaintenanceFixture(t)
+	before := guardedVersionRows(t, m.storeDB)
+	first := prepareRechargeMaintenanceHTTP(t, m, r)
+	base := "/finance/recharge-maintenance/tasks/" + first + "/"
+	if w := rechargeMaintenanceHTTP(m, r, base+"approve", first, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	time.Sleep(1100 * time.Millisecond) // a new plan carries a new creation second
+	if again := prepareRechargeMaintenanceHTTP(t, m, r); again != first {
+		t.Fatal("unstopped task replaced")
+	}
+	if w := rechargeMaintenanceHTTP(m, r, base+"stop", first, roleRoot); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	second := prepareRechargeMaintenanceHTTP(t, m, r)
+	if second == first {
+		t.Fatal("stopped task was not replaced")
+	}
+	if _, err := os.Lstat(filepath.Join(m.cfg.FinanceRechargeTaskDir, "prepared-"+first+".stopped.json")); err != nil {
+		t.Fatal("replaced pointer not kept", err)
+	}
+	m.cfg.FinanceRechargeExecutionEnabled = true
+	if w := rechargeMaintenanceHTTP(m, r, base+"execute", first, roleRoot); w.Code == 200 {
+		t.Fatal("stopped task executed after replacement")
+	}
+	if !reflect.DeepEqual(before, guardedVersionRows(t, m.storeDB)) {
+		t.Fatal("stopped task wrote money rows")
+	}
+	next := "/finance/recharge-maintenance/tasks/" + second + "/"
+	for _, action := range []string{"approve", "execute"} {
+		if w := rechargeMaintenanceHTTP(m, r, next+action, second, roleRoot); w.Code != 200 {
+			t.Fatal(action, w.Code, w.Body.String())
+		}
+	}
+	if len(guardedVersionRows(t, m.storeDB)) <= len(before) {
+		t.Fatal("replacement task did not execute")
+	}
+	// A committed task is never replaced and cannot be stopped.
+	if w := rechargeMaintenanceHTTP(m, r, next+"stop", second, roleRoot); w.Code == 200 {
+		t.Fatal("committed task stopped")
+	}
+	if again := prepareRechargeMaintenanceHTTP(t, m, r); again != second {
+		t.Fatal("committed task replaced")
+	}
 }
