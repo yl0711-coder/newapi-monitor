@@ -59,11 +59,13 @@
   // Browser network errors are English and differ by browser.
   const textOf = error => error.name === 'TimeoutError' ? '请求超时，请稍后重试' : error.name === 'TypeError' ? '网络中断，请检查网络后重试' : error.message;
   const fail = (run, error) => { if (run.version === epoch && error.name !== 'AbortError') status(textOf(error)); };
+  // With the export center a bill is exported there instead of downloaded here.
+  const viaCenter = () => typeof exportStatement === 'function', saveWord = () => viaCenter() ? '导出' : '下载';
   const busy = state => state === 'queued' || state === 'processing';
 
   function renderRow(item, range) {
     const ready = item.state === 'available', use = item.consumption, key = esc(item.period);
-    const action = ready ? `<button type="button" class="btn" data-period-view="${key}">查看</button><button type="button" class="btn" data-period-save="${key}">下载</button>` :
+    const action = ready ? `<button type="button" class="btn" data-period-view="${key}">查看</button><button type="button" class="btn" data-period-save="${key}">${saveWord()}</button>` :
       busy(item.state) || item.state === 'unreadable' ? '—' : `<button type="button" class="btn" data-period-make="${key}">生成账单</button>`;
     const cell = (name, value, style = 'num') => `<td class="${style}" data-label="${name}">${value}</td>`;
     return `<tr data-period-row="${key}"><td class="bill-label">${esc(item.label)}</td>${range ? cell('起止日期', esc(item.from) + ' 至 ' + esc(item.to), '') : ''}` +
@@ -140,7 +142,7 @@
         const listed = done.every(period => items.some(item => item.period === period));
         if (!listed && !watched.size) { void open(done[done.length - 1]); return; } // an older day or week picked by date
         if (!await readList(run)) return;
-        status(done.map(labelOf).join('、') + ' 的账单已生成，可查看或下载。');
+        status(done.map(labelOf).join('、') + ` 的账单已生成，可查看或${saveWord()}。`);
       } else if (failure) status(textOf(failure));
     } catch (error) { fail(run, error); }
     if (run.version !== epoch) return;
@@ -163,6 +165,7 @@
   }
   async function download(bill, button) {
     if (!bill || !bill.publication || button.disabled) return;
+    if (viaCenter()) { await exportStatement(button, bill.period, bill.publication); return; }
     const version = epoch, month = kindOf(bill.period) === 'month';
     button.disabled = true; status('正在准备下载…');
     try {

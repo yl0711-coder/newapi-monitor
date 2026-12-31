@@ -21,7 +21,10 @@ const portalAllDomains = "all"
 
 type portalLogRecord struct {
 	at     int64
+	pos    logPageCursor // continue after this record
+	quota  int64
 	fields []string
+	bill   *portalBillLine // only in a bill
 }
 
 // portalLogSource pages through the records of one domain, newest first.
@@ -255,7 +258,7 @@ func (m *Monitor) portalAllExport(c *gin.Context) {
 	m.portalDeliverDomainExport(ctx, cancel, c, deadline, portalDomainExport{
 		claim: claim, limitKey: claim.GID, name: "usage-logs",
 		sources: func() []*portalLogSource {
-			return []*portalLogSource{m.portalMainSource(claim, ids), m.portalHKSource(*claim.HK, members)}
+			return []*portalLogSource{m.portalMainSource(claim, ids), m.portalHKSource(*claim.HK, members, logPageCursor{})}
 		},
 		unchanged: func(ctx context.Context) (bool, error) {
 			after, err := m.loadPortalUsageAuthorizationSnapshot(ctx, claim.GID)
@@ -273,8 +276,8 @@ func (m *Monitor) portalMainSource(claim portalExportClaim, ids []int64) *portal
 				claim.TokenName, "", claim.RequestID, cursor, limit)
 			out := make([]portalLogRecord, len(rows))
 			for i, r := range rows {
-				out[i] = portalLogRecord{at: r.CreatedAt, fields: portalCSVRecord(r)}
 				cursor = logCursorAfterRow(r, cursor)
+				out[i] = portalLogRecord{at: r.CreatedAt, pos: cursor, quota: r.billingQuota, fields: portalCSVRecord(r)}
 			}
 			return out, len(rows) == limit, err
 		}}

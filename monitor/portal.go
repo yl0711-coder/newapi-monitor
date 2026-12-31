@@ -870,7 +870,7 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 		html := m.portalDomainPage(c, func(bills bool) string {
 			return m.portalPageHTML(bills && generationEnabled, calendarEnabled, bills && periodBills, bills)
 		})
-		c.String(http.StatusOK, html)
+		c.String(http.StatusOK, m.portalExportCenterPage(html))
 	})
 	api := r.Group("/api", m.requirePortal(true))
 	if m.cfg.PortalMonthlyStatementEnabled {
@@ -890,6 +890,9 @@ func (m *Monitor) registerPortalRoutes(r *gin.Engine, generationEnabled, calenda
 	api.GET("/logs/bill/v1", m.portalLogsExport)
 	api.POST("/password", m.portalChangePassword)
 	m.registerPortalBillTasks(r)
+	if m.exportCenterEnabled() {
+		m.registerExportCenter(r)
+	}
 }
 
 // portalPageHTML adds the enabled bill features to the portal page.

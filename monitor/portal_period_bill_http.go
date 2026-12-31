@@ -32,6 +32,7 @@ func (m *Monitor) registerPeriodBillAPI(r *gin.Engine, service MonthlyGeneration
 	if g == nil {
 		return
 	}
+	m.useExportStatements(g)
 	api := r.Group("/api/period-bills", m.requirePortal(true))
 	// The guard re-checks the organization's access before and after a read.
 	api.GET("", m.portalMonthlyAuthorizationGuard(g.periodListHTTP))

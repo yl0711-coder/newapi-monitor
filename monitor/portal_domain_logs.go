@@ -186,10 +186,16 @@ func (m *Monitor) portalHKLogs(c *gin.Context) {
 
 // countPortalHK fixes the records an export will cover.
 func (m *Monitor) countPortalHK(ctx context.Context, ids []int64, claim *portalExportClaim) error {
+	return m.countPortalHKUpTo(ctx, ids, claim, 0)
+}
+
+// countPortalHKUpTo leaves out records newer than maxID, unless it is zero.
+func (m *Monitor) countPortalHKUpTo(ctx context.Context, ids []int64, claim *portalExportClaim, maxID int64) error {
 	f, any := portalHKFilter(*claim, ids)
 	if !any {
 		return nil
 	}
+	f.MaxID = maxID
 	return m.withPortalHKStore(ctx, func(ctx context.Context, s *siteusage.SQLiteStore) (err error) {
 		claim.Total, claim.StartCursor, err = s.CountMemberLogs(ctx, siteusage.HongKongSite, f, claim.LogType)
 		return err
@@ -259,7 +265,9 @@ func (m *Monitor) portalHKExport(c *gin.Context) {
 	}
 	m.portalDeliverDomainExport(ctx, cancel, c, deadline, portalDomainExport{
 		claim: claim, limitKey: -claim.GID, name: "usage-logs-" + portalHKDomain,
-		sources: func() []*portalLogSource { return []*portalLogSource{m.portalHKSource(claim, members)} },
+		sources: func() []*portalLogSource {
+			return []*portalLogSource{m.portalHKSource(claim, members, logPageCursor{})}
+		},
 		unchanged: func(ctx context.Context) (bool, error) {
 			after, err := m.loadPortalHKAuthorization(ctx, claim.GID)
 			return before.equal(after), err
@@ -267,8 +275,8 @@ func (m *Monitor) portalHKExport(c *gin.Context) {
 	})
 }
 
-// portalHKSource reads a claim's records, newest first.
-func (m *Monitor) portalHKSource(claim portalExportClaim, members []HKTrackedUser) *portalLogSource {
+// portalHKSource reads a claim's records, newest first, after the given one.
+func (m *Monitor) portalHKSource(claim portalExportClaim, members []HKTrackedUser, pos logPageCursor) *portalLogSource {
 	f, any := portalHKFilter(claim, portalHKIDs(members))
 	f.MaxID = claim.StartCursor
 	src := &portalLogSource{domain: portalHKDomain, done: !any || claim.Total == 0}
@@ -278,6 +286,9 @@ func (m *Monitor) portalHKSource(claim portalExportClaim, members []HKTrackedUse
 		users, tokens map[int64]string
 		after         *siteusage.LogCursor
 	)
+	if pos.HasBefore {
+		after = &siteusage.LogCursor{CreatedAt: pos.BeforeCreatedAt, ID: pos.BeforeID}
+	}
 	src.close = func() {
 		if db != nil {
 			_ = db.Close()
@@ -302,7 +313,7 @@ func (m *Monitor) portalHKSource(claim portalExportClaim, members []HKTrackedUse
 			if row.UseTime == nil {
 				record[6] = ""
 			}
-			out = append(out, portalLogRecord{at: r.CreatedAt, fields: record})
+			out = append(out, portalLogRecord{at: r.CreatedAt, pos: logCursorAfterRow(row.LogRow, pos), fields: record})
 			after = &siteusage.LogCursor{CreatedAt: r.CreatedAt, ID: r.ID}
 		}
 		return out, more, nil

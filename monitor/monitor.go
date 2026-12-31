@@ -197,6 +197,7 @@ type Monitor struct {
 	portalGCOnce              sync.Once
 	portalBillMu              sync.Mutex
 	portalBillService         *portalBillTasks
+	exports                   portalExports
 	shutdown                  chan struct{}
 	processStartedAt          atomic.Int64
 	shuttingDown              atomic.Bool
@@ -919,6 +920,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	}
 	// 香港站用量只读 S3 归档、写独立 SQLite；未配置时不启动。
 	m.startHKUsageImport(ctx)
+	m.startExportCenter(ctx)
 	m.startSourceSupervisor(ctx)
 }
 
@@ -1106,6 +1108,13 @@ func (m *Monitor) Close() {
 		m.cancelTokenMeterLocal()
 		if !waitGroupUntil(&m.tokenMeterLifecycle.wg, deadline) {
 			slog.Error("Token 计量任务未按时退出，保留数据库连接等待进程退出")
+			return
+		}
+		exportStopCtx, exportStopCancel := closeStageContext(deadline, 5*time.Second)
+		exportStopped := m.stopExportCenter(exportStopCtx)
+		exportStopCancel()
+		if !exportStopped {
+			slog.Error("导出中心未按时退出，保留数据库连接等待进程退出")
 			return
 		}
 		billStopCtx, billStopCancel := closeStageContext(deadline, 5*time.Second)

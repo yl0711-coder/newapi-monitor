@@ -201,6 +201,21 @@ jobs:
           mapfile -t packages < <(go list ./... | grep -Ev '/(monitor$|internal/monthlydraft$)')
           test "${#packages[@]}" -gt 0
           go test -race -timeout 20m "${packages[@]}"
+      # These tests skip without a database, so a skip here is a failure.
+      - name: Test the export center on PostgreSQL with race detector
+        run: |
+          set -o pipefail
+          docker run -d --name export-pg -e POSTGRES_PASSWORD=local-test -p 127.0.0.1:15432:5432 --tmpfs /var/lib/postgresql/data postgres:17-alpine
+          for _ in $(seq 60); do docker exec export-pg pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          docker exec export-pg createdb -h 127.0.0.1 -U postgres engine
+          docker exec export-pg createdb -h 127.0.0.1 -U postgres monitor
+          EXPORT_TEST_PG='postgres://postgres:local-test@127.0.0.1:15432/engine?sslmode=disable' \
+            go test -race -count=1 -timeout 10m -v ./internal/exportcenter | tee "$RUNNER_TEMP/export-center.log"
+          EXPORT_TEST_PG='postgres://postgres:local-test@127.0.0.1:15432/monitor?sslmode=disable' \
+            go test -race -count=1 -timeout 10m -v -run '^TestExportCenter' ./monitor | tee -a "$RUNNER_TEMP/export-center.log"
+          grep -q '^--- PASS: TestExportCenterEndToEnd' "$RUNNER_TEMP/export-center.log"
+          if grep '^--- SKIP' "$RUNNER_TEMP/export-center.log"; then exit 1; fi
+          docker rm -f export-pg
       - name: Check reachable Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
       - name: golangci-lint
@@ -245,6 +260,7 @@ jobs:
           touch internal/usagebill/ci-local-config.json
           touch internal/usagebill/exportjobs/ci-probe_test.go
           touch internal/usagebill/exportjobs/ci-local-config.json
+          touch internal/exportcenter/ci-probe.csv
           docker build -f .github/Dockerfile.context-check -t newapi-monitor-context-audit:${{ github.run_id }} .
           docker run --rm --entrypoint sh newapi-monitor-context-audit:${{ github.run_id }} -ec '
             test -e /context/go.mod &&
@@ -259,6 +275,7 @@ jobs:
             test -e /context/internal/observability/schema.go &&
             test -e /context/internal/observability/schema/observability.v1.schema.json &&
             test -e /context/internal/usagebill/exportjobs/jobs.go &&
+            test -e /context/internal/exportcenter/center.go &&
             test -e /context/cmd/financeportal/main.go &&
             test -e /context/cmd/referralstore/main.go &&
             test -e /context/internal/finance/referral/store/schema/019_automatic_earnings.sql &&
@@ -301,7 +318,8 @@ jobs:
             test ! -e /context/internal/usagebill/ci-probe_test.go &&
             test ! -e /context/internal/usagebill/ci-local-config.json &&
             test ! -e /context/internal/usagebill/exportjobs/ci-probe_test.go &&
-            test ! -e /context/internal/usagebill/exportjobs/ci-local-config.json
+            test ! -e /context/internal/usagebill/exportjobs/ci-local-config.json &&
+            test ! -e /context/internal/exportcenter/ci-probe.csv
           '
 
   # 保留全部竞态检测，标准见 docs/CI-规范.md。每个包按实测耗时
