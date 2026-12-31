@@ -111,7 +111,7 @@ test('customer details explain original usage and charge even when formula is un
   const html=render(row);
   assert.match(html,/输入 \/ 输出 Tokens（日志原值）/);
   assert.match(html,/100 \/ 0/);assert.match(html,/记录费用（美元）/);assert.match(html,/\$0\.123456/);
-  assert.match(html,/完整公式暂未支持/);
+  assert.doesNotMatch(html,/完整公式暂未支持|费用说明/);
   const partial=render({...row,source_facts:{prompt_present:false,completion_present:true,quota_present:false}});
   assert.match(partial,/— \/ 0/);assert.doesNotMatch(partial,/\$0\.123456/);
   const error=render({...row,type:5,detail:'request failed'});
@@ -123,7 +123,7 @@ test('customer details explain original usage and charge even when formula is un
 test('amounts follow rc26 displayable types, without treating refunds as consumption',()=>{
   const page=readFileSync(new URL('../../monitor/portal.html',import.meta.url),'utf8');
   const table={innerHTML:''};
-  const ctx=vm.createContext({$:()=>table,hideLogRawTip(){},mergeLogFilterOptions(){},fmtLogTime:()=>'',typeTag:String,timeCell:()=>'',logInputCell:()=>'',logTokenNumber:String,DASH:'—'});
+  const ctx=vm.createContext({$:()=>table,hideLogRawTip(){},mergeLogFilterOptions(){},fmtLogTime:()=>'',typeTag:String,timeCell:()=>'',logInputCell:()=>'',logTokenNumber:String,DASH:'—',merged:()=>false,logCols:()=>11});
   vm.runInContext(page.match(/^const esc=.*$/m)[0],ctx);
   for(const name of ['logCostUSD','logRecordedToken','logRecordedCost','renderLogRows'])vm.runInContext(page.match(new RegExp(`^function ${name}\\([^]*?^}`,'m'))[0],ctx);
   for(const type of [0,1,2,3,4,5,6,7]){
@@ -191,8 +191,8 @@ test('new evidence suppresses unsafe legacy formula and preserves exact numeric 
 test('all new customer text is escaped and other log types do not show consumption evidence',()=>{
   const details={notice:'<img src=x onerror=alert(1)>',items:[{label:'<script>x</script>',value:'<svg onload=x>',state:'valid'}]};
   const html=render({type:2,usage_details:details});
-  assert.doesNotMatch(html,/<img|<svg|<script/); assert.match(html,/&lt;img/); assert.match(html,/&lt;script/);
-  assert.doesNotMatch(render({type:6,usage_details:details}),/&lt;img/);
+  assert.doesNotMatch(html,/<svg|<script|img/); assert.match(html,/&lt;svg/); assert.match(html,/&lt;script/);
+  assert.doesNotMatch(render({type:6,usage_details:details}),/&lt;svg/);
 });
 
 test('verified formula and status display together, unverified formula stays hidden',()=>{
@@ -202,7 +202,7 @@ test('verified formula and status display together, unverified formula stays hid
   row.usage_details.legacy_formula_unsafe=true;
   row.usage_details.billing={state:'mismatch',message:'实际扣费未改动'};
   const mismatch=render(row);
-  assert.doesNotMatch(mismatch,/checked formula/); assert.match(mismatch,/实际扣费未改动/);
+  assert.doesNotMatch(mismatch,/checked formula|实际扣费未改动/);
 });
 
 test('verified USD explanation is readable by default while technical arithmetic stays collapsed',()=>{
@@ -228,7 +228,7 @@ test('tier prices remain qualified as base prices, never display the old zero-ra
   const row={type:2,billing_process:'输入 × 0 = $0',usage_details:{legacy_formula_unsafe:true,billing:{state:'unsupported',message:'尚未完成完整费用复核；实际扣费未改动'},items:[{label:'阶梯档位（按日志匹配）',value:'第 1 档',state:'valid'},{label:'阶梯缓存读取基础单价（$/百万 Tokens，未乘分组倍率）',value:'0.2',state:'valid'}]}};
   const html=render(row);
   assert.match(html,/第 1 档/); assert.match(html,/未乘分组倍率/); assert.match(html,/0\.2/);
-  assert.match(html,/尚未完成完整费用复核/); assert.doesNotMatch(html,/输入 × 0 = \$0/);
+  assert.doesNotMatch(html,/尚未完成完整费用复核|输入 × 0 = \$0/);
 });
 
 test('verified tier formula displays the recorded cache normalization and original charge',()=>{
@@ -276,5 +276,5 @@ test('legacy cache formula shows its accounting basis, while ambiguous history k
   assert.match(html,/普通输入 40/);assert.match(html,/\$0\.000264/);assert.equal(JSON.stringify(row),before);
   row.usage_details={legacy_formula_unsafe:true,billing:{state:'unsupported',message:'缓存分项超过输入总量，旧新版本处理不同；费用仍以实际扣费为准'},items:[]};
   const ambiguous=render(row);
-  assert.match(ambiguous,/旧新版本处理不同/);assert.doesNotMatch(ambiguous,/普通输入 40/);
+  assert.match(ambiguous,/\$0\.000264/);assert.doesNotMatch(ambiguous,/旧新版本处理不同|普通输入 40/);
 });

@@ -34,8 +34,10 @@ type FollowUpMember struct {
 	Reasons      []string `json:"reasons"`
 	Actions      []string `json:"actions"`
 	Urgency      int      `json:"urgency"`
-	Level        string   `json:"level"`          // 分级:urgent=紧急(30天内有消费的客户出状况) / info=长期沉默(30天全无消费)
-	LastFollowUp int64    `json:"last_follow_up"` // 该用户上次跟进时间
+	Level        string   `json:"level"`            // 分级:urgent=紧急(30天内有消费的客户出状况) / info=长期沉默(30天全无消费)
+	LastFollowUp int64    `json:"last_follow_up"`   // 该用户上次跟进时间
+	Site         string   `json:"site"`             // main / hk；hk 只用于主站名单里没有同名用户的香港站用户
+	HKSpend30USD float64  `json:"hk_spend_30d_usd"` // 30 天消费中来自香港站的部分
 }
 
 // FollowUpCompany 按公司(分组)归拢:含公司级提示 + 需跟进成员。
@@ -55,6 +57,7 @@ type followUpComputation struct {
 	Available     bool
 	RangePartial  bool
 	Message       string
+	HKNote        string // 香港站数据不全时的说明；判断仍然给出
 	RequestedFrom string
 	RequestedTo   string
 	CoverageFrom  string
@@ -184,7 +187,9 @@ func (m *Monitor) computeFollowUpsWithCoverage(ctx context.Context, nowUnix int6
 		}
 		return result, nil
 	}
-	items, err := m.computeFollowUpsCompleteWindow(ctx, nowUnix)
+	hk := m.readHKFollowUp(ctx, fromTs, toTs)
+	result.HKNote = hk.note
+	items, err := m.computeFollowUpsCompleteWindow(ctx, nowUnix, hk)
 	if err != nil {
 		return result, err
 	}
@@ -202,7 +207,7 @@ func (m *Monitor) computeFollowUps(ctx context.Context, nowUnix int64) ([]Follow
 
 // computeFollowUpsCompleteWindow 逐用户判是否需跟进(判定逻辑在 classifyMember),
 // 再按公司归拢。调用方已保证 facts 服务版覆盖完整 30 天。
-func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix int64) ([]FollowUpCompany, error) {
+func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix int64, hk hkFollowUp) ([]FollowUpCompany, error) {
 	tracked, err := m.listTrackedForUsageRead(ctx)
 	if err != nil {
 		return nil, err
@@ -215,7 +220,7 @@ func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix in
 	for _, g := range groups {
 		groupByID[g.ID] = g
 	}
-	if len(tracked) == 0 && len(groups) == 0 {
+	if len(tracked) == 0 && len(groups) == 0 && len(hk.users) == 0 {
 		return []FollowUpCompany{}, nil
 	}
 
@@ -231,29 +236,9 @@ func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix in
 	// “连续 30 天无消费”和两段 7 天趋势判定。
 	toTs := followUpDayStart(nowUnix + usageTZOffsetSec)
 	fromTs := toTs - int64(followUpWindowDays)*usageFactDaySeconds
-	eligibleFromByUser := make(map[int64]int, len(allIDs))
-	if m.usageFactsReadRequested() && len(allIDs) > 0 {
-		var published []UsageFactPublishedMember
-		if err := m.usageFactsStore().WithContext(ctx).
-			Select("user_id", "source_floor_hour").
-			Where("user_id IN ?", allIDs).
-			Find(&published).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range published {
-			if row.SourceFloorHour <= 0 {
-				continue
-			}
-			// Only a complete CST day can participate in a daily inactivity
-			// rule. If observability starts mid-day, that partial day is not
-			// evidence that the member was inactive for the whole day.
-			firstCompleteDay := usageFactDayStart(row.SourceFloorHour)
-			if row.SourceFloorHour > firstCompleteDay {
-				firstCompleteDay += usageFactDaySeconds
-			}
-			idx := int((firstCompleteDay - fromTs) / usageFactDaySeconds)
-			eligibleFromByUser[row.UserID] = max(0, min(idx, followUpWindowDays))
-		}
+	eligibleFromByUser, err := m.followUpEligibleFrom(ctx, allIDs, fromTs)
+	if err != nil {
+		return nil, err
 	}
 	mx := &UsageMatrix{}
 	if len(allIDs) > 0 {
@@ -317,29 +302,38 @@ func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix in
 	}
 
 	// 逐用户判定(具体规则在 classifyMember)
+	mainNames := make(map[string]bool, len(tracked))
 	for _, u := range tracked {
+		mainNames[u.Username] = true
 		var balance *float64
 		if b, ok := balances[u.UserID]; ok {
 			bv := float64(b) / quotaPerUSD
 			balance = &bv
 		}
-		mem, need := classifyMember(u, spendByUserDay[u.UserID], balance, lastFollow[u.UserID], dateOfIdx,
-			eligibleFromByUser[u.UserID], st)
+		days, hkSpend, eligibleFrom := hk.merge(u.Username, spendByUserDay[u.UserID], eligibleFromByUser[u.UserID])
+		mem, need := classifyMember(u, days, balance, lastFollow[u.UserID], dateOfIdx, eligibleFrom, st)
 		if !need {
 			continue
 		}
+		mem.Site, mem.HKSpend30USD = "main", hkSpend
 		b := getBucket(u.GroupID)
 		b.members = append(b.members, mem)
 		b.comp.Spend30USD += mem.Spend30USD
 	}
+	// 只在香港站的客户同样要判断；香港站余额未采集，跟进记录按主站编号保存，都不取用。
+	for _, x := range hk.onlyMembers(mainNames, dateOfIdx, fromTs, st) {
+		b := getBucket(x.groupID)
+		b.members = append(b.members, x.FollowUpMember)
+		b.comp.Spend30USD += x.Spend30USD
+	}
 
 	// 公司级信号:空分组。
-	for _, g := range groups {
-		var count int64
-		m.storeDB.Model(&TrackedUser{}).Where("group_id = ?", g.ID).Count(&count)
-		if count == 0 {
-			getBucket(g.ID).comp.CompanyReasons = append(getBucket(g.ID).comp.CompanyReasons, "分组内没有用户(把该公司的用户加进来)")
-		}
+	empty, err := m.companiesWithoutMembers(groups)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range empty {
+		getBucket(id).comp.CompanyReasons = append(getBucket(id).comp.CompanyReasons, "分组内没有用户(把该公司的用户加进来)")
 	}
 
 	var out []FollowUpCompany
@@ -356,6 +350,36 @@ func (m *Monitor) computeFollowUpsCompleteWindow(ctx context.Context, nowUnix in
 		out = append(out, *b.comp)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Urgency > out[j].Urgency })
+	return out, nil
+}
+
+// followUpEligibleFrom is each member's first complete day with published facts.
+func (m *Monitor) followUpEligibleFrom(ctx context.Context, ids []int64, fromTs int64) (map[int64]int, error) {
+	out := make(map[int64]int, len(ids))
+	if !m.usageFactsReadRequested() || len(ids) == 0 {
+		return out, nil
+	}
+	var published []UsageFactPublishedMember
+	if err := m.usageFactsStore().WithContext(ctx).
+		Select("user_id", "source_floor_hour").
+		Where("user_id IN ?", ids).
+		Find(&published).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range published {
+		if row.SourceFloorHour <= 0 {
+			continue
+		}
+		// Only a complete CST day can participate in a daily inactivity
+		// rule. If observability starts mid-day, that partial day is not
+		// evidence that the member was inactive for the whole day.
+		firstCompleteDay := usageFactDayStart(row.SourceFloorHour)
+		if row.SourceFloorHour > firstCompleteDay {
+			firstCompleteDay += usageFactDaySeconds
+		}
+		idx := int((firstCompleteDay - fromTs) / usageFactDaySeconds)
+		out[row.UserID] = max(0, min(idx, followUpWindowDays))
+	}
 	return out, nil
 }
 
@@ -404,6 +428,9 @@ func followUpResponse(result followUpComputation) gin.H {
 	}
 	if result.Message != "" {
 		resp["message"] = result.Message
+	}
+	if result.HKNote != "" {
+		resp["hk_note"] = result.HKNote
 	}
 	return resp
 }

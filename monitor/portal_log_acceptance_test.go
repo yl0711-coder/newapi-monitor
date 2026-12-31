@@ -62,7 +62,7 @@ func TestPortalUsageMixedLogExportAcceptance(t *testing.T) {
 			t.Fatalf("tokens changed: %d", r.ID)
 		}
 		if f.typ == 2 {
-			if r.CostUSD != float64(f.quota)/quotaPerUSD || r.UsageDetails == nil || r.UsageDetails.Billing.State != f.state {
+			if r.CostUSD != float64(f.quota)/quotaPerUSD || r.UsageDetails == nil || (r.UsageDetails.Billing != nil) != (f.state == "matched") || r.UsageDetails.Notice != "" {
 				t.Fatalf("wrong original cost or evidence state: %+v", r)
 			}
 			if f.state != "matched" && r.BillingProcess != "" {

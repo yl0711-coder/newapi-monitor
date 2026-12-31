@@ -137,7 +137,7 @@ func TestHKImportLoopBacksOffAndStops(t *testing.T) {
 	calls := 0
 	done := make(chan struct{})
 	go func() {
-		hkImportLoop(ctx, time.Hour, func(context.Context) error {
+		hkImportLoop(ctx, time.Hour, nil, func(context.Context) error {
 			calls++
 			cancel()
 			return errors.New("fail")

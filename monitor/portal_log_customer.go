@@ -15,7 +15,39 @@ func portalCustomerLogRow(r LogRow) LogRow {
 	if r.SourceFieldNotice != "" {
 		r.SourceFieldNotice = "IP 字段暂未取得，不影响原始用量和费用。"
 	}
+	// Why no formula could be shown is for Monitor's own log page. To a customer
+	// it reads as doubt about a charge that is recorded and unchanged.
+	if d := r.UsageDetails; d != nil {
+		shown := *d
+		shown.Notice = ""
+		if shown.Billing != nil && shown.Billing.State != "matched" {
+			shown.Billing = nil
+		}
+		shown.Items = portalReadableItems(d.Items)
+		for _, cache := range []*portalCacheDisplay{&shown.CacheRead, &shown.CacheWrite} {
+			if cache.State == portalEvidenceInvalid {
+				*cache = portalCacheDisplay{State: portalEvidenceMissing}
+			}
+		}
+		r.UsageDetails = &shown
+	}
+	r.RequestDetails = portalReadableItems(r.RequestDetails)
 	return r
+}
+
+// portalReadableItems leaves out fields the source did not record, or recorded
+// in a broken form.
+func portalReadableItems(items []portalLogDetailItem) []portalLogDetailItem {
+	if items == nil {
+		return nil
+	}
+	out := make([]portalLogDetailItem, 0, len(items))
+	for _, item := range items {
+		if item.State == portalEvidenceValid {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // Replace the permissive legacy subscription display with strict presence

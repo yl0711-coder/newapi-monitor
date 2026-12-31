@@ -15,14 +15,14 @@ function fixture({token=false,month='09'}={}){
     syncOvBar:no,restoreLastLoadedRange:no,renderStat:no,renderMatrix:no,renderTrend:no,renderMemberBar:no,
     renderBreakdownUnavailable:no,loadBreakdown:no,fillMemberSelect:no,loadLogs:no,resizeLogDetails:no,loadMonthlyList:no,
     renderDim:no,getCh:()=>null,renderModelPie:no,emptyChart:no,renderTokens:no,drawDailyChart:no,
-    fmtCost:n=>String(n),fmtNum:n=>String(n),fmtCompact:n=>String(n),esc:n=>String(n),
+    DOMAINS:[],domain:'',domainParam:()=>'',domainQuery:()=>'',merged:()=>false,fmtCost:n=>String(n),fmtNum:n=>String(n),fmtCompact:n=>String(n),esc:n=>String(n),
   });
   vm.runInContext(`let overviewSeq=0,overviewAbort=null,detailSeq=0,detailAbort=null,breakdownSeq=0,breakdownAbort=null;
     let logAbort=null,logSeq=0,logLoading=false;
     let range='custom',customFrom='2026-${month}-01',customTo='2026-${month}-30',lastLoadedRange={},ov={users:[]},mxPage=1;
     let detailUid=43,detailTok=${token?'{tid:9,name:"token"}':'null'},detailRangeKey='2026-08-01|2026-08-30',dModelPieCh=null;
     let view='logs',logsLoaded=true,logDirty=false,monthlyAbort=null,monthlyDownloadAbort=null,monthlySequence=0,monthlyListCursor='';`,ctx);
-  for(const name of ['cancelPortalDependentLoads','portalDetailRangeKey','hideStalePortalDetail','loadDetail','loadTokenDetail','load','showView','backToList']){
+  for(const name of ['readOverview','readMember','cancelPortalDependentLoads','portalDetailRangeKey','hideStalePortalDetail','loadDetail','loadTokenDetail','load','showView','backToList']){
     vm.runInContext(html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`,'m'))[0],ctx);
   }
   const tick=()=>new Promise(resolve=>setImmediate(resolve));

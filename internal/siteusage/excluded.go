@@ -93,6 +93,10 @@ func (s *SQLiteStore) changeExclusion(ctx context.Context, k Key, change func(*s
 		if err := writeMinute(ctx, tx, k.Site, start, delta); err != nil {
 			return false, err
 		}
+		// A counted record needs its price ratio, an excluded one does not.
+		if err := reopenHour(ctx, tx, k.Site, start); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }

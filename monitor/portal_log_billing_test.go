@@ -50,11 +50,11 @@ func TestPortalBillingExactPlainAndPerCall(t *testing.T) {
 				t.Fatal("modified charge")
 			}
 			populatePortalLogEvidence(&r, tc.raw)
-			if r.UsageDetails.Billing.State != got.State || r.BillingProcess != got.Formula || portalCSVRecord(r)[portalCSVBillingColumn] != portalCSVReadableBilling(r) {
+			if r.UsageDetails.Billing.State != got.State || r.BillingProcess != got.Formula || portalCSVRecord(r)[portalCSVBillingColumn] != portalCSVReadableBilling(portalCustomerLogRow(r)) {
 				t.Fatal("API/export formula differs")
 			}
-			if got.State != "matched" && !strings.Contains(portalCSVRecord(r)[portalCSVBillingColumn], got.Message) {
-				t.Fatal("CSV missing verification status")
+			if got.State != "matched" && strings.Contains(strings.Join(portalCSVRecord(r), "\n"), got.Message) {
+				t.Fatal("customers must not see why a charge has no formula")
 			}
 		})
 	}

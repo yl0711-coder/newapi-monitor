@@ -7,7 +7,7 @@ const cm={
   costLedger:new Map(),costLedgerSeq:new Map(),costLedgerOpen:new Set(),
   navigationCostLedgerDomain:'',navigationCostSourceRef:'',
   pricingOps:new Map(),
-  filters:{search:'',domain:'',group:'',status:''},
+  filters:{search:'',domain:'',group:'',status:'',site:''},
   expandedDomains:new Set(),collapsedGroups:new Set(),
   financeMode:'',financeDomain:null,financeGroups:[],financeChannels:[],financeChannel:null,upstreamDomain:null,upstreamConfig:null,upstreamFunds:null,
   removedAICodeWithKeyIDs:new Set()
@@ -20,6 +20,10 @@ let upstreamRecoveryStatusSeq=0,upstreamRecoveryStatusAbort=null,upstreamRecover
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const zero=()=>({requests:0,tokens:0,cost_usd:0});
+// 香港站渠道单独放在 hk_channels：两站渠道编号会重复，用量和消费也从不相加。
+const hkOn=()=>!!cm.report?.hk;
+const siteTag=site=>`<span class="site-tag${site==='hk'?' hk':''}">${site==='hk'?'香港站':'主站'}</span>`;
+const domainSites=domain=>{const d=reportDomain(domain?.key)||domain||{};return {main:(d.vendors||[]).some(v=>(v.channels||[]).length),hk:(d.hk_channels||[]).length>0}};
 const add=(a,b)=>{a.requests+=(+b?.requests||0);a.tokens+=(+b?.tokens||0);a.cost_usd+=(+b?.cost_usd||0);return a};
 const nfmt=n=>(+n||0).toLocaleString('zh-CN');
 const compact=n=>{n=+n||0;const a=Math.abs(n);for(const [d,u] of [[1e12,'T'],[1e9,'B'],[1e6,'M'],[1e3,'k']])if(a>=d)return (n/d>=100?(n/d).toFixed(0):(n/d).toFixed(1)).replace(/\.0$/,'')+u;return nfmt(n)};
@@ -75,11 +79,12 @@ function applyNavigationContext(){
   else if(+c.days>0&&(cm.days!==+c.days||cm.hours)){cm.days=+c.days;cm.hours=0;cm.custom=null;cm.preset='';changed=true}
   const search=c.channel?String(c.channel):(c.domain||'');
   if(cm.filters.search!==search){cm.filters.search=search;changed=true}
-  for(const [key,value] of Object.entries({domain:'',group:c.group||'',status:''}))if(cm.filters[key]!==value){cm.filters[key]=value;changed=true}
+  for(const [key,value] of Object.entries({domain:'',group:c.group||'',status:'',site:''}))if(cm.filters[key]!==value){cm.filters[key]=value;changed=true}
   const ledgerDomain=String(c.cost_ledger)==='1'?String(c.domain||'').trim().toLowerCase():'';
   if(cm.navigationCostLedgerDomain!==ledgerDomain){cm.navigationCostLedgerDomain=ledgerDomain;changed=true}
   if(!ledgerDomain)cm.navigationCostSourceRef='';
   if($('cmSearch'))$('cmSearch').value=search;
+  if($('cmSite'))$('cmSite').value='';
   syncRange();return changed;
 }
 
@@ -103,15 +108,15 @@ function init(){
     if(!from||!to||from>to){showError('请选择有效的开始和结束日期。');return}
     cm.hours=0;cm.custom={from,to};cm.preset='custom';syncRange();loadReport();
   });
-  ['cmDomain','cmGroup','cmStatus'].forEach(id=>$(id)?.addEventListener('change',()=>{
-    const key={cmDomain:'domain',cmGroup:'group',cmStatus:'status'}[id];
+  ['cmDomain','cmGroup','cmStatus','cmSite'].forEach(id=>$(id)?.addEventListener('change',()=>{
+    const key={cmDomain:'domain',cmGroup:'group',cmStatus:'status',cmSite:'site'}[id];
     cm.filters[key]=$(id).value;render();
   }));
   $('cmSearch')?.addEventListener('input',()=>{cm.filters.search=$('cmSearch').value.trim().toLowerCase();render()});
   $('cmReset')?.addEventListener('click',()=>{
-    cm.filters={search:'',domain:'',group:'',status:''};
+    cm.filters={search:'',domain:'',group:'',status:'',site:''};
     if($('cmSearch'))$('cmSearch').value='';
-    ['cmDomain','cmGroup','cmStatus'].forEach(id=>{if($(id))$(id).value=''});
+    ['cmDomain','cmGroup','cmStatus','cmSite'].forEach(id=>{if($(id))$(id).value=''});
     render();
   });
   $('cmRefresh')?.addEventListener('click',()=>loadReport());
@@ -306,6 +311,7 @@ function statusMatches(ch){
   const status=cm.filters.status;
   if(!status)return true;
   if(status==='historical')return !ch.current;
+  if(+ch.status===-1)return false;
   if(status==='enabled')return ch.current&&+ch.status===1;
   return ch.current&&+ch.status!==1;
 }
@@ -318,7 +324,7 @@ function inactiveUnconfiguredDomain(domain){
   // A mergeable hostname (domain.configured) is not account/rate configuration.
   // Judge against the original domain, not a filtered subset of its channels.
   const configured=domain.upstream?.configured||domain.finance?.configured||(+domain.rate_config?.configured_channels||0)>0;
-  const active=(domain.vendors||[]).some(v=>(v.channels||[]).some(ch=>ch.current&&+ch.status===1));
+  const active=[...(domain.vendors||[]).flatMap(v=>v.channels||[]),...(domain.hk_channels||[])].some(ch=>ch.current&&+ch.status===1);
   return !configured&&!active;
 }
 function domainSortRank(domain){
@@ -338,29 +344,35 @@ function usageMetric(value,formatter){
   if(+value===0&&!channelUsageComplete()&&!(coverage.effective_hours||coverage.completed_hours))return '—';
   return formatter(value);
 }
+function matchedChannel(source,q,domainHit){
+  if(!statusMatches(source))return null;
+  if(q&&!domainHit&&!source.name.toLowerCase().includes(q)&&!(source.host||'').toLowerCase().includes(q)&&String(source.id)!==q&&!('#'+source.id).includes(q))return null;
+  let groups=[...(source.groups||[])],usage={...source.usage};
+  if(cm.filters.group){
+    const found=groups.find(g=>g.name===cm.filters.group);
+    if(!found&&!(source.configured_groups||[]).includes(cm.filters.group))return null;
+    groups=found?[found]:[];usage=found?{...found.usage}:zero();
+  }
+  return {...source,usage,groups};
+}
 function filteredDomains(){
-  const q=cm.filters.search;
+  const q=cm.filters.search,site=hkOn()?cm.filters.site:'';
   const out=[];
   for(const sourceDomain of cm.report?.domains||[]){
     if(cm.filters.domain&&sourceDomain.domain!==cm.filters.domain)continue;
     const domainHit=q&&sourceDomain.domain.toLowerCase().includes(q);
-    const domain={...sourceDomain,sortRank:domainSortRank(sourceDomain),usage:zero(),groups:[],vendors:[]};
+    const domain={...sourceDomain,sortRank:domainSortRank(sourceDomain),usage:zero(),usageHK:zero(),groups:[],vendors:[],hk_channels:[]};
     const domainGroups=new Map();
-    for(const sourceVendor of sourceDomain.vendors||[]){
+    for(const channel of site==='main'?[]:sourceDomain.hk_channels||[]){
+      const kept=matchedChannel(channel,q,domainHit);
+      if(kept){domain.hk_channels.push(kept);add(domain.usageHK,kept.usage)}
+    }
+    for(const sourceVendor of site==='hk'?[]:sourceDomain.vendors||[]){
       const vendor={...sourceVendor,usage:zero(),channels:[]};
       for(const sourceChannel of sourceVendor.channels||[]){
-        if(!statusMatches(sourceChannel))continue;
-        const channelHit=!q||domainHit||sourceChannel.name.toLowerCase().includes(q)||(sourceChannel.host||'').toLowerCase().includes(q)||String(sourceChannel.id)===q||('#'+sourceChannel.id).includes(q);
-        if(!channelHit)continue;
-        let groups=[...(sourceChannel.groups||[])];
-        let usage={...sourceChannel.usage};
-        if(cm.filters.group){
-          const found=groups.find(g=>g.name===cm.filters.group);
-          const configured=(sourceChannel.configured_groups||[]).includes(cm.filters.group);
-          if(!found&&!configured)continue;
-          groups=found?[found]:[];usage=found?{...found.usage}:zero();
-        }
-        const channel={...sourceChannel,usage,groups};
+        const channel=matchedChannel(sourceChannel,q,domainHit);
+        if(!channel)continue;
+        const {usage,groups}=channel;
         vendor.channels.push(channel);add(vendor.usage,usage);add(domain.usage,usage);
         for(const group of groups){
           const current=domainGroups.get(group.name)||zero();add(current,group.usage);domainGroups.set(group.name,current);
@@ -368,7 +380,7 @@ function filteredDomains(){
       }
       if(vendor.channels.length){sortByMetric(vendor.channels,'name');domain.vendors.push(vendor)}
     }
-    if(domain.vendors.length){
+    if(domain.vendors.length||domain.hk_channels.length){
       sortByMetric(domain.vendors,'name');
       domain.groups=[...domainGroups.entries()].map(([name,usage])=>({name,usage}));sortByMetric(domain.groups,'name');
       out.push(domain);
@@ -376,11 +388,14 @@ function filteredDomains(){
   }
   // Stable partition after the selected ordering: unused/unconfigured upstreams
   // stay visible and searchable, but cannot displace usable ones at the top.
-  return sortByMetric(out,'domain').sort((a,b)=>Number(a.sortRank)-Number(b.sortRank));
+  if(site==='hk'&&cm.sort!=='name')out.sort((a,b)=>metric(b.usageHK)-metric(a.usageHK)||compareNames(a.domain,b.domain));
+  else sortByMetric(out,'domain');
+  return out.sort((a,b)=>Number(a.sortRank)-Number(b.sortRank));
 }
 
 function statusLabel(ch){
   if(!ch.current)return'<span class="cm-status historical">历史记录</span>';
+  if(+ch.status===-1)return'<span class="cm-status historical">状态未同步</span>';
   if(+ch.status===1)return'<span class="cm-status enabled">启用</span>';
   if(+ch.status===3)return'<span class="cm-status disabled">自动禁用</span>';
   return'<span class="cm-status disabled">停用</span>';
@@ -448,12 +463,54 @@ function groupSection(domain,group,index,domainTotal){
   const activity=`本期 ${nfmt(active)} 个渠道有请求`;
   return `<section class="cm-group-section${open?' open':''}">
     <header class="cm-group-head" role="button" tabindex="0" aria-expanded="${open}" data-cm-group-toggle="${esc(key)}">
-      <div class="cm-group-title"><b>${esc(group.name)}</b><span>网站分组倍率 ${formatMultiplier(f.site_multiplier)}</span><small>${group.channels.length} 个候选渠道 · ${nfmt(models)} 个配置模型 · ${activity}</small></div>
+      <div class="cm-group-title"><b>${hkOn()&&domainSites(domain).hk?siteTag('main'):''}${esc(group.name)}</b><span>网站分组倍率 ${formatMultiplier(f.site_multiplier)}</span><small>${group.channels.length} 个候选渠道 · ${nfmt(models)} 个配置模型 · ${activity}</small></div>
 	  <div class="cm-group-metrics"><span><small>请求数</small><b>${usageMetric(group.usage.requests,nfmt)}</b></span><span><small>Tokens</small><b>${usageMetric(group.usage.tokens,compact)}</b></span><span><small>用户侧消费</small><b>${usageMetric(group.usage.cost_usd,usd)}</b></span><span><small>域名消费占比</small><b>${metric(domainTotal)>0?share.toFixed(1)+'%':'—'}</b></span></div>
       <i class="cm-group-chevron">${open?'−':'+'}</i>
     </header>
     ${open?`<div class="cm-group-body"><div class="cm-group-channel-head"><span>渠道 ID / 渠道名</span><span>上游折算倍率</span><span>倍率差</span><span>关联模型</span><span>状态</span><span>稳定性</span><span>请求数</span><span>Tokens</span><span>用户侧消费</span></div>${channelGroupRows(domain,group)}</div>`:''}
   </section>`;
+}
+// 香港站没有同步倍率、模型和稳定性，这些列留空，不当作 0。
+function hkGroupSections(domain){
+  const groups=new Map();
+  for(const channel of domain.hk_channels||[]){
+    const own=(channel.groups||[]).length?channel.groups:[{name:'',usage:zero()}];
+    for(const g of own){
+      const group=groups.get(g.name)||{name:g.name,usage:zero(),rows:[]};
+      add(group.usage,g.usage);group.rows.push({channel,usage:g.usage});groups.set(g.name,group);
+    }
+  }
+  return [...groups.values()].sort((a,b)=>(a.name==='')-(b.name==='')||metric(b.usage)-metric(a.usage)||compareNames(a.name,b.name)).map(group=>{
+    const key=`${domain.key}:hk:group:${group.name}`,open=!cm.collapsedGroups.has(key),total=metric(domain.usageHK);
+    const rows=[...group.rows].sort((a,b)=>metric(b.usage)-metric(a.usage)||a.channel.id-b.channel.id).map(({channel,usage})=>`<div class="cm-group-channel-row">
+      <div class="cm-channel-name"><b>${siteTag('hk')}#${channel.id} ${esc(channel.name)}</b>${channel.host?`<small>${esc(channel.host)}</small>`:''}</div>
+      <div class="cm-group-rate"><b>—</b></div><div class="cm-group-gap"><b>—</b></div><div class="cm-group-models"><b>—</b></div>
+      <div>${statusLabel(channel)}</div><div class="cm-group-stability"><b>—</b></div>
+      <span class="cm-number">${nfmt(usage.requests)}</span><span class="cm-number">${compact(usage.tokens)}</span><span class="cm-number">${usd(usage.cost_usd)}</span>
+    </div>`).join('');
+    return `<section class="cm-group-section${open?' open':''}">
+    <header class="cm-group-head" role="button" tabindex="0" aria-expanded="${open}" data-cm-group-toggle="${esc(key)}">
+      <div class="cm-group-title"><b>${siteTag('hk')}${group.name?esc(group.name):'本期没有用量的渠道'}</b><small>${group.rows.length} 个渠道</small></div>
+      <div class="cm-group-metrics"><span><small>请求数</small><b>${nfmt(group.usage.requests)}</b></span><span><small>Tokens</small><b>${compact(group.usage.tokens)}</b></span><span><small>用户侧消费</small><b>${usd(group.usage.cost_usd)}</b></span><span><small>占该上游香港站</small><b>${total>0?(metric(group.usage)/total*100).toFixed(1)+'%':'—'}</b></span></div>
+      <i class="cm-group-chevron">${open?'−':'+'}</i>
+    </header>
+    ${open?`<div class="cm-group-body"><div class="cm-group-channel-head"><span>渠道 ID / 渠道名</span><span>上游折算倍率</span><span>倍率差</span><span>关联模型</span><span>状态</span><span>稳定性</span><span>请求数</span><span>Tokens</span><span>用户侧消费</span></div>${rows}</div>`:''}
+  </section>`;
+  }).join('');
+}
+// 卡片上的用量：主站在上、香港站在下，各算各的。
+function siteMetric(domain,name,formatter){
+  const main=`<b>${usageMetric(domain.usage[name],formatter)}</b>`,hk=(domain.hk_channels||[]).length;
+  if(!hk)return main;
+  if(!domain.vendors.length)return `<b>${formatter(domain.usageHK[name])}</b><em class="cm-domain-metric-note neutral">香港站</em>`;
+  return `${main}<em class="cm-domain-metric-note neutral">香港站另计 ${formatter(domain.usageHK[name])}</em>`;
+}
+function siteTotal(main,hk,name,formatter,note){
+  const state=cm.report.hk;
+  if(!state)return `<b>${usageMetric(main[name],formatter)}</b><span>${note}</span>`;
+  const hkText=state.available?formatter(hk[name]):'—';
+  if(cm.filters.site==='hk')return `<b>${hkText}</b><span>仅香港站</span>`;
+  return `<b>${usageMetric(main[name],formatter)}</b><span>${cm.filters.site==='main'?'仅主站':`主站 · 香港站另计 ${hkText}`}</span>`;
 }
 function upstreamRunway(upstream){
   const assessment=upstream?.assessment||{},days=Number(assessment.estimated_runway_days);
@@ -472,8 +529,8 @@ function upstreamRunway(upstream){
   const hours=days<2?`（${(days*24).toFixed(1)} 小时）`:'';
   return {text:`预计可用 ${days.toFixed(1)} 天${hours}`,basis:byRecent?`按最近 24 小时消费速度 ${usd(recentRate)}/天估算（近 ${Number(assessment.lookback_days||0)} 日日均 ${usd(assessment.average_daily_cost_usd||0)}）`:`按近 ${Number(assessment.lookback_days||0)} 日原始账单日均 ${usd(assessment.average_daily_cost_usd||0)} 估算${assessment.partial_history?'（历史补齐中）':''}`,cls,title};
 }
-function upstreamSummary(upstream){
-  if(!upstream?.configured)return '<span class="pending">余额未配置</span>';
+function upstreamSummary(upstream,hk=false){
+  if(!upstream?.configured)return `<span class="pending">${hk?'余额未接入':'余额未配置'}</span>`;
   const balance=window.channelDataStatus.known(upstream.balance_usd)?`余额 ${usd(upstream.balance_usd)}`:'余额 —';
   const runway=upstreamRunway(upstream),estimate=` · ${esc(runway.text)}`;
   return `<span class="${runway.cls}" title="${esc(runway.title)}">${esc(upstream.provider_name||upstream.provider)}${upstream.enabled?'':' · 已停用'} · ${balance}${estimate}</span>`;
@@ -953,7 +1010,9 @@ function domainIssues(domain){
   const source=reportDomain(domain?.key)||domain;
   if(!source||source.retiring===true||source.manually_disabled||source.key==='special:unconfigured')return [];
   const issues=[],up=source.upstream||{},states=domainChannelStates(source);
+  const hkCurrent=(source.hk_channels||[]).filter(ch=>ch.current),hkAuto=hkCurrent.filter(ch=>+ch.status===3).length;
   if(states.auto)issues.push({level:'bad',label:`${states.auto} 个渠道自动禁用`});
+  if(hkAuto)issues.push({level:'bad',label:`香港站 ${hkAuto} 个渠道自动禁用`});
   if(up.configured){
     const a=up.assessment||{},days=Number(a.estimated_runway_days);
     if(a.available&&a.status==='critical')issues.push({level:'bad',label:'余额已用尽'});
@@ -967,7 +1026,8 @@ function domainIssues(domain){
       if(up.usage_sync_enabled!==false&&(usage==='error'||usage==='reconnect'))issues.push({level:'warn',label:usage==='error'?'消费同步失败':'消费同步需重新连接'});
       else if(up.usage_sync_enabled!==false&&usage==='stale')issues.push({level:'warn',label:'消费同步延迟'});
     }
-  }else if(states.enabled>0&&source.configured&&(+domain?.usage?.requests||0)>0)issues.push({level:'warn',label:'未配置上游账户'});
+  }else if(source.key!=='hk:unmatched'&&hkCurrent.some(ch=>+ch.status===1))issues.push({level:'warn',label:'余额未接入'});
+  else if(states.enabled>0&&source.configured&&(+domain?.usage?.requests||0)>0)issues.push({level:'warn',label:'未配置上游账户'});
   return issues;
 }
 function issueBadges(issues){
@@ -994,7 +1054,14 @@ function domainCard(domain,index,total,filtered,costBases=upstreamCostBases([dom
   const channelStateText=`${channels.length} 个实际渠道 · ${enabled} 个启用${autoDisabled?` · <span class="cm-auto-disabled">${autoDisabled} 个自动禁用</span>`:''}${manualDisabled?` · ${manualDisabled} 个手动停用`:''}`;
   const issues=domainIssues(domain);
   const groups=domainServiceGroups(domain);
-  const open=cm.expandedDomains.has(domain.key),share=metric(total)>0?metric(domain.usage)/metric(total)*100:0;
+  const sites=hkOn()?domainSites(domain):null,shared=!!sites&&sites.main&&sites.hk,hkCard=!domain.vendors.length&&domain.hk_channels?.length>0;
+  const ownUsage=hkCard?domain.usageHK:domain.usage;if(hkCard)total=total.hk||zero();
+  const siteTags=sites?`${sites.main?siteTag('main'):''}${sites.hk?siteTag('hk'):''}`:'';
+  const hkList=domain.hk_channels||[],hkEnabled=hkList.filter(ch=>ch.current&&+ch.status===1).length;
+  const stateText=!hkList.length?channelStateText:`${channels.length?`主站 ${channelStateText} · `:''}香港站 ${hkList.length} 个渠道${hkList.some(ch=>+ch.status===-1)?'':` · ${hkEnabled} 个启用`}`;
+  const hkGroupCount=new Set(hkList.flatMap(ch=>(ch.groups||[]).map(g=>g.name))).size;
+  const sharedNote=shared?'<em class="cm-domain-metric-note neutral">两站共用，含香港站消耗</em>':'';
+  const open=cm.expandedDomains.has(domain.key),share=metric(total)>0?metric(ownUsage)/metric(total)*100:0;
   const disabledBadge=domain.manually_disabled?'<span class="cm-upstream-disabled">已禁用</span>':'';
 	const retiringReasons=domain.retiring?retiringReasonText(domain):'';
 	const retiringBadge=domain.retiring?'<span class="cm-upstream-retiring" title="余额继续自然消耗；不再提醒充值，不改变渠道状态或路由">停止使用</span>'+(retiringReasons?`<span class="cm-upstream-retiring-reasons" title="停止使用原因：${esc(retiringReasons)}">${esc(retiringReasons)}</span>`:''):'';
@@ -1020,23 +1087,23 @@ function domainCard(domain,index,total,filtered,costBases=upstreamCostBases([dom
 	const internalNote=upstreamCostNote(upstreamUsage,costBases.cost);
   const upstreamSpendLabel=domain.upstream?.provider==='openox'?'账面用量（含订阅抵扣）':(billView.daily?'所涉自然日':upstreamUsage.granularity==='day'?'自然日':'区间')+(costBases.cost==='business'?'上游消费':'上游账单消费');
   const upstreamMetrics=domain.upstream?.configured||upstreamUsage.available?`
-    <span class="cm-domain-upstream-spend" title="${esc(['金额按上游账户（主域名）汇总，不拆分到筛选的渠道或分组',billRangeNote,internalNote].filter(Boolean).join('；'))}"><small>${upstreamSpendLabel}</small><b>${upstreamSpend}</b>${billSyncHint}${billRangeNote?`<em class="cm-domain-metric-note neutral">${esc(billRangeNote)}</em>`:''}</span>
+    <span class="cm-domain-upstream-spend" title="${esc(['金额按上游账户（主域名）汇总，不拆分到筛选的渠道或分组',billRangeNote,internalNote].filter(Boolean).join('；'))}"><small>${upstreamSpendLabel}</small><b>${upstreamSpend}</b>${sharedNote}${billSyncHint}${billRangeNote?`<em class="cm-domain-metric-note neutral">${esc(billRangeNote)}</em>`:''}</span>
     <span class="cm-domain-upstream-adjusted" title="${esc(['修正成本 = 账面消费 × 历史充值支付 ÷ 历史充值到账',ratioLabel,upstreamCostNote(upstreamUsage,costBases.adjusted,true),billRangeNote].filter(Boolean).join('；'))}"><small>上游修正成本</small><b>${adjustedSpend}</b>${billSyncHint}${adjustedCostCoverageNote(upstreamUsage,costBases.adjusted)?`<em class="cm-domain-metric-note neutral">${esc(adjustedCostCoverageNote(upstreamUsage,costBases.adjusted))}${billView.daily?' · 同左侧账单范围':''}</em>`:''}</span>
-    <span class="cm-domain-upstream-balance"><small>上游当前余额</small><b>${upstreamBalance}</b>${balanceHint}${domain.retiring?'<em class="cm-domain-metric-note retiring">不再充值 · 余量消耗中</em>':''}<em class="cm-domain-metric-note ${upstreamRunwayView.cls}" title="${esc(upstreamRunwayView.title)}">${esc(upstreamRunwayView.text)}</em>${upstreamRunwayView.basis?`<em class="cm-domain-metric-note neutral">${esc(upstreamRunwayView.basis)}</em>`:''}</span>`:'';
+    <span class="cm-domain-upstream-balance"><small>上游当前余额</small><b>${upstreamBalance}</b>${shared?'<em class="cm-domain-metric-note neutral">两站共用</em>':''}${balanceHint}${domain.retiring?'<em class="cm-domain-metric-note retiring">不再充值 · 余量消耗中</em>':''}<em class="cm-domain-metric-note ${upstreamRunwayView.cls}" title="${esc(upstreamRunwayView.title)}">${esc(upstreamRunwayView.text)}</em>${upstreamRunwayView.basis?`<em class="cm-domain-metric-note neutral">${esc(upstreamRunwayView.basis)}</em>`:''}</span>`:'';
   const financeButton=cm.report?.finance?.can_edit&&domain.configured?`<button type="button" class="cm-finance-open" data-cm-finance="${esc(domain.key)}">倍率配置</button>`:'';
   const upstreamButton=cm.report?.finance?.can_edit&&domain.configured?`<button type="button" class="cm-upstream-open" data-cm-upstream="${esc(domain.key)}">账户配置</button>`:'';
 	const retiringButton=cm.report?.finance?.can_edit&&domain.configured?`<button type="button" class="cm-retiring-toggle${domain.retiring?' active':''}" aria-pressed="${domain.retiring?'true':'false'}" data-cm-retiring="${esc(domain.key)}">${domain.retiring?'取消停止使用':'标记停止使用'}</button>`:'';
   return `<article class="cm-domain-card${open?' open':''}${domain.manually_disabled?' manually-disabled':''}${issues.some(i=>i.level==='bad')?' has-issue':''}" data-cm-card="${esc(domain.key)}"><div class="cm-domain-head" role="button" tabindex="0" data-cm-domain-toggle="${esc(domain.key)}">
     <span class="cm-rank">${String(index+1).padStart(2,'0')}</span>
-    <div class="cm-domain-identity"><span class="cm-domain-icon">${domain.configured?'◎':'—'}</span><div><b>${esc(domain.domain)}${disabledBadge}${retiringBadge}${issueBadges(issues)}</b><small>${channelStateText} · ${groups.length} 个服务分组</small><div class="cm-domain-config"><div class="cm-domain-finance"><span class="${domain.finance?.configured?'ready':'pending'}">${esc(financeLabel)}</span>${financeButton}</div><div class="cm-domain-upstream">${upstreamSummary(domain.upstream)}${upstreamButton}${retiringButton}</div></div></div></div>
-	<div class="cm-share"><div><b>${metric(total)>0?share.toFixed(1)+'%':'—'}</b><small>${(filtered?'筛选内':'全站')+esc(metricLabel())}</small></div><i><em style="width:${Math.max(share&&2,share)}%"></em></i></div>
-	<div class="cm-domain-metrics"><span class="cm-domain-requests"><small>渠道请求数</small><b>${usageMetric(domain.usage.requests,nfmt)}</b></span><span class="cm-domain-tokens"><small>Tokens</small><b>${usageMetric(domain.usage.tokens,compact)}</b></span><span class="cm-domain-user-spend" title="当前查询区间的用户消费金额"><small>用户侧消费</small><b>${usageMetric(domain.usage.cost_usd,usd)}</b></span>${upstreamMetrics}</div>
+    <div class="cm-domain-identity"><span class="cm-domain-icon">${domain.configured?'◎':'—'}</span><div><b>${siteTags}${esc(domain.domain)}${disabledBadge}${retiringBadge}${issueBadges(issues)}</b><small>${stateText} · ${groups.length+hkGroupCount} 个服务分组</small><div class="cm-domain-config">${domain.hk_only?'':`<div class="cm-domain-finance"><span class="${domain.finance?.configured?'ready':'pending'}">${esc(financeLabel)}</span>${financeButton}</div>`}<div class="cm-domain-upstream">${upstreamSummary(domain.upstream,!!sites?.hk)}${upstreamButton}${retiringButton}</div></div></div></div>
+	<div class="cm-share"><div><b>${metric(total)>0?share.toFixed(1)+'%':'—'}</b><small>${(hkCard?'香港站':filtered?'筛选内':hkOn()?'主站':'全站')+esc(metricLabel())}</small></div><i><em style="width:${Math.max(share&&2,share)}%"></em></i></div>
+	<div class="cm-domain-metrics"><span class="cm-domain-requests"><small>渠道请求数</small>${siteMetric(domain,'requests',nfmt)}</span><span class="cm-domain-tokens"><small>Tokens</small>${siteMetric(domain,'tokens',compact)}</span><span class="cm-domain-user-spend" title="当前查询区间的用户消费金额"><small>用户侧消费</small>${siteMetric(domain,'cost_usd',usd)}</span>${upstreamMetrics}</div>
     <span class="cm-chevron">${open?'−':'+'}</span>
-  </div>${open?`<div class="cm-domain-body">${economicsStrip(domain)}${window.channelPricingObservations?.render(domain,cm.report?.finance?.can_edit)||''}${costLedgerPanel(domain)}${groups.map((group,index)=>groupSection(domain,group,index,domain.usage)).join('')}</div>`:''}</article>`;
+  </div>${open?`<div class="cm-domain-body">${domain.hk_only?'':`${economicsStrip(domain)}${window.channelPricingObservations?.render(domain,cm.report?.finance?.can_edit)||''}${costLedgerPanel(domain)}`}${groups.map((group,index)=>groupSection(domain,group,index,domain.usage)).join('')}${hkGroupSections(domain)}</div>`:''}</article>`;
 }
 
-function filtersActive(){return !!(cm.filters.search||cm.filters.domain||cm.filters.group||cm.filters.status)}
-function upstreamAccountScopeComparable(){return !(cm.filters.search||cm.filters.group||cm.filters.status)}
+function filtersActive(){return !!(cm.filters.search||cm.filters.domain||cm.filters.group||cm.filters.status||cm.filters.site)}
+function upstreamAccountScopeComparable(){return !(cm.filters.search||cm.filters.group||cm.filters.status||cm.filters.site)}
 function upstreamAggregateLabel(rows,adjusted,basis){
   // 小时/自然日是上游源账单的采集粒度，不是两种货币或销售单位。
   // 后端已按同一查询区间为每个账户返回 cost_usd；顶部只展示这些
@@ -1952,16 +2019,23 @@ function domainSections(domains,total,filtered,costBases){
   return section(active,false,0)+section(retired,true,active.length);
 }
 
+// 充值提醒不跟站点筛选走：余额两站共用，只看一个站点时也不能漏。
+function allSiteDomains(domains){
+  if(!hkOn()||!cm.filters.site)return domains;
+  const site=cm.filters.site;cm.filters.site='';
+  try{return filteredDomains()}finally{cm.filters.site=site}
+}
 function render(){
   if(!cm.report)return;
   const domains=filteredDomains();
-  const filteredUsage=zero(),channels=[];
-  domains.forEach(domain=>{add(filteredUsage,domain.usage);domain.vendors.forEach(v=>channels.push(...v.channels))});
+  const filteredUsage=zero(),filteredHK=zero(),channels=[],hkCurrent=domains.flatMap(d=>d.hk_channels||[]).filter(ch=>ch.current);
+  domains.forEach(domain=>{add(filteredUsage,domain.usage);add(filteredHK,domain.usageHK);domain.vendors.forEach(v=>channels.push(...v.channels))});
   const configuredDomains=domains.filter(d=>d.configured).length,currentChannels=channels.filter(ch=>ch.current),enabled=currentChannels.filter(ch=>+ch.status===1).length;
   const unconfigured=domains.filter(d=>d.key==='special:unconfigured').flatMap(d=>d.vendors.flatMap(v=>v.channels)).filter(ch=>ch.current).length;
   const historical=channels.filter(ch=>!ch.current).length,filtered=filtersActive();
-  const allUsage=cm.report.summary?.usage||zero();
-  const share=metric(allUsage)>0?metric(filteredUsage)/metric(allUsage)*100:0;
+  const hkSite=hkOn()&&cm.filters.site==='hk';
+  const allUsage=(hkSite?cm.report.hk.usage:cm.report.summary?.usage)||zero();
+  const share=metric(allUsage)>0?metric(hkSite?filteredHK:filteredUsage)/metric(allUsage)*100:0;
   // 上游账单和余额都按归并后的主域名账户计算，不从分组或渠道
   // 明细反向求和，避免同一渠道关联多个服务分组时被重复累计。
   const upstreamAccountComparable=upstreamAccountScopeComparable();
@@ -1982,18 +2056,18 @@ function render(){
   const exact=cm.economics?.totals||null,exactCoverage=cm.economics?.coverage||null;
   const exactKPIs=exact?`<article class="economics"><small>精确修正成本</small><b>${economicsMoneyLabel(exact.corrected_cost,exact.corrected_cost_known)}</b><span>${esc(economicsCoverageLabel(exactCoverage))}</span></article><article class="economics ${exact.profit_known?'':'warn'}"><small>精确毛利润</small><b>${economicsMoneyLabel(exact.profit,exact.profit_known)}</b><span>白名单域名 · 不随前端筛选重算</span></article><article class="economics ${exact.profit_known?'':'warn'}"><small>精确毛利率</small><b>${exact.profit_known?esc(exact.margin_display||'不可判定'):'不可判定'}</b><span>${exact.profit_known?'证据已闭合':esc(economicsReason(exact.unknown_reason))}</span></article>`:'';
   const summary=$('cmSummary');
-  if(summary){summary.innerHTML=`${attentionPanel(domains)}<section class="cm-kpis">
+  if(summary){summary.innerHTML=`${attentionPanel(allSiteDomains(domains))}<section class="cm-kpis">
     <article><small>已配置主域名</small><b>${nfmt(configuredDomains)}</b><span>当前显示 ${nfmt(domains.length)} 个归并项</span></article>
-    <article><small>当前实际渠道</small><b>${nfmt(currentChannels.length)}</b><span>${nfmt(enabled)} 启用 · ${nfmt(currentChannels.length-enabled)} 停用${historical?' · '+nfmt(historical)+' 历史':''}</span></article>
+    ${hkSite?`<article><small>当前实际渠道</small><b>${nfmt(hkCurrent.length)}</b><span>仅香港站${hkCurrent.some(ch=>+ch.status===-1)?' · 状态未同步':` · ${nfmt(hkCurrent.filter(ch=>+ch.status===1).length)} 启用 · ${nfmt(hkCurrent.filter(ch=>+ch.status!==1).length)} 停用`}</span></article>`:`<article><small>当前实际渠道</small><b>${nfmt(currentChannels.length)}</b><span>${nfmt(enabled)} 启用 · ${nfmt(currentChannels.length-enabled)} 停用${historical?' · '+nfmt(historical)+' 历史':''}${hkCurrent.length?` · 香港站另有 ${nfmt(hkCurrent.length)} 个`:''}</span></article>`}
     <article class="${unconfigured?'warn':''}"><small>未归并渠道</small><b>${nfmt(unconfigured)}</b><span>${unconfigured?'尚未配置主地址':'当前渠道均已归并'}</span></article>
-	<article><small>渠道请求数</small><b>${usageMetric(filteredUsage.requests,nfmt)}</b><span>${esc(cm.report.meta.from)} 至 ${esc(cm.report.meta.to)}</span></article>
-	<article><small>区间 Tokens</small><b>${usageMetric(filteredUsage.tokens,compact)}</b><span>prompt + completion</span></article>
-	<article class="accent"><small>用户侧消费</small><b>${usageMetric(filteredUsage.cost_usd,usd)}</b><span>当前查询区间 · 用户消费金额</span></article>
+	<article><small>渠道请求数</small>${siteTotal(filteredUsage,filteredHK,'requests',nfmt,`${esc(cm.report.meta.from)} 至 ${esc(cm.report.meta.to)}`)}</article>
+	<article><small>区间 Tokens</small>${siteTotal(filteredUsage,filteredHK,'tokens',compact,'prompt + completion')}</article>
+	<article class="accent"><small>用户侧消费</small>${siteTotal(filteredUsage,filteredHK,'cost_usd',usd,'当前查询区间 · 用户消费金额')}</article>
     <article class="upstream"><small>${costBases.cost==='business'?'区间上游消费汇总':'区间上游账单消费汇总'}</small><b>${upstreamSpendLabel}</b><span>${esc(upstreamScopeLabel)}</span></article>
 		<article class="adjusted"><small>上游修正成本汇总</small><b>${adjustedUpstreamSpendLabel}</b><span>${esc(upstreamAccountComparable?adjustedCostSummary(upstreamAccounts,costBases.adjusted):'上游账户金额不按渠道/分组拆分')} · ${costBases.adjusted==='business'?'已扣配置内部账号':'账单口径，含内部测试成本'} · 按历史充值比例修正</span></article>
     <article class="balance"><small>上游当前余额汇总</small><b>${upstreamBalanceDomains.length?usd(upstreamBalance):'—'}</b><span>最近余额快照合计${balanceSummary.unverified.length?` · ${balanceSummary.unverified.length} 个待更新/核验`:''}${balanceSummary.missing?` · ${balanceSummary.missing} 个未取得`:''}${balanceSummary.excluded.length?' · 自有站点余额不计入':''}</span></article>
     ${exactKPIs}
-    ${filtered?`<article><small>筛选${esc(metricLabel())}占比</small><b>${metric(allUsage)>0?share.toFixed(1)+'%':'—'}</b><span>相对当前日期全部渠道</span></article>`:''}
+    ${filtered?`<article><small>筛选${esc(metricLabel())}占比</small><b>${metric(allUsage)>0?share.toFixed(1)+'%':'—'}</b><span>相对当前日期${hkOn()?(hkSite?'香港站':'主站'):''}全部渠道</span></article>`:''}
   </section>${window.channelDataStatus.note(cm.report)}`;
     const kpis=summary.querySelector('.cm-kpis');
     if(kpis){
@@ -2003,7 +2077,7 @@ function render(){
     }
     summary.removeAttribute('aria-busy')}
   $('cmBody').innerHTML=`<section class="cm-list-head"><div><h3>渠道列表</h3><p>共 ${nfmt(domains.length)} 个归并项 · ${esc(domainSortDescription())}，展开后直接查看服务分组及实际渠道。</p></div><div class="cm-fresh"><small>数据截至 ${esc(shortDateTime(cm.report.meta.data_until))}</small></div></section>
-  ${domainSections(domains,filteredUsage,filtered,costBases)}`;
+  ${cm.report.hk?.message?`<div class="lc-notes" role="status">${esc(cm.report.hk.message)}</div>`:''}${domainSections(domains,{...filteredUsage,hk:filteredHK},filtered,costBases)}`;
   window.tokenMeterRiskLabels?.($('cmBody'),Number(cm.report.meta.from_ts),Math.min(Number(cm.report.meta.to_ts),Number(cm.report.meta.data_until)));
 }
 

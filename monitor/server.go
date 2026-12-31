@@ -476,9 +476,10 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 		view.GET("/model-statistics/frt", noStoreSensitive, m.serveModelFRTReport)
 		view.GET("/model-statistics/report", noStoreSensitive, m.serveModelStatisticsReport) // 模型统计:分组模型请求次数(只读本地事实)
 		m.registerUsageReportRoutes(r, reports)                                              // 用户用量与客户分析:只读报表(含排队/耗时诊断/发布校验)
-		view.GET("/usage/cache-stats", m.serveUsageCacheStats)                               // 用户用量缓存:无敏感信息的运维计数
-		view.GET("/usage/facts-status", m.serveUsageFactsStatus)                             // 用户用量本地事实层:覆盖率/同步状态(只读 Monitor SQLite)
-		view.GET("/usage/facts-history", m.serveUsageFactHistoryStatus)                      // 全历史逐成员阶段/水位/失败原因(只读本地)
+		m.registerHKUsageRoutes(r, reports)
+		view.GET("/usage/cache-stats", m.serveUsageCacheStats)          // 用户用量缓存:无敏感信息的运维计数
+		view.GET("/usage/facts-status", m.serveUsageFactsStatus)        // 用户用量本地事实层:覆盖率/同步状态(只读 Monitor SQLite)
+		view.GET("/usage/facts-history", m.serveUsageFactHistoryStatus) // 全历史逐成员阶段/水位/失败原因(只读本地)
 		view.GET("/me", m.serveMe)
 	}
 
@@ -902,6 +903,7 @@ func (m *Monitor) servePage(c *gin.Context) {
 		page = strings.Replace(page, `</head>`, `<link rel="stylesheet" href="/referral/management.css"></head>`, 1)
 		page = strings.Replace(page, `<script src="/finance.js?v=59"></script>`, `<script src="/finance.js?v=59"></script><script src="/referral/management.js"></script>`, 1)
 	}
+	page = hkUsagePage(page, m.hkUsageDB)
 	if m.cfg.LogChainOnDemandOnly {
 		page = strings.Replace(page, `data-logchain-on-demand-minutes="0"`,
 			`data-logchain-on-demand-minutes="`+strconv.Itoa(logChainOnDemandMaxMinutes)+`"`, 1)
