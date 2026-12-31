@@ -89,3 +89,21 @@ A record of kind `names` holds the ID and name of the users and of the tokens th
 have usage, nothing else about them. It is stored the same way under
 `site-usage/v1/site=aliyun-hk/names/at=<time>-<sha256>.json`; an unusable one is
 counted as `name_lists_dropped` and never blocks usage.
+
+## Hour checks
+
+A record of kind `hours` holds the source totals of one closed hour and the price
+ratios of its records. It is stored under
+`site-usage/v1/site=aliyun-hk/hours/at=<time>-<sha256>.json`; an unusable one is
+counted as `hour_checks_dropped` and never blocks usage. Deploy this version
+before the collector sends them (`HK_USAGE_HOURS=1`), and switch that off before
+going back to an older one.
+
+## Balances and log details
+
+Records of kind `accounts` (balance and lifetime consumption per user and token, no
+key) and `details` (timing, text and customer-visible billing data of single logs)
+are stored under `accounts/at=…` and `details/at=…` of the same site prefix. A
+`details` record that carries `admin_info` or channel data is refused. Unusable ones
+are counted as `account_lists_dropped` and `log_details_dropped`. The same order
+applies to `HK_USAGE_ACCOUNTS=1` and `HK_USAGE_DETAILS=1`.

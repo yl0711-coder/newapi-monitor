@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -134,6 +135,9 @@ func checkChannelsArchive(key string, body []byte) (ChannelSnapshot, error) {
 type SnapshotSink interface {
 	PutChannels(context.Context, ChannelSnapshot) error
 	PutNames(context.Context, NameSnapshot) error
+	PutHours(context.Context, HourSnapshot) error
+	PutAccounts(context.Context, AccountSnapshot) error
+	PutDetails(context.Context, DetailSnapshot) error
 }
 
 func (s *S3Archive) PutChannels(ctx context.Context, snap ChannelSnapshot) error {
@@ -187,12 +191,19 @@ func readObject(obj *s3.GetObjectOutput, limit int64) ([]byte, error) {
 type pageSnapshots struct {
 	channels           []ChannelSnapshot
 	names              []NameSnapshot
+	hours              []HourSnapshot
+	accounts           []AccountSnapshot
+	details            []DetailSnapshot
 	badLists, badNames int
+	badHours           int
+	badAccounts        int
+	badDetails         int
 }
 
-// splitSnapshots takes the channel and name snapshots out of a page; what
+// splitSnapshots takes everything that is not usage out of a page; what
 // remains is a usage page as before. An unusable snapshot is counted and dropped: it holds
-// no usage, the next one replaces it, and it must not block the records behind.
+// no usage and must not block the records behind. The next list replaces a lost
+// one; a lost hour is sent again a day later and shows as unchecked until then.
 func splitSnapshots(site string, items []Envelope) (usage []Envelope, p pageSnapshots) {
 	usage = make([]Envelope, 0, len(items))
 	for _, item := range items {
@@ -208,6 +219,24 @@ func splitSnapshots(site string, items []Envelope) (usage []Envelope, p pageSnap
 				p.badNames++
 			} else {
 				p.names = append(p.names, s)
+			}
+		case HoursKind:
+			if s, err := DecodeHours(site, item.Body); err != nil {
+				p.badHours++
+			} else {
+				p.hours = append(p.hours, s)
+			}
+		case AccountsKind:
+			if s, err := DecodeAccounts(site, item.Body); err != nil {
+				p.badAccounts++
+			} else {
+				p.accounts = append(p.accounts, s)
+			}
+		case DetailsKind:
+			if s, err := DecodeDetails(site, item.Body); err != nil {
+				p.badDetails++
+			} else {
+				p.details = append(p.details, s)
 			}
 		default:
 			usage = append(usage, item)
@@ -316,48 +345,59 @@ func SyncChannels(ctx context.Context, r *ArchiveReader, s *SQLiteStore) (bool, 
 	if err != nil || key == "" {
 		return false, err
 	}
-	obj, err := r.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(key)})
+	snap, err := r.fetchChannels(ctx, key)
 	if err != nil {
 		return false, err
-	}
-	body, err := readObject(obj, MaxChannelsBytes)
-	if err != nil {
-		return false, err
-	}
-	snap, err := checkChannelsArchive(key, body)
-	if err != nil {
-		return false, fmt.Errorf("channel snapshot: %w", err)
 	}
 	return true, s.applyChannels(ctx, key, snap)
 }
 
-// newestSnapshot lists past the last applied object. Names start with the
-// zero-padded capture time, so the greatest name is the newest snapshot.
+func (r *ArchiveReader) fetchChannels(ctx context.Context, key string) (ChannelSnapshot, error) {
+	body, err := r.fetchSnapshot(ctx, key, MaxChannelsBytes)
+	if err != nil {
+		return ChannelSnapshot{}, err
+	}
+	snap, err := checkChannelsArchive(key, body)
+	if err != nil {
+		return ChannelSnapshot{}, fmt.Errorf("channel snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// newestSnapshot returns the newest object past the last applied one. Names
+// start with the zero-padded capture time, so the greatest name is the newest.
 func (r *ArchiveReader) newestSnapshot(ctx context.Context, prefix, after string) (string, error) {
+	keys, err := r.snapshotKeys(ctx, prefix, after)
+	if err != nil || len(keys) == 0 {
+		return "", err
+	}
+	return keys[len(keys)-1], nil
+}
+
+// snapshotKeys lists every object past after, oldest first.
+func (r *ArchiveReader) snapshotKeys(ctx context.Context, prefix, after string) ([]string, error) {
 	in := &s3.ListObjectsV2Input{Bucket: aws.String(r.bucket), Prefix: aws.String(prefix)}
 	if after != "" {
 		in.StartAfter = aws.String(after)
 	}
-	newest := after
+	var keys []string
 	for range maxListPages {
 		out, err := r.client.ListObjectsV2(ctx, in)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		for _, o := range out.Contents {
-			if key := aws.ToString(o.Key); strings.HasSuffix(key, ".json") && key > newest {
-				newest = key
+			if key := aws.ToString(o.Key); strings.HasSuffix(key, ".json") && key > after {
+				keys = append(keys, key)
 			}
 		}
 		if !aws.ToBool(out.IsTruncated) {
-			if newest == after {
-				return "", nil
-			}
-			return newest, nil
+			slices.Sort(keys)
+			return keys, nil
 		}
 		if in.ContinuationToken = out.NextContinuationToken; in.ContinuationToken == nil {
-			return "", ErrBatch
+			return nil, ErrBatch
 		}
 	}
-	return "", fmt.Errorf("listing exceeded %d pages: %w", maxListPages, ErrBatch)
+	return nil, fmt.Errorf("listing exceeded %d pages: %w", maxListPages, ErrBatch)
 }

@@ -54,16 +54,22 @@ func (d deps) binding(shard int64) siteusage.Binding {
 
 // ShardResult is logged and returned; it never carries record content.
 type ShardResult struct {
-	Shard    int64  `json:"shard"`
-	Pages    int    `json:"pages"`
-	Records  int    `json:"records"`
-	Smoke    int    `json:"smoke_excluded"`
-	Channels int    `json:"channel_lists"`
-	BadLists int    `json:"channel_lists_dropped,omitempty"`
-	Names    int    `json:"name_lists"`
-	BadNames int    `json:"name_lists_dropped,omitempty"`
-	CaughtUp bool   `json:"caught_up"`
-	Error    string `json:"error,omitempty"`
+	Shard       int64  `json:"shard"`
+	Pages       int    `json:"pages"`
+	Records     int    `json:"records"`
+	Smoke       int    `json:"smoke_excluded"`
+	Channels    int    `json:"channel_lists"`
+	BadLists    int    `json:"channel_lists_dropped,omitempty"`
+	Names       int    `json:"name_lists"`
+	BadNames    int    `json:"name_lists_dropped,omitempty"`
+	Hours       int    `json:"hour_checks"`
+	BadHours    int    `json:"hour_checks_dropped,omitempty"`
+	Accounts    int    `json:"account_lists"`
+	BadAccounts int    `json:"account_lists_dropped,omitempty"`
+	Details     int    `json:"log_details"`
+	BadDetails  int    `json:"log_details_dropped,omitempty"`
+	CaughtUp    bool   `json:"caught_up"`
+	Error       string `json:"error,omitempty"`
 }
 
 func handle(ctx context.Context, raw json.RawMessage, d deps) (any, error) {
@@ -125,6 +131,12 @@ func receiveShard(ctx context.Context, r siteusage.Receiver, b siteusage.Binding
 		res.BadLists += step.BadChannels
 		res.Names += step.Names
 		res.BadNames += step.BadNames
+		res.Hours += step.Hours
+		res.BadHours += step.BadHours
+		res.Accounts += step.Accounts
+		res.BadAccounts += step.BadAccounts
+		res.Details += step.Details
+		res.BadDetails += step.BadDetails
 	}
 	return res
 }

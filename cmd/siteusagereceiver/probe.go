@@ -17,6 +17,9 @@ type ProbeResult struct {
 	Smoke    int            `json:"smoke"`
 	Channels int            `json:"channel_lists"`
 	Names    int            `json:"name_lists"`
+	Hours    int            `json:"hour_checks"`
+	Accounts int            `json:"account_lists"`
+	Details  int            `json:"log_details"`
 	Invalid  int            `json:"invalid"`
 	CaughtUp bool           `json:"caught_up"`
 	Expected *ExpectedCheck `json:"expected,omitempty"`
@@ -68,20 +71,7 @@ func probe(ctx context.Context, d deps, ev Event) (any, error) {
 }
 
 func (p *ProbeResult) count(e siteusage.Envelope) {
-	if e.Kind == siteusage.ChannelsKind {
-		if _, err := siteusage.DecodeChannels(siteusage.HongKongSite, e.Body); err != nil {
-			p.Invalid++
-		} else {
-			p.Channels++
-		}
-		return
-	}
-	if e.Kind == siteusage.NamesKind {
-		if _, err := siteusage.DecodeNames(siteusage.HongKongSite, e.Body); err != nil {
-			p.Invalid++
-		} else {
-			p.Names++
-		}
+	if p.countSnapshot(e) {
 		return
 	}
 	_, smoke, err := siteusage.Decode(siteusage.HongKongSite, e.Kind, e.Body)
@@ -104,4 +94,34 @@ func (p *ProbeResult) count(e siteusage.Envelope) {
 		return
 	}
 	p.Expected.Found, p.Expected.Kind, p.Expected.Fields, p.Expected.Accepted = true, e.Kind, len(fields), err == nil
+}
+
+// countSnapshot reports whether the record is a snapshot rather than usage.
+func (p *ProbeResult) countSnapshot(e siteusage.Envelope) bool {
+	var err error
+	var n *int
+	switch e.Kind {
+	case siteusage.ChannelsKind:
+		n = &p.Channels
+		_, err = siteusage.DecodeChannels(siteusage.HongKongSite, e.Body)
+	case siteusage.NamesKind:
+		n = &p.Names
+		_, err = siteusage.DecodeNames(siteusage.HongKongSite, e.Body)
+	case siteusage.HoursKind:
+		n = &p.Hours
+		_, err = siteusage.DecodeHours(siteusage.HongKongSite, e.Body)
+	case siteusage.AccountsKind:
+		n = &p.Accounts
+		_, err = siteusage.DecodeAccounts(siteusage.HongKongSite, e.Body)
+	case siteusage.DetailsKind:
+		n = &p.Details
+		_, err = siteusage.DecodeDetails(siteusage.HongKongSite, e.Body)
+	default:
+		return false
+	}
+	if err != nil {
+		n = &p.Invalid
+	}
+	*n++
+	return true
 }
