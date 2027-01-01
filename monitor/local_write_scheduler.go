@@ -53,7 +53,7 @@ func (m *Monitor) initLocalWriteScheduler() {
 		m.localWriteRequests = make(chan *localWriteRequest)
 		m.localWriteStop = make(chan struct{})
 		m.localWriteDone = make(chan struct{})
-		go m.localWriteLoop()
+		m.goGuarded("local_write_loop", m.localWriteLoop)
 	})
 }
 

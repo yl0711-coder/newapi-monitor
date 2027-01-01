@@ -32,7 +32,7 @@ func (m *Monitor) acTestNotifyAllowed() bool {
 }
 
 func (m *Monitor) acTestRecipientAllowed(zone string, recipients []string) bool {
-	if zone != "troubleshoot" || len(recipients) == 0 {
+	if acZoneTitles[zone] == "" || len(recipients) == 0 {
 		return false
 	}
 	allowed := map[string]struct{}{}

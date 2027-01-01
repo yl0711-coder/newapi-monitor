@@ -53,7 +53,7 @@ func TestSchemaChangeRequiresPlanBump(t *testing.T) {
 	goldenPlan, goldenHash := lines[0], lines[1]
 	switch {
 	case goldenPlan == preMigrationPlanID && goldenHash != inv.SchemaSHA256:
-		t.Fatalf("the migrated schema changed but preMigrationPlanID did not: bump preMigrationPlanID and preMigrationCombinedPlanID, then update %s (see the comment above this test)", schemaPlanGoldenPath)
+		t.Fatalf("the migrated schema changed but preMigrationPlanID did not: bump preMigrationPlanID and preMigrationCombinedPlanID, then update %s (schema hash=%s; see the comment above this test)", schemaPlanGoldenPath, inv.SchemaSHA256)
 	case goldenPlan != preMigrationPlanID:
 		t.Fatalf("preMigrationPlanID changed: update %s (see the comment above this test)", schemaPlanGoldenPath)
 	}

@@ -1779,7 +1779,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/workbench.js?v=1"></script>
 <script src="/seedance.js?v=1"></script>
 <script src="/alert_center.js?v=1"></script>
-<script src="/logchain.js?v=22"></script>
+<script src="/logchain.js?v=23"></script>
 <script src="/usage-logs.js?v=12"></script>
 <script src="/customer-analysis.js?v=6"></script>
 <script src="/customer-health.js?v=8"></script>
@@ -2355,7 +2355,9 @@ function switchTab(name,preserveHash){
   document.getElementById('tab-finance').hidden=(name!=='finance');
   document.getElementById('tab-logchain').hidden=(name!=='logchain');
   document.getElementById('tab-usage-logs').hidden=(name!=='usage-logs');
-document.getElementById('tab-alerts').hidden=(name!=='alerts');
+  if(document.getElementById('tab-seedance'))document.getElementById('tab-seedance').hidden=(name!=='seedance');
+  if(document.getElementById('tab-alert-center'))document.getElementById('tab-alert-center').hidden=(name!=='alert-center');
+  document.getElementById('tab-alerts').hidden=(name!=='alerts');
   document.getElementById('tab-customer-health').hidden=(name!=='customer-health');
   if(window.monitorShellSetTab)window.monitorShellSetTab(name);
   window.MonitorSite?.paint(name);

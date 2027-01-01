@@ -538,6 +538,14 @@ func checkZoneWire(t *testing.T) {
 			m.cfg.UsageFactsHistorySourceEpoch = "fixture"
 			addr := key + "@example.invalid"
 			done := zoneSMTP(t, m, addr, "测试", acZoneTitles[key])
+			m.cfg.AlertCenter = AlertCenterSettings{
+				Environment:    "acceptance-8204",
+				Enabled:        true,
+				Evaluate:       true,
+				TestNotify:     true,
+				TestRecipients: addr,
+			}
+			m.cfg.AlertsDisabled = true
 			z := acZoneDefault(key)
 			z.Enabled = true
 			z.Mail = acMailSettings{Enabled: true, Recipients: []string{addr}}
