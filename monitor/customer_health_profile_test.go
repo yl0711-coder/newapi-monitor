@@ -133,6 +133,46 @@ func checkCustomerHealthPatternCutoffReplay(t *testing.T) {
 	}
 	t.Log(d.Date, d.FullSpecial, "10:00 not unusual")
 }
+
+// A steady customer that stops must stay flagged for the whole first week.
+// A customer that always skips days must not be flagged on an idle day.
+func checkCustomerHealthPatternStoppedCustomer(t *testing.T) {
+	stop := time.Date(2026, 12, 14, 0, 0, 0, 0, cstLocation) // Monday
+	at := func(day time.Time, spend func(time.Time) int64) CustomerHealthSpendPattern {
+		a := map[int64]customerMoneyAggregate{}
+		for i := range customerMoneyDays {
+			d := day.AddDate(0, 0, -i)
+			through := d.Unix() + 86400
+			if i == 0 {
+				through = d.Unix() + 36000
+			}
+			n := spend(d) * quotaPerUSD
+			a[d.Unix()] = customerMoneyAggregate{DayTs: d.Unix(), ThroughTs: through, OffsetTs: 36000, Spend: n, SameSpend: n}
+		}
+		return customerMoneyPattern(CustomerHealthRow{}, day.Unix(), day.Unix()+36000, a)
+	}
+	for k := range 7 {
+		day := stop.AddDate(0, 0, k)
+		steady := at(day, func(d time.Time) int64 {
+			if d.Before(stop) {
+				return 1000
+			}
+			return 0
+		})
+		if !steady.Low || steady.Decision != "hit" || steady.Profile != "持续使用" {
+			t.Errorf("stopped customer not flagged on %s: low=%t profile=%s reason=%s", day.Weekday(), steady.Low, steady.Profile, steady.Reason)
+		}
+		sparse := at(day, func(d time.Time) int64 {
+			if d.Before(stop) && d.Day()%2 == 0 {
+				return 1000
+			}
+			return 0
+		})
+		if sparse.Low {
+			t.Errorf("intermittent customer flagged on %s", day.Weekday())
+		}
+	}
+}
 func checkCustomerHealthPatternNoFalseRecovery(t *testing.T) {
 	row := acLoadSamples(222).Money[0]
 	row.SpendPattern.Decision = "unknown"
@@ -163,6 +203,7 @@ func TestCustomerHealthPattern(t *testing.T) {
 	t.Run("IsolatedThursday", checkCustomerHealthPatternIsolatedThursday)
 	t.Run("WeekendSmallSample", checkCustomerHealthPatternWeekendSmallSample)
 	t.Run("CutoffReplay", checkCustomerHealthPatternCutoffReplay)
+	t.Run("StoppedCustomer", checkCustomerHealthPatternStoppedCustomer)
 	t.Run("NoFalseRecovery", checkCustomerHealthPatternNoFalseRecovery)
 	t.Run("RefundTrend", checkCustomerHealthRefundTrend)
 }

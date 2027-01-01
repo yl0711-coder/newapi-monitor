@@ -447,12 +447,14 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	// Optional model labels never invalidate an otherwise proven rejection.
-	// Preserve the separate no-channel/placeholder grammar and strict
-	// validation of identities, groups and non-rejection evidence.
+	// Optional model labels never invalidate an otherwise proven rejection:
+	// callers choose the model name, and one failed row blocks its whole
+	// continuous window. Count the rejection under an unknown model and never
+	// keep the unsafe text. Identities, groups and non-rejection evidence
+	// stay strict.
 	var ok bool
 	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
-		if out.Source == cwSourceWorkerNewAPI && (!isPreRouteRejectionCategory(out.Category) || out.Category == "route_no_channel" || model == "[REDACTED]") {
+		if out.Source == cwSourceWorkerNewAPI && !isPreRouteRejectionCategory(out.Category) {
 			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
 		}
 		out.Model = ""

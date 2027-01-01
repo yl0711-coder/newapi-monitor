@@ -37,6 +37,50 @@ func (b customerHistoryBand) mark(v *float64) string {
 	return ""
 }
 
+// A customer that charged steadily and then stopped is not an intermittent
+// user. Ignore only the latest unbroken run of uncharged days: what came
+// before it must still pass the same 80% rule. Two comparable days alone
+// prove nothing, so a short weekend sample also needs a steady full history.
+func customerStoppedSpending(days []CustomerHealthMoneyDate, class string) bool {
+	comparable, steady, stopped := customerSteadyUntilStop(days, class)
+	if !stopped || !steady || comparable < 2 {
+		return false
+	}
+	if comparable > 2 {
+		return true
+	}
+	_, steady, _ = customerSteadyUntilStop(days, "")
+	return steady
+}
+
+// customerSteadyUntilStop looks at the days up to the last charged one. An
+// empty class covers every day.
+func customerSteadyUntilStop(days []CustomerHealthMoneyDate, class string) (n int, steady, stopped bool) {
+	var last int64
+	eligible := func(d CustomerHealthMoneyDate) bool {
+		return d.SameTimeNetUSD != nil && (class == "" || customerMoneyClass(d.DayTs) == class)
+	}
+	for _, d := range days {
+		if eligible(d) && d.Charged {
+			last = max(last, d.DayTs)
+		}
+	}
+	active := 0
+	for _, d := range days {
+		switch {
+		case !eligible(d):
+		case d.DayTs > last:
+			stopped = true
+		default:
+			n++
+			if d.Charged {
+				active++
+			}
+		}
+	}
+	return n, active > 0 && active*5 >= n*4, stopped
+}
+
 // The sample is local to this roster and cutoff. Never discard a marked
 // observation from accounting or from the complete-day balance baseline.
 func (p *CustomerHealthSpendPattern) classifyHistory(a customerMoneyAggregate, target int64) {
@@ -87,7 +131,7 @@ func (p *CustomerHealthSpendPattern) classifyHistory(a customerMoneyAggregate, t
 	case len(same) < minDays:
 		p.Profile = "样本不足"
 		return
-	case len(active)*5 < len(same)*4:
+	case len(active)*5 < len(same)*4 && !customerStoppedSpending(days, p.DayType):
 		p.Profile = "间歇使用"
 	case !sb.valid || sb.lower <= 0:
 		p.Profile = "同期波动大"

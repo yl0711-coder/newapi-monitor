@@ -164,6 +164,46 @@ func TestCloudWatchPreRouteWindowQueriesParsesAndPublishes(t *testing.T) {
 	}
 }
 
+func TestCloudWatchPreRouteUnusualModelDoesNotBlockWindow(t *testing.T) {
+	m := newTestMonitor(t)
+	defer m.Close()
+	from := time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
+	client := &fakeCloudWatchLogsClient{getFn: func(_ context.Context, _ *cloudwatchlogs.GetQueryResultsInput) (*cloudwatchlogs.GetQueryResultsOutput, error) {
+		return &cloudwatchlogs.GetQueryResultsOutput{Status: cwlogtypes.QueryStatusComplete, Results: [][]cwlogtypes.ResultField{{
+			{Field: aws.String("@timestamp"), Value: aws.String("2026-09-20 00:01:00.000")},
+			{Field: aws.String("@ptr"), Value: aws.String("event-1")},
+			{Field: aws.String("@logStream"), Value: aws.String("new-api/task")},
+			{Field: aws.String("@message"), Value: aws.String("[ERR] 2026/09/20 - 00:01:00 | ABCDEF1234567890 | user 7 | 分组 codex 企业分组 下模型 gpt-5 无可用渠道")},
+		}, {
+			{Field: aws.String("@timestamp"), Value: aws.String("2026-09-20 00:02:00.000")},
+			{Field: aws.String("@ptr"), Value: aws.String("event-2")},
+			{Field: aws.String("@logStream"), Value: aws.String("new-api/task")},
+			{Field: aws.String("@message"), Value: aws.String("[ERR] 2026/09/20 - 00:02:00 | ABCDEF1234567891 | user 7 | 分组 codex 企业分组 下模型 claude-opus-5[1m] 无可用渠道")},
+		}}, Statistics: &cwlogtypes.QueryStatistics{RecordsMatched: 2}}, nil
+	}}
+	m.cloudWatchLogs = newCloudWatchLogsRuntime(true, func(context.Context, string) (cloudWatchLogsAPI, error) { return client, nil })
+	m.cloudWatchLogs.poll = func(context.Context) error { return nil }
+	m.cfg.CloudWatchEvidenceHMACKey = strings.Repeat("k", 32)
+	m.cfg.CloudWatchEvidenceHMACKeyID = "fixture-v1"
+	state := CloudWatchPreRouteCursor{ID: cloudWatchPreRouteCursorID, CoverageFromTs: from.Unix(),
+		NextTs: from.Unix(), ThroughTs: from.Unix(), TargetThroughTs: from.Add(time.Hour).Unix(), SemanticsVersion: cloudWatchPreRouteVersion,
+		Status: "degraded", LastFailureAt: from.Unix(), LastError: "parse_failed"}
+	if err := m.storeDB.Create(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	to := from.Add(time.Hour).Unix()
+	if _, err := m.runCloudWatchPreRouteWindow(context.Background(), &state, from.Unix(), to, to); err != nil || state.ThroughTs != to {
+		t.Fatalf("one unusual model blocked the window: through=%d err=%v", state.ThroughTs, err)
+	}
+	var rows []RejectionSample
+	if err := m.storeDB.Order("bucket_ts").Find(&rows, "node = ?", cloudWatchPreRouteNode).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Model != "gpt-5" || rows[1].Model != "" || rows[1].Grp != rows[0].Grp || rows[1].Count != 1 {
+		t.Fatalf("rows=%+v", rows)
+	}
+}
+
 func TestCloudWatchPreRouteTruncatedMinuteSplitsToSeconds(t *testing.T) {
 	m := newTestMonitor(t)
 	defer m.Close()
