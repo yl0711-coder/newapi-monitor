@@ -5,20 +5,20 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // tinyS3 implements the calls the exports use.
-func tinyS3(t *testing.T) (*S3, map[string][]byte, *int) {
+func tinyS3(t *testing.T) (*S3, map[string][]byte, map[string]http.Header, *int) {
 	t.Helper()
+	headers := map[string]http.Header{}
 	var mu sync.Mutex
 	objects, parts, aborted := map[string][]byte{}, map[string][]byte{}, 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -29,6 +29,7 @@ func tinyS3(t *testing.T) (*S3, map[string][]byte, *int) {
 		switch {
 		case r.Method == http.MethodPost && q.Has("uploads"):
 			parts[r.URL.Path] = nil
+			headers[r.URL.Path] = r.Header
 			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>")
 		case r.Method == http.MethodPut && q.Has("uploadId"):
 			parts[r.URL.Path] = append(parts[r.URL.Path], body...)
@@ -44,6 +45,7 @@ func tinyS3(t *testing.T) (*S3, map[string][]byte, *int) {
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPut:
 			objects[r.URL.Path] = body
+			headers[r.URL.Path] = r.Header
 		default:
 			_, _ = w.Write(objects[r.URL.Path])
 		}
@@ -54,18 +56,23 @@ func tinyS3(t *testing.T) (*S3, map[string][]byte, *int) {
 		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
 		})})
-	return NewS3(client, "bucket", "exports/"), objects, &aborted
+	return NewS3(client, "bucket", "exports/"), objects, headers, &aborted
 }
 
 func TestS3PutSizes(t *testing.T) {
-	s, objects, aborted := tinyS3(t)
+	s, objects, headers, aborted := tinyS3(t)
 	for _, size := range []int{0, 10, s3Part - 1, s3Part, s3Part + 1, 2 * s3Part, 2*s3Part + 7} {
 		want := bytes.Repeat([]byte("abcdefg"), size/7+1)[:size]
-		if err := s.Put(t.Context(), "f", bytes.NewReader(want)); err != nil {
+		if err := s.Put(t.Context(), "f", "使用日志-202612.zip", bytes.NewReader(want)); err != nil {
 			t.Fatal(size, err)
 		}
 		if !bytes.Equal(objects["/bucket/exports/f"], want) {
 			t.Fatal("content differs at size", size, len(objects["/bucket/exports/f"]))
+		}
+		// The saved name travels with the file, in one piece or in parts.
+		_, save, err := mime.ParseMediaType(headers["/bucket/exports/f"].Get("Content-Disposition"))
+		if err != nil || save["filename"] != "使用日志-202612.zip" || headers["/bucket/exports/f"].Get("Cache-Control") != "private" {
+			t.Fatal(size, err, headers["/bucket/exports/f"])
 		}
 	}
 	got, err := s.Get(t.Context(), "f")
@@ -73,15 +80,14 @@ func TestS3PutSizes(t *testing.T) {
 		t.Fatal(err, len(got))
 	}
 	broken := io.MultiReader(bytes.NewReader(make([]byte, s3Part+5)), failing{})
-	if err := s.Put(t.Context(), "broken", broken); err == nil || *aborted != 1 || objects["/bucket/exports/broken"] != nil {
+	if err := s.Put(t.Context(), "broken", "x.zip", broken); err == nil || *aborted != 1 || objects["/bucket/exports/broken"] != nil {
 		t.Fatal("a broken file must not appear", err, *aborted)
 	}
 	if err := s.Delete(t.Context(), "f"); err != nil || objects["/bucket/exports/f"] != nil {
 		t.Fatal(err)
 	}
-	link, err := s.Link(t.Context(), "f", "使用日志 2026-12.zip", 5*time.Minute)
-	if err != nil || !strings.Contains(link, "X-Amz-Expires=300") || !strings.Contains(link, "response-content-disposition=attachment") {
-		t.Fatal(link, err)
+	if err := s.Put(t.Context(), "chunk", "", bytes.NewReader([]byte("x"))); err != nil || headers["/bucket/exports/chunk"].Get("Content-Disposition") != "" {
+		t.Fatal(err)
 	}
 }
 

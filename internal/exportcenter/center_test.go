@@ -23,7 +23,7 @@ type memory struct {
 	m  map[string][]byte
 }
 
-func (s *memory) Put(_ context.Context, k string, r io.Reader) error {
+func (s *memory) Put(_ context.Context, k, name string, r io.Reader) error {
 	b, err := io.ReadAll(r)
 	if err != nil {
 		return err
@@ -156,7 +156,7 @@ func start(t *testing.T, db *pgxpool.Pool, f *fake, o Objects) *Center {
 }
 
 func request(group int64, key string, days int) Request {
-	r := Request{GroupID: group, Kind: "logs", Key: key, Title: key, Name: key + ".zip", Keep: time.Hour, Spec: json.RawMessage(`{}`)}
+	r := Request{GroupID: group, Kind: "logs", Folder: "a", Key: key, Title: key, Name: key + ".zip", Keep: time.Hour, Spec: json.RawMessage(`{}`)}
 	for d := range days {
 		r.Parts = append(r.Parts, fmt.Sprintf("2026-12-%02d.csv", d+1))
 	}
@@ -258,7 +258,7 @@ func TestExportSurvivesRestartsAndErrors(t *testing.T) {
 	if o.keys() != 1 {
 		t.Fatal(o.keys())
 	}
-	if _, err := db.Exec(t.Context(), "UPDATE export_tasks SET expires_at=now()"); err != nil {
+	if _, err := db.Exec(t.Context(), "UPDATE export_tasks SET expires_at=now()-interval '2 hours'"); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ = c.Get(t.Context(), 1, v.ID); v.State != Expired {
@@ -294,11 +294,11 @@ type cancelOnPut struct {
 	cancel func(id string)
 }
 
-func (s *cancelOnPut) Put(ctx context.Context, k string, r io.Reader) error {
+func (s *cancelOnPut) Put(ctx context.Context, k, name string, r io.Reader) error {
 	if name, ok := strings.CutPrefix(k, "files/"); ok {
 		s.cancel(strings.TrimSuffix(path.Base(name), path.Ext(name)))
 	}
-	return s.memory.Put(ctx, k, r)
+	return s.memory.Put(ctx, k, name, r)
 }
 
 func TestCancelDuringTheUploadLeavesNoFile(t *testing.T) {
@@ -474,14 +474,14 @@ func TestSmallFilesExpireAndLeaveTheList(t *testing.T) {
 		t.Fatal(err)
 	}
 	bill := request(1, "bill", 0)
-	bill.Kind, bill.Name, bill.Query = "bills", "a.xlsx", "period=day"
+	bill.Kind, bill.Folder, bill.Name, bill.Query = "bills", "b", "a.xlsx", "period=day"
 	began := time.Now()
 	v, err := c.Create(t.Context(), bill)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v = await(t, c, 1, v.ID, Ready)
-	if time.Since(began) > 5*time.Second || v.Bytes != 8 || !strings.HasPrefix(v.ObjectKey, "files/bills/") || !strings.HasSuffix(v.ObjectKey, "/g1/"+v.ID+".xlsx") {
+	if time.Since(began) > 5*time.Second || v.Bytes != 8 || v.ObjectKey != "files/b/"+v.ID+".xlsx" {
 		t.Fatal(time.Since(began), v)
 	}
 	if b, err := o.Get(t.Context(), v.ObjectKey); err != nil || string(b) != "one file" {
@@ -501,6 +501,13 @@ func TestSmallFilesExpireAndLeaveTheList(t *testing.T) {
 	}
 	if v, _ = c.Get(t.Context(), 1, v.ID); v.State != Expired || v.Query != bill.Query {
 		t.Fatal(v)
+	}
+	// A link given out in the last minute still finds its file.
+	if err := c.sweep(t.Context()); err != nil || !o.has(v.ObjectKey) {
+		t.Fatal("the file went before the links to it", err)
+	}
+	if _, err := db.Exec(t.Context(), "UPDATE export_tasks SET expires_at=now()-interval '61 minutes' WHERE id=$1", v.ID); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.Remove(t.Context(), 2, v.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatal("another customer removed it", err)

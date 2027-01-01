@@ -1,21 +1,25 @@
 package monitor
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,8 +30,8 @@ import (
 //go:embed portal_export_center.js
 var portalExportCenterJS string
 
-// Kinds are folders in the bucket, each with its own lifecycle rule. Records
-// are large and quickly made again; bills are kept over a monthly settlement.
+// Records are large and quickly made again; bills are kept over a monthly
+// settlement.
 const (
 	portalExportLogs       = "logs"
 	portalExportDetails    = "bill-details"
@@ -38,8 +42,12 @@ var portalExportKeep = map[string]time.Duration{
 	portalExportLogs: 7 * 24 * time.Hour, portalExportDetails: 30 * 24 * time.Hour, portalExportStatements: 30 * 24 * time.Hour,
 }
 
+// Folders in the bucket by how long the files are kept, for its lifecycle
+// rules. They are part of the download address and give nothing away.
+var portalExportFolder = map[string]string{portalExportLogs: "a", portalExportDetails: "b", portalExportStatements: "b"}
+
 const (
-	portalExportLinkTTL     = 5 * time.Minute
+	portalExportLinkTTL     = 30 * time.Minute // to start or resume; files outlive it by more
 	portalExportListSize    = 50
 	portalExportRequestTime = 12 * time.Second
 	// Up to this many records the log is one CSV, the most a direct download
@@ -48,11 +56,13 @@ const (
 )
 
 type portalExportLinks interface {
-	Link(ctx context.Context, key, name string, valid time.Duration) (string, error)
+	Link(key string, valid time.Duration) (string, error)
 }
 
 // portalExports is nil until the export center is configured and connected.
 type portalExports struct {
+	once       sync.Once           // reads config
+	config     *exportCenterConfig // nil: off
 	mu         sync.RWMutex
 	center     *exportcenter.Center
 	links      portalExportLinks
@@ -62,22 +72,75 @@ type portalExports struct {
 
 type exportCenterConfig struct {
 	dsn, bucket, region, endpoint string
+	accessKey, secretKey          string // empty: the same AWS account as the rest
+	links                         portalExportLinks
+	everyone                      bool
+	groups                        map[int64]bool
 }
 
-// The center is on when both the database and the bucket are set. The endpoint
-// is only for a local S3 substitute.
-func loadExportCenterConfig(getenv func(string) string, region string) (exportCenterConfig, bool) {
-	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
-	c := exportCenterConfig{dsn: get("MONITOR_EXPORT_PG_DSN"), bucket: get("MONITOR_EXPORT_S3_BUCKET"), region: region, endpoint: get("MONITOR_EXPORT_S3_ENDPOINT")}
-	if r := get("MONITOR_EXPORT_S3_REGION"); r != "" {
-		c.region = r
+// loadExportCenterConfig returns nil when nothing is set. A half or wrong
+// configuration is an error: the center stays off rather than, say, open to
+// every customer or without its download domain.
+func loadExportCenterConfig(getenv func(string) string, region string) (*exportCenterConfig, error) {
+	get := func(k string) string { return strings.TrimSpace(getenv("MONITOR_EXPORT_" + k)) }
+	required := []string{"PG_DSN", "S3_BUCKET", "DOWNLOAD_URL", "DOWNLOAD_KEY_ID", "DOWNLOAD_KEY", "GROUPS"}
+	var missing []string
+	for _, k := range required {
+		if get(k) == "" {
+			missing = append(missing, "MONITOR_EXPORT_"+k)
+		}
 	}
-	return c, c.dsn != "" && c.bucket != "" && c.region != ""
+	if len(missing) == len(required) {
+		return nil, nil
+	}
+	if len(missing) > 0 {
+		return nil, errors.New("not set: " + strings.Join(missing, ", "))
+	}
+	c := &exportCenterConfig{dsn: get("PG_DSN"), bucket: get("S3_BUCKET"), region: cmp.Or(get("S3_REGION"), region), endpoint: get("S3_ENDPOINT"),
+		accessKey: get("AWS_ACCESS_KEY_ID"), secretKey: get("AWS_SECRET_ACCESS_KEY"), groups: map[int64]bool{}}
+	if c.region == "" {
+		return nil, errors.New("not set: MONITOR_EXPORT_S3_REGION")
+	}
+	if (c.accessKey == "") != (c.secretKey == "") {
+		return nil, errors.New("set both MONITOR_EXPORT_AWS_ACCESS_KEY_ID and MONITOR_EXPORT_AWS_SECRET_ACCESS_KEY, or neither")
+	}
+	// One line, as an environment file needs it.
+	key, err := base64.StdEncoding.DecodeString(get("DOWNLOAD_KEY"))
+	if err != nil {
+		return nil, errors.New("MONITOR_EXPORT_DOWNLOAD_KEY is not base64")
+	}
+	if c.links, err = exportcenter.NewLinks(get("DOWNLOAD_URL"), get("DOWNLOAD_KEY_ID"), key); err != nil {
+		return nil, err
+	}
+	if c.everyone = get("GROUPS") == "all"; c.everyone {
+		return c, nil
+	}
+	for _, x := range strings.Split(get("GROUPS"), ",") {
+		id, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		if err != nil || id <= 0 {
+			return nil, errors.New("MONITOR_EXPORT_GROUPS must be all, or customer numbers separated by commas")
+		}
+		c.groups[id] = true
+	}
+	return c, nil
 }
 
-func (m *Monitor) exportCenterEnabled() bool {
-	_, ok := loadExportCenterConfig(os.Getenv, m.cfg.AWSRegion)
-	return ok || m.exportCenter() != nil
+func (m *Monitor) exportCenterConfig() *exportCenterConfig {
+	m.exports.once.Do(func() {
+		c, err := loadExportCenterConfig(os.Getenv, m.cfg.AWSRegion)
+		if err != nil {
+			slog.Error("导出中心配置有误，未启用", "err", err)
+		}
+		m.exports.config = c
+	})
+	return m.exports.config
+}
+
+// exportCenterFor tells whether a customer has the export center. The others
+// keep the direct downloads.
+func (m *Monitor) exportCenterFor(gid int64) bool {
+	c := m.exportCenterConfig()
+	return c != nil && gid > 0 && (c.everyone || c.groups[gid])
 }
 
 func (m *Monitor) exportCenter() *exportcenter.Center {
@@ -89,8 +152,8 @@ func (m *Monitor) exportCenter() *exportcenter.Center {
 // startExportCenter keeps trying: a database outage at startup must not keep
 // Monitor from starting, nor the center from coming back.
 func (m *Monitor) startExportCenter(ctx context.Context) {
-	cfg, ok := loadExportCenterConfig(os.Getenv, m.cfg.AWSRegion)
-	if !ok {
+	cfg := m.exportCenterConfig()
+	if cfg == nil {
 		return
 	}
 	m.goSupervised(ctx, "export_center", func(ctx context.Context) {
@@ -110,7 +173,7 @@ func (m *Monitor) startExportCenter(ctx context.Context) {
 	})
 }
 
-func (m *Monitor) openExportCenter(ctx context.Context, cfg exportCenterConfig) error {
+func (m *Monitor) openExportCenter(ctx context.Context, cfg *exportCenterConfig) error {
 	pg, err := pgxpool.ParseConfig(cfg.dsn)
 	if err != nil {
 		return errors.New("invalid MONITOR_EXPORT_PG_DSN")
@@ -121,7 +184,11 @@ func (m *Monitor) openExportCenter(ctx context.Context, cfg exportCenterConfig) 
 	if err != nil {
 		return err
 	}
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.region))
+	load := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(cfg.region)}
+	if cfg.accessKey != "" {
+		load = append(load, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.accessKey, cfg.secretKey, "")))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, load...)
 	if err != nil {
 		db.Close()
 		return err
@@ -135,7 +202,7 @@ func (m *Monitor) openExportCenter(ctx context.Context, cfg exportCenterConfig) 
 	setup, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err = exportcenter.Migrate(setup, db); err == nil {
-		err = m.useExportCenter(ctx, db, objects, objects, exportcenter.Options{})
+		err = m.useExportCenter(ctx, db, objects, cfg.links, exportcenter.Options{})
 	}
 	if err != nil {
 		db.Close()
@@ -177,6 +244,10 @@ func (m *Monitor) stopExportCenter(ctx context.Context) bool {
 func (m *Monitor) registerExportCenter(r *gin.Engine) {
 	api := r.Group("/api/exports", m.requirePortal(true), func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
+		if !m.exportCenterFor(c.GetInt64("portalGID")) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
 		center := m.exportCenter()
 		if center == nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "导出中心暂不可用，请稍后再试"})
@@ -311,7 +382,7 @@ func (m *Monitor) exportRecordsRequest(c *gin.Context) (req exportcenter.Request
 	if spec.Bill {
 		join = 0 // the summary is a table of its own
 	}
-	return exportcenter.Request{GroupID: gid, Kind: kind, JoinRows: join, Key: portalExportKey(key), Title: label + " " + portalExportRange(spec.Start, end), Detail: portalExportDetail(domain, filters), Name: name,
+	return exportcenter.Request{GroupID: gid, Kind: kind, Folder: portalExportFolder[kind], JoinRows: join, Key: portalExportKey(key), Title: label + " " + portalExportRange(spec.Start, end), Detail: portalExportDetail(domain, filters), Name: name,
 		Query: c.Request.URL.Query().Encode(), Spec: raw, Parts: parts, Keep: portalExportKeep[kind]}, true
 }
 
@@ -504,7 +575,7 @@ func (m *Monitor) exportDownload(c *gin.Context) {
 	m.exports.mu.RLock()
 	links := m.exports.links
 	m.exports.mu.RUnlock()
-	link, err := links.Link(ctx, t.ObjectKey, t.Name, portalExportLinkTTL)
+	link, err := links.Link(t.ObjectKey, portalExportLinkTTL)
 	if err != nil {
 		exportFail(c, err)
 		return
@@ -513,9 +584,10 @@ func (m *Monitor) exportDownload(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "url": link})
 }
 
-// portalExportPage adds the export center to the page when it is configured.
-func (m *Monitor) portalExportCenterPage(html string) string {
-	if !m.exportCenterEnabled() {
+// portalExportCenterPage adds the export center to the page of a customer who
+// has it.
+func (m *Monitor) portalExportCenterPage(gid int64, html string) string {
+	if !m.exportCenterFor(gid) {
 		return html
 	}
 	return strings.Replace(html, "</body>", "<script>"+portalExportCenterJS+"</script></body>", 1)

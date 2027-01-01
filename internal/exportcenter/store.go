@@ -122,14 +122,15 @@ func (s store) create(ctx context.Context, tx pgx.Tx, r Request, limits [2]int) 
 		return Task{}, false, err
 	}
 	t, err = scanTask(tx.QueryRow(ctx, "INSERT INTO export_tasks (id,group_id,kind,request_key,title,detail,name,query,keep_seconds,object_key,spec,parts,join_rows) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING "+taskColumns,
-		hex.EncodeToString(id), r.GroupID, r.Kind, r.Key, r.Title, r.Detail, r.Name, r.Query, int64(r.Keep/time.Second), objectKey(r, hex.EncodeToString(id), time.Now()), r.Spec, parts, r.JoinRows))
+		hex.EncodeToString(id), r.GroupID, r.Kind, r.Key, r.Title, r.Detail, r.Name, r.Query, int64(r.Keep/time.Second), objectKey(r, hex.EncodeToString(id)), r.Spec, parts, r.JoinRows))
 	return t, err == nil, err
 }
 
-// objectKey is files/<kind>/<year>/<month>/g<customer>/<task>.<ext>: the kind
-// comes first because the bucket's lifecycle rules go by prefix.
-func objectKey(r Request, id string, at time.Time) string {
-	return fmt.Sprintf("files/%s/%s/g%d/%s%s", r.Kind, at.In(beijing).Format("2006/01"), r.GroupID, id, path.Ext(r.Name))
+// objectKey is files/<folder>/<task>.<ext>. Customers see it in the download
+// address, so it tells nothing; the task leads to the rest. The folder is there
+// because the bucket's lifecycle rules go by prefix.
+func objectKey(r Request, id string) string {
+	return filesRoot + r.Folder + "/" + id + path.Ext(r.Name)
 }
 
 // joined gives the task the name and the key of a CSV. It comes before the

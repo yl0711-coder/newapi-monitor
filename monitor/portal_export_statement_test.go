@@ -38,6 +38,7 @@ func TestExportCenterServesAllBillTypes(t *testing.T) {
 	m, svc, bills, cookie, _ := periodTestService(t, simpleCST(2026, 11, 6, 12))
 	files := &exportMemory{m: map[string][]byte{}}
 	m.useExportStatements(svc)
+	exportTestCustomers(m, mustGroup(t, m))
 	if err := m.useExportCenter(context.Background(), db, files, files, exportcenter.Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestExportCenterServesAllBillTypes(t *testing.T) {
 				break
 			}
 		}
-		if !strings.HasSuffix(last.Name, name) || last.Keep != 30*24*time.Hour || !strings.HasPrefix(last.ObjectKey, "files/bills/") {
+		if !strings.HasSuffix(last.Name, name) || last.Keep != 30*24*time.Hour || !strings.HasPrefix(last.ObjectKey, "files/b/") {
 			t.Fatal(last)
 		}
 		got, _ := files.Get(t.Context(), last.ObjectKey)

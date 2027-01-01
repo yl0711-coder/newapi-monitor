@@ -142,6 +142,6 @@ func (m *Monitor) exportStatementRequest(c *gin.Context) (exportcenter.Request, 
 		return exportcenter.Request{}, false
 	}
 	domain := m.portalExportDomain(c.Request.Context(), gid, portalMainDomain) // the only one billed here
-	return exportcenter.Request{GroupID: gid, Kind: portalExportStatements, Key: portalExportKey(spec), Title: f.title, Detail: portalExportDetail(domain, ""), Name: portalExportFilename(f.account, f.content, f.period, domain, false, ".xlsx"),
+	return exportcenter.Request{GroupID: gid, Kind: portalExportStatements, Folder: portalExportFolder[portalExportStatements], Key: portalExportKey(spec), Title: f.title, Detail: portalExportDetail(domain, ""), Name: portalExportFilename(f.account, f.content, f.period, domain, false, ".xlsx"),
 		Query: url.Values{"period": {period}}.Encode(), Spec: spec, Keep: portalExportKeep[portalExportStatements]}, true
 }

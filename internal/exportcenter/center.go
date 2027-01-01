@@ -23,6 +23,7 @@ type Options struct {
 	PerGroup  int           // unfinished tasks per customer
 	PerSmall  int           // the same for single small files
 	History   time.Duration // a finished task stays listed
+	Grace     time.Duration // an expired file stays for the links already given out
 	MaxStalls int           // failures in a row without any progress
 	RetryWait func(stalls int) time.Duration
 	Rescue    time.Duration // a turn whose process died is taken over after this
@@ -40,6 +41,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.History <= 0 {
 		o.History = 90 * 24 * time.Hour
+	}
+	if o.Grace <= 0 {
+		o.Grace = time.Hour
 	}
 	if o.PerGroup <= 0 {
 		o.PerGroup = 3
@@ -122,7 +126,7 @@ func (c *Center) Stop(ctx context.Context) error {
 }
 
 func (c *Center) Create(ctx context.Context, r Request) (Task, error) {
-	if r.GroupID <= 0 || r.Key == "" || r.Kind == "" || r.Name == "" || r.Keep < time.Second {
+	if r.GroupID <= 0 || r.Key == "" || r.Kind == "" || r.Folder == "" || r.Name == "" || r.Keep < time.Second {
 		return Task{}, errors.New("invalid export request")
 	}
 	var t Task
@@ -230,7 +234,7 @@ func (c *Center) advance(ctx context.Context, t Task) error {
 		if err != nil {
 			return err
 		}
-		if err = c.objects.Put(ctx, t.ObjectKey, newReader(b)); err != nil {
+		if err = c.objects.Put(ctx, t.ObjectKey, t.Name, newReader(b)); err != nil {
 			return err
 		}
 		return c.ready(ctx, t, int64(len(b)))
@@ -256,7 +260,7 @@ func (c *Center) advance(ctx context.Context, t Task) error {
 			return err
 		}
 		chunk := Chunk{Key: "chunks/" + t.ID + "/" + strconv.Itoa(t.Seq), Size: p.Size, Packed: int64(len(p.Data)), CRC: p.CRC}
-		if err = c.objects.Put(ctx, chunk.Key, newReader(p.Data)); err != nil {
+		if err = c.objects.Put(ctx, chunk.Key, "", newReader(p.Data)); err != nil {
 			return err
 		}
 		if t, err = c.store.saveChunk(ctx, t, chunk, page); err != nil {
@@ -295,7 +299,7 @@ func (c *Center) finish(ctx context.Context, t Task) error {
 	r, w := io.Pipe()
 	count := &countingWriter{w: w}
 	go func() { w.CloseWithError(write(ctx, count, files, t.CreatedAt, c.objects.Get)) }()
-	err = c.objects.Put(ctx, t.ObjectKey, r)
+	err = c.objects.Put(ctx, t.ObjectKey, t.Name, r)
 	_ = r.CloseWithError(errStopped)
 	if err != nil {
 		return err
@@ -358,9 +362,9 @@ func (c *Center) sweep(ctx context.Context) error {
 	if _, err := c.store.db.Exec(ctx, "DELETE FROM export_tasks WHERE cleaned AND finished_at<now()-make_interval(secs=>$1)", c.opt.History.Seconds()); err != nil {
 		return err
 	}
-	rows, err := c.store.db.Query(ctx, `SELECT id,seq,object_key,(state<>'ready' OR expires_at<=now()) FROM export_tasks
-		WHERE NOT cleaned AND state NOT IN ('queued','running') AND (state<>'ready' OR expires_at<=now()
-		OR EXISTS(SELECT 1 FROM export_chunks k WHERE k.task_id=id)) AND finished_at<now()-interval '1 minute' LIMIT 50`)
+	rows, err := c.store.db.Query(ctx, `SELECT id,seq,object_key,(state<>'ready' OR expires_at<=now()-make_interval(secs=>$1)) FROM export_tasks
+		WHERE NOT cleaned AND state NOT IN ('queued','running') AND (state<>'ready' OR expires_at<=now()-make_interval(secs=>$1)
+		OR EXISTS(SELECT 1 FROM export_chunks k WHERE k.task_id=id)) AND finished_at<now()-interval '1 minute' LIMIT 50`, c.opt.Grace.Seconds())
 	if err != nil {
 		return err
 	}

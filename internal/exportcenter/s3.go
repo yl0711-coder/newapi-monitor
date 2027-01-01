@@ -30,20 +30,28 @@ func NewS3(client *s3.Client, bucket, prefix string) *S3 { return &S3{client, bu
 func (s *S3) key(k string) *string { return aws.String(s.prefix + k) }
 
 // Put uploads in parts, holding one part in memory. Nothing becomes visible
-// under the key when it fails.
-func (s *S3) Put(ctx context.Context, key string, body io.Reader) error {
+// under the key when it fails. The name is what a browser saves the file as;
+// it stays with the file, out of the download address.
+func (s *S3) Put(ctx context.Context, key, name string, body io.Reader) error {
+	var save *string
+	if name != "" {
+		save = aws.String(mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	}
+	kind, cache := aws.String("application/octet-stream"), aws.String("private")
 	buf := make([]byte, s3Part)
 	n, err := io.ReadFull(body, buf)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		ctx, cancel := context.WithTimeout(ctx, s3Timeout)
 		defer cancel()
-		_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &s.bucket, Key: s.key(key), Body: bytes.NewReader(buf[:n]), ServerSideEncryption: types.ServerSideEncryptionAes256})
+		_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &s.bucket, Key: s.key(key), Body: bytes.NewReader(buf[:n]),
+			ContentDisposition: save, ContentType: kind, CacheControl: cache, ServerSideEncryption: types.ServerSideEncryptionAes256})
 		return err
 	}
 	if err != nil {
 		return err
 	}
-	up, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: s.key(key), ServerSideEncryption: types.ServerSideEncryptionAes256})
+	up, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: s.key(key),
+		ContentDisposition: save, ContentType: kind, CacheControl: cache, ServerSideEncryption: types.ServerSideEncryptionAes256})
 	if err != nil {
 		return err
 	}
@@ -103,14 +111,4 @@ func (s *S3) Get(ctx context.Context, key string) ([]byte, error) {
 func (s *S3) Delete(ctx context.Context, key string) error {
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: s.key(key)})
 	return err
-}
-
-// Link lets a browser fetch one file for a short time.
-func (s *S3) Link(ctx context.Context, key, name string, valid time.Duration) (string, error) {
-	r, err := s3.NewPresignClient(s.client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: s.key(key),
-		ResponseContentDisposition: aws.String(mime.FormatMediaType("attachment", map[string]string{"filename": name}))}, s3.WithPresignExpires(valid))
-	if err != nil {
-		return "", err
-	}
-	return r.URL, nil
 }

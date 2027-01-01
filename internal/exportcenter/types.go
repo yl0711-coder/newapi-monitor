@@ -55,7 +55,8 @@ type Chunk struct {
 // read the same rows on every run.
 type Request struct {
 	GroupID int64
-	Kind    string // the folder in the bucket
+	Kind    string
+	Folder  string // in the bucket, and seen in the download address
 	Key     string // equal requests share one unfinished task
 	Title   string
 	Detail  string // the filters in use
@@ -118,7 +119,8 @@ type Source interface {
 }
 
 type Objects interface {
-	Put(ctx context.Context, key string, body io.Reader) error
+	// Put stores a file; name is what a browser saves it as, if it is one to download.
+	Put(ctx context.Context, key, name string, body io.Reader) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	Delete(ctx context.Context, key string) error
 }
