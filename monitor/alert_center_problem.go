@@ -85,14 +85,25 @@ func acProblemOf(row LogChainRow) acProblem {
 	return acProblem{Channel: row.ChannelID, Customer: row.UserID, ChannelName: acSafeName(row.ChannelName), CustomerName: acSafeName(row.Member), Group: acSafeName(row.Group), Model: acSafeName(row.ModelName), Reason: key, Label: label}
 }
 
+// Source reads start at least two seconds apart, so the queue needs its own
+// budget: sharing the query's two seconds starved alerts while Token caught up.
+// At most four pages a minute are read, which keeps the high lane bounded.
+const (
+	acSourceWait  = 5 * time.Second
+	acSourceQuery = 2 * time.Second
+)
+
 // Reserve both shared permits together. Never keep the interactive lane while
 // waiting for a bulk slot. Handoff to the next interactive request on contention.
-func (m *Monitor) acProblemRead(ctx context.Context, read func() error) error {
+func (m *Monitor) acProblemRead(ctx context.Context, read func(context.Context) error) error {
 	if m.prodDB == nil || !m.acEvaluating() || m.usageInteractiveWaiters.Load() > 0 {
 		return errWBForbidden
 	}
 	const slots = sourceUsageSlot | sourceBackgroundSlot
-	if err := m.acquireSourceSlots(ctx, slots, backgroundSourceLow); err != nil {
+	wait, stop := context.WithTimeout(ctx, acSourceWait)
+	err := m.acquireSourceSlots(wait, slots, backgroundSourceHigh)
+	stop()
+	if err != nil {
 		return err
 	}
 	defer m.releaseSourceSlots(slots)
@@ -106,10 +117,12 @@ func (m *Monitor) acProblemRead(ctx context.Context, read func() error) error {
 	if m.usageInteractiveWaiters.Load() > 0 {
 		return errWBLimit
 	}
-	if err := read(); err != nil {
+	query, cancel := context.WithTimeout(ctx, acSourceQuery)
+	defer cancel()
+	if err := read(query); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := query.Err(); err != nil {
 		return err
 	}
 	at := time.Now()
@@ -145,13 +158,11 @@ func (m *Monitor) acProblemDetail(ctx context.Context, s logChainScope, channels
 }
 
 func (m *Monitor) acReadProblemPage(ctx context.Context, s logChainScope, channels, ids []int64, proof acObjectVersion, tail acLiveHashes) ([]LogChainRow, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	s.Anomaly = anomalyErrAnom
 	s.deferListFaultRefresh = true
 	var rows []LogChainRow
 	var more bool
-	err := m.acProblemRead(ctx, func() error {
+	err := m.acProblemRead(ctx, func(ctx context.Context) error {
 		var err error
 		switch {
 		case proof != nil || tail != nil:
@@ -170,6 +181,8 @@ func (m *Monitor) acReadProblemPage(ctx context.Context, s logChainScope, channe
 	if err != nil {
 		return nil, false, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	if err = m.attachChannelSnaps(ctx, rows); err != nil {
 		return nil, false, err
 	}
@@ -957,10 +970,8 @@ func (v acObjectVersion) matches(rs *sql.Rows) (bool, error) {
 }
 
 func (m *Monitor) acVerifyVersion(ctx context.Context, scope logChainScope, channels []int64, version acObjectVersion) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	var same bool
-	err := m.acProblemRead(ctx, func() error {
+	err := m.acProblemRead(ctx, func(ctx context.Context) error {
 		q, args, err := m.acVersionQuery(scope, channels, version)
 		if err != nil {
 			return err

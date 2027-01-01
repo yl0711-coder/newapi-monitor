@@ -366,7 +366,7 @@ func (m *Monitor) acPrepareSources(ctx context.Context, now time.Time, rules []a
 		}
 	}
 	if len(counters) > 0 {
-		work, cancel := context.WithTimeout(ctx, 7*time.Second)
+		work, cancel := context.WithTimeout(ctx, 14*time.Second)
 		defer cancel()
 		in.ProjectionError = m.acProjectProblems(work, now.Unix(), counters, in) != nil
 	}
