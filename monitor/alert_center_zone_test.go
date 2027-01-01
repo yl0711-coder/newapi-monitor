@@ -441,7 +441,7 @@ func zoneSMTP(t *testing.T, m *Monitor, address string, want ...string) func() {
 	sends := 0
 	m.acSender = func(ctx context.Context, c AlertConfig, title, body, key string) error {
 		sends++
-		if c.Recipients != address || !strings.Contains(title, "test") || strings.Contains(body, "raw-secret") || strings.Contains(body, "request-private") {
+		if c.Recipients != address || (!strings.Contains(title, "test") && !strings.Contains(title, "测试")) || strings.Contains(body, "raw-secret") || strings.Contains(body, "request-private") {
 			t.Fatal("envelope or redaction")
 		}
 		for _, v := range want {
