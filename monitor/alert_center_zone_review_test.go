@@ -312,6 +312,14 @@ func checkReviewZoneQueueIsolation(t *testing.T) {
 func checkReviewZoneTestVersion(t *testing.T) {
 	m, router := wbFixture(t)
 	sent := revZoneSetup(t, m)
+	m.cfg.AlertCenter = AlertCenterSettings{
+		Environment:    "acceptance-8204",
+		Enabled:        true,
+		Evaluate:       true,
+		TestNotify:     true,
+		TestRecipients: "maintenance@example.invalid",
+	}
+	m.cfg.AlertsDisabled = true
 	z := revZone("maintenance")
 	path := "/alert-center/zones/maintenance/"
 	var v1, v2 acZone
@@ -855,6 +863,14 @@ func checkReviewZoneReminderControls(t *testing.T) {
 func checkReviewZoneCredential(t *testing.T) {
 	m, router := wbFixture(t)
 	revZoneSetup(t, m)
+	m.cfg.AlertCenter = AlertCenterSettings{
+		Environment:    "acceptance-8204",
+		Enabled:        true,
+		Evaluate:       true,
+		TestNotify:     true,
+		TestRecipients: "maintenance@example.invalid",
+	}
+	m.cfg.AlertsDisabled = true
 	path := "/alert-center/zones/maintenance/"
 	wbCall(t, m, router, path+"save", revZone("maintenance"), nil, 200)
 	wbCall(t, m, router, path+"test", map[string]any{"version": 1}, nil, 200)
