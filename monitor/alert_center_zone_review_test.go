@@ -316,6 +316,8 @@ func checkReviewZoneTestVersion(t *testing.T) {
 		Environment:    "acceptance-8204",
 		Enabled:        true,
 		Evaluate:       true,
+		Notify:         true,
+		SingleOwner:    true,
 		TestNotify:     true,
 		TestRecipients: "maintenance@example.invalid",
 	}
@@ -867,6 +869,8 @@ func checkReviewZoneCredential(t *testing.T) {
 		Environment:    "acceptance-8204",
 		Enabled:        true,
 		Evaluate:       true,
+		Notify:         true,
+		SingleOwner:    true,
 		TestNotify:     true,
 		TestRecipients: "maintenance@example.invalid",
 	}
@@ -874,6 +878,7 @@ func checkReviewZoneCredential(t *testing.T) {
 	path := "/alert-center/zones/maintenance/"
 	wbCall(t, m, router, path+"save", revZone("maintenance"), nil, 200)
 	wbCall(t, m, router, path+"test", map[string]any{"version": 1}, nil, 200)
+	m.cfg.AlertsDisabled = false
 	state := func() string {
 		var d struct{ Zones []acZoneStatus }
 		wbCall(t, m, router, "/alert-center/overview", nil, &d, 200)
