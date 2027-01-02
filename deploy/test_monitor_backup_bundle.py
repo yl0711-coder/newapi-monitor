@@ -141,6 +141,76 @@ class Offload(unittest.TestCase):
     def test_hot_delivery_attempts_are_limited_per_set(self):
         state = self.tmp / "state"; self.assertEqual([bundle.may_retry(state, "x") for _ in range(5)], [True] * 3 + [False] * 2); self.assertTrue(bundle.may_retry(state, "y"))
 
+    def orphan(self, n, **extra):
+        pin = f"pre-migrate-20261227-00000{n}.500000000"
+        for f in ("monitor.db", "usage-facts.db", "manifest.json", "READY", *extra): self.write(self.backup / pin / f, b"x" * 1000)
+        self.verify(pin); return self.backup / pin
+
+    def test_snapshot_of_a_failed_release_goes_after_the_next_stable_one(self):
+        self.make(A, 1); old, later = self.orphan(1), self.orphan(3); self.make(B, 2); self.go(); self.assertTrue(old.exists())
+        self.settle(2); self.s3.fail = True; self.go(); self.assertFalse(old.exists())  # everything was delivered before
+        self.assertFalse((self.backup / f".pre-migrate-verification-{old.name}.json").exists()); self.assertTrue((later / "monitor.db").exists()); self.assertIn("2", self.pins())
+
+    def test_failed_release_snapshot_stays_while_anything_is_unclear(self):
+        self.make(A, 1); old = self.orphan(1); self.make(B, 2); self.settle(2); self.s3.fail = True
+        with self.assertRaises(bundle.ERRORS): self.go()
+        self.assertTrue((old / "monitor.db").exists()); self.s3.fail = False
+        odd = old / "note.txt"; odd.touch()
+        with self.assertRaisesRegex(ValueError, "unexpected files"): self.go()
+        self.assertTrue((old / "monitor.db").exists()); odd.unlink()
+        (self.root / "hand-made").mkdir(); note = self.root / "hand-made/switched.json"; note.write_text(json.dumps({"snapshot": old.name}))
+        self.go(); self.assertTrue((old / "monitor.db").exists()); note.unlink()
+        with self.assertRaisesRegex(ValueError, "in use"): self.go(is_open=lambda p: True)
+        self.assertTrue((old / "monitor.db").exists()); self.assertIn(old.name, self.go()); self.assertFalse(old.exists())
+
+    def test_short_receiver_space_is_noted_until_it_is_back(self):
+        state = self.tmp / "state"; note = state / "receiver.low"; real = bundle.request; self.addCleanup(setattr, bundle, "request", real)
+        reply = {"room": 5, "need": 6}; bundle.request = lambda *a, **k: reply
+        with contextlib.redirect_stdout(io.StringIO()):
+            bundle.check_receiver(state, []); self.assertEqual(json.loads(note.read_text()), reply)
+            bundle.request = real; bundle.check_receiver(state, ["/bin/false"]); self.assertTrue(note.exists())
+            bundle.request = lambda *a, **k: {"room": 6, "need": 6}; bundle.check_receiver(state, []); self.assertFalse(note.exists())
+
+    def test_receiver_reports_its_space(self):
+        self.make(A, 1); self.go(); got = bundle.request(self.ssh, "space", stdin=-3)
+        size = sum(f.stat().st_size for f in (self.tmp / "remote/release" / A).iterdir())
+        self.assertEqual(got["need"], size * 5 // 4); self.assertGreaterEqual(got["room"], 0)
+
+    def run_main(self, busy="inactive", hour=9, fail=False):
+        """The real run(), with the host modules, systemd, docker and the clock replaced."""
+        from types import ModuleType
+        from unittest import mock
+        state = self.tmp / "state"; (self.root / ".deployment.lock").touch(); cfg = self.tmp / "cfg.json"
+        cfg.write_text(json.dumps(dict(modules=str(self.tmp), state=str(state), releases=str(self.root), aws="aws", bucket="b", owner="0" * 12, ssh=self.ssh)))
+        host, routes = ModuleType("monitor_offsite_host"), ModuleType("monitor_release_routes")
+        host.verified_state, host.release_journal, host.guard_space = (lambda p: p), (lambda s: None), (lambda *a: None)
+        host.exclusive, host.receipt = (lambda s: contextlib.nullcontext()), (lambda s, n: (s / n).write_text("1"))
+        routes.inspect = lambda n: ({"State": {"Status": "running", "Health": {"Status": "healthy"}, "StartedAt": "2027-01-02T02:00:00"}, "Config": {"Image": A, "Labels": {}}},)
+        routes.check = lambda *a: (self.backup, 2); real = bundle.subprocess.run
+        def sub(args, **kw): return mock.Mock(stdout=busy + "\n") if args[0] == "systemctl" else real(args, **kw)
+        clock = mock.Mock(wraps=datetime); clock.now = lambda tz: datetime(2027, 1, 2, hour, 35, tzinfo=timezone.utc)
+        def work(*a, **k):
+            if fail: raise ValueError("receiver full")
+            return "ok"
+        with mock.patch.dict(sys.modules, {"monitor_offsite_host": host, "monitor_release_routes": routes}), mock.patch.object(bundle.subprocess, "run", sub), \
+                mock.patch.object(bundle, "datetime", clock), mock.patch.object(bundle, "offload", work), mock.patch.object(bundle.time, "time", lambda: self.now), \
+                contextlib.redirect_stdout(io.StringIO()):
+            bundle.run(cfg)
+        return self.receipts()
+    def receipts(self): return sorted(p.name for p in (self.tmp / "state").glob("release.*"))
+
+    def test_giving_way_does_not_clear_a_reported_failure(self):
+        d, _ = self.make(A, 1)
+        with self.assertRaises(ValueError): self.run_main(fail=True)
+        self.assertEqual(self.run_main(hour=5), ["release.failed"])                      # daily window, still here
+        self.assertEqual(self.run_main(busy="activating"), ["release.failed"])
+        (d / "offloaded.json").write_text("{}"); self.assertEqual(self.run_main(), ["release.ok"])
+
+    def test_waiting_for_the_daily_backup_is_not_endless(self):
+        self.make(A, 1); self.assertEqual(self.run_main(busy="activating"), []); self.now = T + HOUR + bundle.STALLED_SECONDS
+        with self.assertRaisesRegex(ValueError, "still not delivered"): self.run_main(busy="activating")
+        self.assertEqual(self.receipts(), ["release.failed"])
+
     def test_any_failure_keeps_everything(self):
         self.make(A, 1); self.settle(1); ok = self.ssh
         for change in ("s3", "checksum", "ssh"):

@@ -136,6 +136,26 @@ class Delivery(unittest.TestCase):
             return self.root
         daily.wait_for_today(root, NOW + timedelta(hours=1), "05:40", now=lambda: t[0], sleep=sleep); self.assertEqual(len(calls), 3)
 
+    def test_set_from_before_the_slot_makes_room_for_todays(self):
+        early = "20261226-035134.000000001"; self.make(early); real = daily.wait_for_today; self.addCleanup(setattr, daily, "wait_for_today", real); seen = []
+        def wait(*a, **k): seen.append((self.local(), self.remote(), self.state())); self.make(self.NEW)
+        daily.wait_for_today = wait; self.cfg["slot"] = "05:40"
+        go = lambda: daily.run(self.cfg, (host, publisher, runtime, arch), lambda: self.root, self.s3, wait_seconds=60, now=lambda: NOW)
+        go(); self.assertEqual(seen, [([], [early], [])]); self.assertEqual((self.local(), self.remote()), ([], [early, self.NEW]))
+
+    def test_old_set_that_cannot_leave_does_not_stop_todays(self):
+        early = "20261226-035134.000000001"; self.make(early); self.s3.fail = True
+        real = daily.wait_for_today; self.addCleanup(setattr, daily, "wait_for_today", real); self.cfg["slot"] = "05:40"
+        def wait(*a, **k): self.assertEqual((self.local(), self.state()), ([early], [])); self.s3.fail = False; self.make(self.NEW)
+        daily.wait_for_today = wait
+        daily.run(self.cfg, (host, publisher, runtime, arch), lambda: self.root, self.s3, wait_seconds=60, now=lambda: NOW)
+        self.assertEqual((self.local(), self.state()), ([], ["offsite.ok", "shortterm.ok"]))
+
+    def test_old_set_is_left_alone_while_monitor_writes_or_checks(self):
+        self.make("20261226-035134.000000001"); self.cfg["slot"] = "05:40"
+        go = lambda ok: daily.clear_older(self.cfg, (host, publisher, runtime, arch), lambda: self.root, self.s3, self.tmp / "state", lambda: NOW, lambda p: ok)
+        go(False); (self.root / ".token-meter-x.tmp").touch(); go(True); self.assertEqual((len(self.local()), self.remote(), self.s3.objects), (1, [], {}))
+
     def test_unverified_set_is_not_delivered(self):
         self.make(self.OLD); p = self.make(self.NEW)
         with self.assertRaisesRegex(ValueError, "still being verified"): self.run_it(finished=lambda _: False)

@@ -500,6 +500,16 @@ published revision/fingerprint/generation 和 Portal 聚合；日志必须证明
 
 不带该标签的旧镜像必须先有快照文件才能启动。退回旧镜像前二选一：由发布脚本写入 `force_fresh_snapshot` 标记，重新生成快照；或用 `monitor_backup_bundle.py fetch` 取回，把 `snapshot__monitor.db`、`snapshot__usage-facts.db` 放回快照目录并改名为 `monitor.db`、`usage-facts.db`（属主、权限同目录内其他文件），再删除 `OFFLOADED`。
 
+### 上线前的空间检查与自动清理
+
+每次上线前在 Monitor 主机运行 `monitor_release_space.py check --config FILE`，退出码不为 0 就不上线。它要求三件事：本机放得下这次上线备份和下一次每日备份（合计不超过 70%）；短期备份机放得下接下来的备份；上一版的上线备份已送到短期备份机和 S3。紧急修复经负责人同意后可加 `--urgent`，只免去最后一条，空间要求不变。
+
+- 每日备份时间之前留下的成套备份（例如上线后补做的那套），由每日外传任务先送出并清理，避免当天的备份因空间不足被拒绝。
+- 上线备份因给每日备份让路而没有送出时，不清除已有的失败状态；让路累计超过 9 小时按失败处理。
+- 上线失败留下的迁移前快照不属于任何发布目录，不会单独外传。之后的版本稳定、且其上线备份已送到两处后，自动删除。
+- 短期备份机剩余空间不够接收下一套备份时，写入 `receiver.low`，由主机巡检提醒。接收程序须先于外传程序更新；接收程序较旧时只记录“空间未知”，不影响外传。
+- `monitor_release_space.py images --releases DIR` 只列出可以清理的旧镜像，不删除。保留正在使用的镜像和上一版。
+
 ### 迁移前快照回滚
 
 schema 回滚使用 `restore-pre-migration`。`CANDIDATE_IMAGE` 只负责校验/恢复，最终启动必须是与该快照配对的 `OLD_IMAGE`：
