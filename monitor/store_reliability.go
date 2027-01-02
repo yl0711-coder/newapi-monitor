@@ -1776,6 +1776,9 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	}
 	m.storeBackupSetLastSuccess.Store(successAt)
 	m.storeBackupSetVerified.Store(true)
+	if err := writeBackupCompletion(dir, manifest); err != nil {
+		slog.Warn("记录备份完成状态失败，重启后可能重复备份", "err", err)
+	}
 	// Retention re-reads older sets, so it gets its own budget instead of
 	// whatever this backup left over.
 	if err := pruneStoreBackupSetsWithPolicy(storeOperationContext(parent, "backup_set"), dir, m.storeBackupRetention(), m.storeBackupRetentionDays(), now, paths); err != nil {

@@ -1,8 +1,10 @@
 package monitor
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +48,46 @@ func TestTencentResumeLargeMonthAndRejectDrift(t *testing.T) {
 		t.Fatalf("stale checkpoint: %d %v", count, err)
 	}
 }
+
+// Waiting for a request slot between two pages pauses the read with its progress
+// saved; it must not be reported as never having reached the provider.
+func TestTencentQueueTimeoutAfterPagesIsAPause(t *testing.T) {
+	m := newChannelUpstreamTestMonitor(t)
+	t.Cleanup(m.Close)
+	now := time.Date(2026, 12, 17, 18, 0, 0, 0, cstLocation)
+	start := time.Date(2026, 12, 16, 17, 0, 0, 0, cstLocation).Unix()
+	rows := make([]tencentBillItem, 3*tencentBillPageSize)
+	for i := range rows {
+		rows[i] = tencentMinuteRow(fmt.Sprint("row", i), "2026-12-16 17:03:00", "0.00000001", "0.001")
+	}
+	_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{"2026-12": rows})
+	base := client.Transport
+	allowed := 0
+	client.Transport = tencentQueueFixture(func(r *http.Request) (*http.Response, error) {
+		if allowed--; allowed < 0 {
+			return nil, &upstreamLocalQueueError{err: context.DeadlineExceeded}
+		}
+		return base.RoundTrip(r)
+	})
+	run := func(pages int) error {
+		allowed = pages
+		_, err := m.fetchTencentUsageWindow(t.Context(), client, tencentFixtureAccount, tencentFixtureCred, start, start+3600, newUpstreamUsageRequestPacer(60, 0))
+		return err
+	}
+	if err := run(2); !errors.Is(err, errTencentBillPending) {
+		t.Fatalf("saved progress reported as %v", err)
+	}
+	if err := run(0); !isUpstreamLocalQueueTimeout(err) {
+		t.Fatalf("no progress reported as %v", err)
+	}
+	if err := run(4); err != nil { // Two boundary checks, the last page, the end.
+		t.Fatalf("did not resume: %v", err)
+	}
+}
+
+type tencentQueueFixture func(*http.Request) (*http.Response, error)
+
+func (f tencentQueueFixture) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestTencentResumeAtBillMonthBoundary(t *testing.T) {
 	m := newChannelUpstreamTestMonitor(t)

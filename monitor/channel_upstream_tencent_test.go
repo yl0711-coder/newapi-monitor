@@ -481,12 +481,116 @@ func TestTencentSyncPlan(t *testing.T) {
 	}
 }
 
-func TestTencentTailCoversTheBillMonth(t *testing.T) {
-	at := func(month time.Month, d int) int64 { return time.Date(2026, month, d, 0, 0, 0, 0, cstLocation).Unix() }
-	for today, want := range map[int64]int64{at(12, 30): at(12, 1), at(12, 3): at(12, 1), at(12, 2): at(11, 1), at(12, 1): at(11, 1)} {
-		if got := tencentTailFrom(today); got != want {
-			t.Errorf("today %d: tail from %d, want %d", today, got, want)
+// The history lane picks the account up after the day changes, and last month is
+// only replaced once every page of it has been read.
+func TestTencentMonthClosePublishesOnlyACompleteRead(t *testing.T) {
+	m := newChannelUpstreamTestMonitor(t)
+	t.Cleanup(m.Close)
+	now := time.Date(2026, 12, 2, 0, 5, 0, 0, cstLocation)
+	dec := time.Date(2026, 12, 1, 0, 0, 0, 0, cstLocation).Unix()
+	_, client := startTencentBillServer(t, now, map[string][]tencentBillItem{
+		"2026-11": {tencentMinuteRow("nov", "2026-11-30 23:01:00", "1", "1")},
+		"2026-12": {tencentMinuteRow("late", "2026-11-30 23:57:00", "2", "3")},
+	})
+	row := tencentFixtureAccount
+	row.Enabled, row.UsageSyncEnabled, row.UsageStatus, row.UsageBackfillCursor = true, true, upstreamStatusOK, dec
+	old := ChannelUpstreamUsageHour{Domain: row.Domain, HourTs: dec - 3600, BucketSeconds: 3600, Provider: upstreamProviderTencent, SourceKind: upstreamUsageAdapterTencent,
+		Quota: 1, CostUSD: 1, UnitPerUSD: tokenForceLedgerUnit, Provisional: true}
+	if err := errors.Join(m.storeDB.Create(&row).Error, m.storeDB.Create(&old).Error); err != nil {
+		t.Fatal(err)
+	}
+	run := func(at int64, pages int) ChannelUpstreamUsageHour {
+		t.Helper()
+		due, err := m.loadDueUpstreamUsageAccountsForLane(t.Context(), at, 1, upstreamUsageLaneHistory)
+		if err != nil || len(due) != 1 {
+			t.Fatalf("history lane skipped the account: %d %v", len(due), err)
 		}
+		got := due[0]
+		plan, err := m.prioritizeCloudBillSettlement(t.Context(), got, at, planUpstreamUsageSyncForLane(got, at, 90, upstreamUsageLaneHistory))
+		if err != nil || !plan.recentOnly || plan.backfillTo != dec {
+			t.Fatalf("plan %+v %v", plan, err)
+		}
+		fetch := func(ctx context.Context, from, to int64, pacer *upstreamUsageRequestPacer) (upstreamUsageResult, error) {
+			return m.fetchTencentUsageWindow(ctx, client, got, tencentFixtureCred, from, to, pacer)
+		}
+		var retryAt int64
+		if err := m.syncUsageHistoryWindow(t.Context(), &got, plan, at, newUpstreamUsageRequestPacer(pages, 0), fetch, &retryAt); err != nil {
+			t.Fatal(err)
+		}
+		if got.UsageBackfillCursor != dec {
+			t.Fatalf("history cursor moved to %d", got.UsageBackfillCursor)
+		}
+		if err := m.storeDB.Save(&got).Error; err != nil {
+			t.Fatal(err)
+		}
+		var hour ChannelUpstreamUsageHour
+		if err := m.storeDB.First(&hour, "hour_ts = ?", dec-3600).Error; err != nil {
+			t.Fatal(err)
+		}
+		return hour
+	}
+	if h := run(now.Unix(), 2); !h.Provisional || h.CostUSD != 1 {
+		t.Fatalf("partial read published: %+v", h)
+	}
+	if h := run(now.Unix()+15, 60); h.Provisional || h.CostUSD != 3 {
+		t.Fatalf("complete read not published: %+v", h)
+	}
+}
+
+func TestTencentTailCoversTheBillMonth(t *testing.T) {
+	at := func(month time.Month, d, h int) int64 {
+		return time.Date(2026, month, d, h, 30, 0, 0, cstLocation).Unix()
+	}
+	first := func(month time.Month) int64 { return time.Date(2026, month, 1, 0, 0, 0, 0, cstLocation).Unix() }
+	for now, want := range map[int64]int64{
+		at(12, 30, 10): first(12), at(12, 2, 0): first(12), at(12, 1, 9): first(12),
+		at(12, 1, 8): first(11), at(12, 1, 0): first(11), // nothing of December can be published yet
+	} {
+		if got := tencentTailFrom(now); got != want {
+			t.Errorf("at %d: tail from %d, want %d", now, got, want)
+		}
+	}
+}
+
+// Last month is read once more after its last hour settled, by the history lane
+// only, and its own cursor does not move.
+func TestTencentClosesLastMonthOnce(t *testing.T) {
+	m := newChannelUpstreamTestMonitor(t)
+	t.Cleanup(m.Close)
+	nov, dec := time.Date(2026, 11, 1, 0, 0, 0, 0, cstLocation).Unix(), time.Date(2026, 12, 1, 0, 0, 0, 0, cstLocation).Unix()
+	hour := ChannelUpstreamUsageHour{Domain: "tencent.test", HourTs: dec - 3600, BucketSeconds: 3600, Provider: upstreamProviderTencent, SourceKind: upstreamUsageAdapterTencent, Provisional: true}
+	if err := m.storeDB.Create(&hour).Error; err != nil {
+		t.Fatal(err)
+	}
+	row := ChannelUpstreamAccount{Domain: "tencent.test", Provider: upstreamProviderTencent, UsageBackfillCursor: dec}
+	plan := func(now int64, lane upstreamUsageLane) upstreamUsageSyncPlan {
+		t.Helper()
+		p, err := m.prioritizeCloudBillSettlement(t.Context(), row, now, planUpstreamUsageSyncForLane(row, now, 90, lane))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if p := plan(dec+86400-60, upstreamUsageLaneHistory); p.recentOnly {
+		t.Fatalf("closed before the last hour settled: %+v", p)
+	}
+	due := dec + 86400 + 60
+	if p := plan(due, upstreamUsageLaneHistory); p.backfillFrom != nov || p.backfillTo != dec || !p.recentOnly || p.tailTo != 0 {
+		t.Fatalf("last month not closed: %+v", p)
+	}
+	if p := plan(due, upstreamUsageLaneTail); p.tailFrom != dec || p.tailTo != due || p.backfillTo != 0 {
+		t.Fatalf("tail must stay on this month: %+v", p)
+	}
+	row.UsageBackfillNextSyncAt = due + 60
+	if p := plan(due, upstreamUsageLaneHistory); p.backfillTo != 0 {
+		t.Fatalf("retry delay ignored: %+v", p)
+	}
+	row.UsageBackfillNextSyncAt = 0
+	if err := m.storeDB.Model(&hour).Where("1=1").Update("provisional", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if p := plan(due, upstreamUsageLaneHistory); p.recentOnly || p.backfillFrom != dec {
+		t.Fatalf("settled month read again: %+v", p)
 	}
 }
 

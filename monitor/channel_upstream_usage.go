@@ -3047,7 +3047,7 @@ func planUpstreamUsageSync(row ChannelUpstreamAccount, now int64, backfillDays i
 			plan.tailFrom = today - volcengineTailDays*86400
 		}
 		if row.Provider == upstreamProviderTencent {
-			plan.tailFrom = tencentTailFrom(today)
+			plan.tailFrom = tencentTailFrom(now)
 		}
 		if row.Provider == upstreamProviderOrion && plan.tailTo-plan.tailFrom > orionTailMaxSeconds {
 			// Cursor pages are capped per run; a busy day read from midnight

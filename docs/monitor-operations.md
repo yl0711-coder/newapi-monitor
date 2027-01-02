@@ -287,6 +287,8 @@ manifest 还记录编译期 `migration_plan`。同一 plan 后续重启会完整
 
 在线成套备份预算按源文件和 WAL 合计大小计算：前 2 GiB 为 10 分钟，此后每增加 1 GiB（不足按 1 GiB）增加 2 分钟，上限 20 分钟。主库与用量库快照阶段仍使用不超过 10 分钟的上下文，外层提前取消仍生效。排查时分别看 `backup_vacuum_into`、`backup_snapshot_quick_check`、`backup_member_digest` 和 `backup_verify_published_set`；最后一项包含成员摘要检查，计时不要重复累加。此调整不改变迁移、启动、恢复或定时重试策略。
 
+每套备份校验通过后，在备份目录写入完成记录 `.last-backup-set.json`。外传程序在两处异地副本都校验后会删除本机备份集；重启时如果本机已没有该备份集，而完成记录属于同一备份时段、同一迁移计划和同一组源文件，就视为本时段已备份，不再重复整套备份。记录缺失、损坏或不匹配时照常重新备份；备份集仍在本机但校验不通过时，不采用完成记录。完成记录只说明备份曾经成功，不能用于恢复，也不证明异地副本仍然可用。
+
 生产 Compose 把该目录挂到独立 external backup volume，但“external named volume”不自动等于卷外灾备。发布门禁仍要求将已验证备份集加密复制到另一故障域/对象存储，使用受管密钥和不可变保留，并定期恢复到全新卷。未有 external backup age 与 restore-drill age 外部监控时，Monitor 的 `backup_set_verified=true` 只代表本地成套备份成功，不得宣称 DR 达标。
 
 容量不能写死为旧的 8 GiB。上线前用 2 小时小样本和连续 24 小时混合 pilot 先校正 `rows/day`、SQLite `bytes/row`、WAL 峰值与 `VACUUM INTO` 时长；上线后连续 7 天每日重算容量和趋势，它是运行观察期，不得在第 1 天冒充“7 天已验收”。data 卷按 `(live main + facts + WAL峰值 + CSV/temp峰值) / 0.6` 起配；backup 卷单独按最多 7 组 runtime 双库、3 组 migration 双库、1 组临时双库和余量计算（若降低保留数必须显式签字）。32 GiB 只能作为首次 pilot 候选，不是容量签收。数据卷必须是有独立配额的 LV/块盘；普通 Docker named volume 若看到宿主整盘，百分比水位没有隔离意义。

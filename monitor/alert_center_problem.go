@@ -91,7 +91,17 @@ func acProblemOf(row LogChainRow) acProblem {
 const (
 	acSourceWait  = 5 * time.Second
 	acSourceQuery = 2 * time.Second
+	acLocalRead   = 2 * time.Second
 )
+
+// acRuleBudget bounds one rule. A rule that reads the source also needs the
+// queue's own budget; otherwise the wait leaves the query almost no time.
+func acRuleBudget(r acRule, preview bool) time.Duration {
+	if r.Zone == "troubleshoot" && (preview || r.Group == "rank") {
+		return acSourceWait + acSourceQuery + acLocalRead
+	}
+	return acLocalRead
+}
 
 // Reserve both shared permits together. Never keep the interactive lane while
 // waiting for a bulk slot. Handoff to the next interactive request on contention.

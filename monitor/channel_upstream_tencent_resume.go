@@ -166,7 +166,9 @@ func (m *Monitor) scanTencentBill(ctx context.Context, client *http.Client, row 
 				if e := m.saveTencentScan(ctx, key, s); e != nil {
 					return nil, e
 				}
-				if upstreamUsageRunBudgetWasExhausted(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				// Running out of time between pages is a saved pause, not a
+				// failure to get a request slot.
+				if upstreamUsageRunBudgetWasExhausted(err) || isUpstreamLocalQueueTimeout(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return nil, errTencentBillPending
 				}
 			}

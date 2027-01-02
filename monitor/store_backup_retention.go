@@ -61,54 +61,72 @@ func (m *Monitor) storeBackupResumeDelay(parent context.Context, now time.Time, 
 
 // adoptStoreBackupSet verifies the newest backup set on disk and, when it was
 // made from the current files under the current migration plan and fresh()
-// accepts its age, restores backup health from it after a restart. It returns
-// the set's creation time, or zero when a new backup is needed.
+// accepts its age, restores backup health from it after a restart. Delivery
+// removes a set from this host once both off-host copies are verified, so a
+// matching completion record counts as well. It returns the set's creation
+// time, or zero when a new backup is needed.
 func (m *Monitor) adoptStoreBackupSet(parent context.Context, now time.Time, mainEnabled, factsEnabled bool, fresh func(time.Time) bool) (time.Time, error) {
 	m.storeBackupMu.Lock()
 	defer m.storeBackupMu.Unlock()
 	if err := parent.Err(); err != nil {
 		return time.Time{}, err
 	}
+	dir := m.storeBackupDir()
 	paths := m.backupSourcePaths(mainEnabled, factsEnabled)
 	// Adoption validates exactly the newest generated set. An unrelated old
 	// malformed manifest must block deletion, not force another full backup.
 	// The newest candidate itself still passes every strict validation below.
-	name, err := newestRuntimeBackupName(m.storeBackupDir())
-	if os.IsNotExist(err) {
-		return time.Time{}, nil
-	}
-	if err != nil || name == "" {
-		return time.Time{}, err
-	}
-	entries, err := scanRuntimeBackupSetsForName(m.storeBackupDir(), now, paths, name)
+	name, err := newestRuntimeBackupName(dir)
 	if os.IsNotExist(err) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if len(entries) == 0 {
+	if name != "" {
+		entries, err := scanRuntimeBackupSetsForName(dir, now, paths, name)
+		if err != nil && !os.IsNotExist(err) {
+			return time.Time{}, err
+		}
+		if err == nil && len(entries) > 0 {
+			usable, err := m.backupSetUsable(entries[0].manifest, paths, mainEnabled, factsEnabled, fresh)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if usable {
+				ctx, cancel := context.WithTimeout(parent, runtimeBackupBudget(entries[0].manifest.totalBytes()))
+				defer cancel()
+				if _, err := verifyStoreBackupSetManifest(ctx, entries[0].path); err != nil {
+					return time.Time{}, err
+				}
+				return m.restoreBackupHealth(entries[0].manifest), nil
+			}
+		}
+	}
+	done, found := readBackupCompletion(dir, now)
+	if !found {
 		return time.Time{}, nil
 	}
-	entry := entries[0]
-	manifest := entry.manifest
-	createdAt := time.Unix(manifest.CreatedAt, 0)
-	if !fresh(createdAt) || manifest.SourceIdentity == "" || manifest.MigrationPlan != m.currentMigrationPlanID() ||
+	if _, err := os.Lstat(filepath.Join(dir, storeBackupSetPrefix+done.SetID+storeBackupSetSuffix)); !os.IsNotExist(err) {
+		return time.Time{}, err // Still here but rejected above.
+	}
+	usable, err := m.backupSetUsable(done, paths, mainEnabled, factsEnabled, fresh)
+	if err != nil || !usable {
+		return time.Time{}, err
+	}
+	return m.restoreBackupHealth(done), nil
+}
+
+func (m *Monitor) backupSetUsable(manifest storeBackupSetManifest, paths []string, mainEnabled, factsEnabled bool, fresh func(time.Time) bool) (bool, error) {
+	if !fresh(time.Unix(manifest.CreatedAt, 0)) || manifest.SourceIdentity == "" || manifest.MigrationPlan != m.currentMigrationPlanID() ||
 		(manifest.Main != nil) != mainEnabled || (manifest.Facts != nil) != factsEnabled || (manifest.Meter != nil) != (mainEnabled && m.separateMeterBackup()) {
-		return time.Time{}, nil
+		return false, nil
 	}
 	identity, err := runtimeBackupSourceIdentity(paths)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if manifest.SourceIdentity != identity {
-		return time.Time{}, nil
-	}
-	ctx, cancel := context.WithTimeout(parent, runtimeBackupBudget(manifest.totalBytes()))
-	defer cancel()
-	if _, err := verifyStoreBackupSetManifest(ctx, entry.path); err != nil {
-		return time.Time{}, err
-	}
+	return err == nil && manifest.SourceIdentity == identity, err
+}
+
+func (m *Monitor) restoreBackupHealth(manifest storeBackupSetManifest) time.Time {
 	if manifest.Main != nil {
 		m.storeBackupLastSuccess.Store(manifest.CreatedAt)
 		m.storeBackupBytes.Store(manifest.Main.Bytes)
@@ -119,7 +137,47 @@ func (m *Monitor) adoptStoreBackupSet(parent context.Context, now time.Time, mai
 	}
 	m.storeBackupSetLastSuccess.Store(manifest.CreatedAt)
 	m.storeBackupSetVerified.Store(true)
-	return createdAt, nil
+	return time.Unix(manifest.CreatedAt, 0)
+}
+
+// storeBackupCompletionName holds the manifest of the last set that passed
+// publication verification. Its dot prefix keeps it out of every set listing.
+const storeBackupCompletionName = ".last-backup-set.json"
+
+func writeBackupCompletion(dir string, manifest storeBackupSetManifest) error {
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	final := filepath.Join(dir, storeBackupCompletionName)
+	tmp := final + ".new"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := syncFile(tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+// readBackupCompletion treats anything unusable as absent: the caller then
+// makes a new backup, which is always safe.
+func readBackupCompletion(dir string, now time.Time) (storeBackupSetManifest, bool) {
+	var manifest storeBackupSetManifest
+	path := filepath.Join(dir, storeBackupCompletionName)
+	info, err := retentionRegularFile(path)
+	if err != nil || info.Size() > 1<<20 {
+		return manifest, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, &manifest) != nil {
+		return manifest, false
+	}
+	stamp, err := time.Parse(backupSetStampLayout, manifest.SetID)
+	return manifest, err == nil && stamp.Unix() == manifest.CreatedAt && !stamp.After(now) && manifest.validMembers()
 }
 
 type runtimeBackupRetentionEntry struct {

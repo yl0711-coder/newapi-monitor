@@ -208,7 +208,8 @@ func (m *Monitor) acZonePreview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ctx, stop := context.WithTimeout(c.Request.Context(), 6*time.Second)
+	// The page gives up after 15 seconds.
+	ctx, stop := context.WithTimeout(c.Request.Context(), 13*time.Second)
 	defer stop()
 	now := time.Now()
 	in := &acInputs{}
@@ -230,7 +231,7 @@ func (m *Monitor) acZonePreview(c *gin.Context) {
 		if zone == "troubleshoot" && !acTriggerOn(*z.Triggers, r.Group) {
 			continue
 		}
-		work, cancel := context.WithTimeout(ctx, 2*time.Second)
+		work, cancel := context.WithTimeout(ctx, acRuleBudget(r, true))
 		b := m.evaluateRule(work, r, acCursor{}, now, in, true)
 		cancel()
 		var hits, unknown int
