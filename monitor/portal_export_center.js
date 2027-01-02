@@ -70,6 +70,7 @@
     } catch (e) {
       if (mine !== sequence) return;
       $('xcMsg').textContent = e.message;
+      if ($('xcRows').querySelector('[data-wait]')) $('xcRows').innerHTML = '';
     }
     if (view === 'exports') timer = setTimeout(load, wait);
   }
@@ -103,6 +104,8 @@
     section.style.display = mine ? 'block' : 'none';
     if (mine) {
       for (const id of ['ovBar', 'logsBar', 'statBar', 'listView', 'detail', 'logsView', 'monthlyView']) $(id).style.display = 'none';
+      // Not the list of the last visit: its first row is no longer the newest export.
+      $('xcRows').innerHTML = '<tr><td colspan="7" class="xc-empty" data-wait>加载中…</td></tr>';
       load();
     } else { clearTimeout(timer); sequence++; }
   };
