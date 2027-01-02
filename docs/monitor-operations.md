@@ -267,6 +267,18 @@ manifest 还记录编译期 `migration_plan`。同一 plan 后续重启会完整
 
 成套迁移快照默认独立保留 3 份，由 `MONITOR_STORE_MIGRATION_BACKUP_RETENTION` 控制（最大 30）；它与在线日备份的 7 份保留互不混用。升级前必须在容器内执行（宿主的 `/data`、`/backup` 不是这两个卷）：`docker exec nexusapi-monitor sh -c 'du -sh /data/nexus_monitor.db* /data/usage-facts.db* /backup'` 和 `docker exec nexusapi-monitor df -h /data /backup`。备份卷可用空间至少应大于 `1.2 × (main.db + main WAL + facts.db + facts WAL)`，否则不要启动候选镜像，实际写满时闸门也会 fail-closed。
 
+### 大表改造不得占用启动时间
+
+网页要等启动迁移全部完成才开始监听。对几 GB 的表新建索引、重算计数都要整表读一遍，线上磁盘上每一遍可能超过一分钟，足以让上线超时并退回。在 SQLite 迁到 PostgreSQL 之前，每个版本都按下面的规则处理：
+
+1. 启动阶段只做加列、建空表这类与数据量无关的改动。需要整表读取的改造放到启动之后，做法参照 `monitor/token_meter_upgrade.go`：先开放网页，只暂停依赖该表的功能，逐步提交，重启后从已完成的步骤继续，失败后自动重试。
+2. `TestStartupNeverReadsLargeTables` 用线上版本的结构执行一次真实升级，检查启动期间的每条 SQL。发现对大表新建索引或整表扫描就失败，CI 不通过。例外必须写明线上规模的实测耗时。
+3. 每次正式上线后，从该版本标签运行 `TestWriteReleaseSchema` 更新 `monitor/testdata/release_schema.sql`。线上新增超过 10 万行的表时，同步加入 `startupLargeTables`。
+4. 上线前在测试机用不少于线上行数的模拟数据做一次冷缓存升级，记录网页可用时间和后台改造时间，以此估算停机。
+5. 不在同一版删除上一版启动时会重建的索引，否则退回旧版时又要整表扫描。等上一版不再作为退回目标后再删除。
+
+后台升级期间，Token 采集、Token 页面和成套备份暂停，其余功能照常；日志逐步输出“Token 计量库升级步骤完成”，最后输出“Token 计量库升级完成”。
+
 ### 运行期在线备份
 
 默认启用在线备份：启动 5 分钟后检查，按间隔或指定的 UTC 时刻执行。只在主库和用量库顺序执行 `VACUUM INTO` 时同时持有成员变更和 facts 同步锁；两份快照生成后立即释放，独立 Token 计量库快照、文件校验和发布不占这两把锁。整套任务仍串行。每个成员在发布前计算 SHA-256 并执行完整 `quick_check`；主库与用量库还要交叉核对成员 revision 和发布签名，最后原子发布 `backup-set-<UTC纳秒>.json`。

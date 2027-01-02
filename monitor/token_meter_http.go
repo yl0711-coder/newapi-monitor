@@ -61,6 +61,9 @@ func (m *Monitor) tokenMeterReadDB(c *gin.Context) (*gorm.DB, context.CancelFunc
 	if m.tokenMeterMigrating.Load() {
 		done, total := m.tokenMeterMigrationDone.Load(), m.tokenMeterMigrationTotal.Load()
 		message := fmt.Sprintf("Token 计量记录正在迁入独立库，已核对 %d/%d 张表，完成后自动恢复", done, total)
+		if m.tokenMeterUpgrading.Load() {
+			message = "Token 计量库正在后台升级，期间暂停采集，完成后自动补齐并恢复"
+		}
 		if m.tokenMeterMigrationRetry.Load() {
 			message += "；上次迁移未完成，正在等待重试，请检查磁盘空间和服务日志"
 		}

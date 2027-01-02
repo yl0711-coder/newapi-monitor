@@ -194,24 +194,15 @@ func migrateTokenMeterMain(db *gorm.DB) error {
 		if err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_tm_epoch_due_order ON token_meter_observations(source_epoch,next_check_at,created_at,log_id)").Error; err != nil {
 			return err
 		}
-		// Keep wide evidence JSON off the health reads and watermark lookups.
-		for _, sql := range []string{
-			"CREATE INDEX IF NOT EXISTS idx_tm_recheck_due ON token_meter_observations(source_epoch,next_check_at,created_at,log_id) WHERE NOT (COALESCE(first_checked_at,0)=0 AND COALESCE(checked_at,0)=0 AND COALESCE(check_hash,'')='')",
-			"CREATE INDEX IF NOT EXISTS idx_tm_wake_through ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenPendingWakeSQL,
-			"CREATE INDEX IF NOT EXISTS idx_tm_health ON token_meter_observations(source_epoch,link_status,next_check_at,checked_at)",
-			"CREATE INDEX IF NOT EXISTS idx_tm_pending_through ON token_meter_observations(source_epoch,created_at,log_id) WHERE " + tokenPendingReviewSQL,
-		} {
-			if err := tx.Exec(sql).Error; err != nil {
+		for _, index := range tokenMeterScanIndexes {
+			if err := tx.Exec(index.sql).Error; err != nil {
 				return err
 			}
 		}
-		// Both parent schemas have equivalent covering and frontier indexes.
-		// The retained frontier also covers legacy NULL checks and wake tickets.
-		for _, old := range []string{"idx_tm_assess_pending", "idx_tm_ingest_health_cover"} {
-			if err := tx.Exec("DROP INDEX IF EXISTS " + old).Error; err != nil {
-				return err
-			}
-		}
+		// Stores upgraded from v1.22.0 keep idx_tm_assess_pending and
+		// idx_tm_ingest_health_cover. That release rebuilds them at startup,
+		// two full scans before it serves pages, so dropping them here would
+		// slow a rollback. Drop them once it is no longer a rollback target.
 		if err := migrateTokenMeterReport(tx); err != nil {
 			return err
 		}

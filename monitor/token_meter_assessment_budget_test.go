@@ -111,6 +111,11 @@ func TestTokenMeterPendingIndexUpgradeAndWatermark(t *testing.T) {
 	m = openTokenMeterTestStore(t, p, p.meter)
 	defer closeTokenMeterTestStore(t, m)
 	db = m.tokenMeterDB
+	// A populated store gets its missing index after startup, not during it.
+	if !m.tokenMeterUpgrading.Load() {
+		t.Fatal("expected a background upgrade")
+	}
+	m.runTokenMeterStoreMigration(t.Context())
 	// Match a split from an old main database: report indexes can be newer
 	// than the pending index. A fresh fixture alone missed this regression.
 	for _, sql := range []string{

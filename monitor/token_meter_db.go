@@ -121,18 +121,12 @@ func (m *Monitor) prepareTokenMeterStore(db, main *gorm.DB, path string) error {
 		if state.Phase == tokenMeterPhaseCopying {
 			return errors.New("主库 Token 计量表在复制完成前消失，拒绝将部分副本标记为完整")
 		}
-		if err := migrateTokenMeterMain(db); err != nil {
-			return fmt.Errorf("Token 计量库迁移失败: %w", err)
-		}
-		return setTokenMeterStorePhase(db, tokenMeterPhaseDropped)
+		return m.upgradeTokenMeterStore(db, tokenMeterPhaseDropped)
 	case state.Phase == tokenMeterPhaseCopied || state.Phase == tokenMeterPhaseDropped || state.Phase == tokenMeterPhaseArchive:
 		// After a restart there is no proof that another binary did not
 		// write to remaining source tables, even after a successful copy.
 		slog.Warn("重新发现主库旧计量表，将封存以供核对，独立库游标不变")
-		if err := migrateTokenMeterMain(db); err != nil {
-			return fmt.Errorf("Token 计量库迁移失败: %w", err)
-		}
-		return setTokenMeterStorePhase(db, tokenMeterPhaseArchive)
+		return m.upgradeTokenMeterStore(db, tokenMeterPhaseArchive)
 	default:
 		if err := createTokenMeterCopyTargets(db, main, legacy); err != nil {
 			return fmt.Errorf("准备 Token 计量表复制失败: %w", err)
@@ -213,12 +207,18 @@ func quoteTokenMeterIdent(name string) string {
 // runTokenMeterStoreMigration copies legacy rows, then removes them from the
 // main store. It retries until done; metering stays paused while copying.
 func (m *Monitor) runTokenMeterStoreMigration(ctx context.Context) {
+	inPlace := m.tokenMeterUpgrading.Load()
 	for ctx.Err() == nil {
-		err := m.copyTokenMeterLegacy(ctx)
+		run := m.copyTokenMeterLegacy
+		if inPlace {
+			run = m.runTokenMeterUpgrade
+		}
+		err := run(ctx)
 		if err == nil {
 			m.tokenMeterMigrationRetry.Store(false)
 			m.tokenMeterMigrating.Store(false)
-			slog.Info("Token 计量记录已迁入独立库")
+			m.tokenMeterUpgrading.Store(false)
+			slog.Info("Token 计量库已就绪", "in_place", inPlace)
 			break
 		}
 		if ctx.Err() != nil {
@@ -229,6 +229,9 @@ func (m *Monitor) runTokenMeterStoreMigration(ctx context.Context) {
 		if !waitSourceLifecycle(ctx, tokenMeterLegacyRetry) {
 			return
 		}
+	}
+	if inPlace && !m.tokenMeterLegacyCleanupPending() {
+		return
 	}
 	m.runTokenMeterLegacyCleanup(ctx)
 }

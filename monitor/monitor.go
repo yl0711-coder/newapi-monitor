@@ -108,7 +108,9 @@ type Monitor struct {
 	// delays configuration saves or sampler writes. Nil means the main store.
 	tokenMeterDB *gorm.DB
 	// tokenMeterMigrating is true while rows from the main store are copied.
+	// tokenMeterUpgrading narrows it to a schema upgrade inside the metering file.
 	tokenMeterMigrating      atomic.Bool
+	tokenMeterUpgrading      atomic.Bool
 	tokenMeterMigrationTotal atomic.Int64
 	tokenMeterMigrationDone  atomic.Int64
 	tokenMeterMigrationRetry atomic.Bool

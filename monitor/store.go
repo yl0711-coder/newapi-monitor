@@ -940,6 +940,7 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 			}
 			m.tokenMeterDB = nil
 			m.tokenMeterMigrating.Store(false)
+			m.tokenMeterUpgrading.Store(false)
 		}
 	}()
 	// 新建数据库在打开前不存在，需在建表前补做一次检查；已有库已经由上面的
