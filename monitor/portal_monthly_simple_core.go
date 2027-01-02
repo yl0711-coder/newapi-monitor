@@ -71,6 +71,7 @@ type simplePlan struct {
 	Name       string `json:"name"`
 	PriceCents int64  `json:"price_cents"`
 	Trial      bool   `json:"trial,omitempty"`
+	Pending    bool   `json:"pending,omitempty"` // in use, price not agreed yet
 }
 
 // simpleSubscriptionBill is the subscription part of one organization month.
@@ -89,6 +90,7 @@ type simpleSubscriptionOrder struct {
 	Quantity   int64  `json:"quantity"`
 	PriceCents int64  `json:"price_cents"`
 	Trial      bool   `json:"trial,omitempty"`
+	Pending    bool   `json:"pending,omitempty"` // amount to be confirmed: PriceCents is 0 and not a price
 	Start      int64  `json:"start"`
 	End        int64  `json:"end"`
 	Active     bool   `json:"active"` // still in service at the end of the month
@@ -638,19 +640,25 @@ func simpleBuildSubscriptionBill(in simpleOrgInput, members []int64, month func(
 				plan.Name = o.Name
 			}
 			if o.PriceCents > 0 {
-				plan.PriceCents = o.PriceCents
+				plan.PriceCents, plan.Pending = o.PriceCents, false
 			}
 			plan.Trial = plan.Trial || o.Trial
+			if o.Trial {
+				plan.Pending = false
+			}
+			if o.Pending {
+				plan.Pending, plan.Trial = true, false
+			}
 			ok = ok || strings.TrimSpace(plan.Name) != ""
 		}
 		if !ok || strings.TrimSpace(plan.Name) == "" || plan.PriceCents < 0 {
 			return nil, errSimpleReview(fmt.Sprintf("subscription %d plan %d has no configured name/price", sub.ID, sub.PlanID))
 		}
 		price := plan.PriceCents
-		if plan.Trial {
+		if plan.Trial || plan.Pending {
 			price = 0
 		}
-		b.Orders = append(b.Orders, simpleSubscriptionOrder{ID: sub.ID, UserID: sub.UserID, Name: plan.Name, Quantity: 1, PriceCents: price, Trial: plan.Trial,
+		b.Orders = append(b.Orders, simpleSubscriptionOrder{ID: sub.ID, UserID: sub.UserID, Name: plan.Name, Quantity: 1, PriceCents: price, Trial: plan.Trial, Pending: plan.Pending,
 			Start: sub.Start, End: sub.End, Active: sub.End > end.Unix()})
 	}
 	for _, uid := range members {

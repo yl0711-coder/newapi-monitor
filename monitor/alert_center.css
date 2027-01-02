@@ -1,0 +1,30 @@
+#tab-alert-center .ac-metrics{display:flex;gap:12px 28px;flex-wrap:wrap;margin:12px 0 18px}
+#tab-alert-center .ac-metrics strong{display:block;font-size:16px}
+#tab-alert-center .ac-zone{display:block;max-width:1040px;border:1px solid var(--wb-border);border-radius:12px;background:var(--wb-fill);padding:18px;margin:0 0 18px}
+#tab-alert-center .ac-zone header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+#tab-alert-center .ac-zone h3{margin:0}
+#tab-alert-center .ac-zone fieldset{border:0;padding:0;margin:0;min-width:0}
+#tab-alert-center .ac-row{display:grid;grid-template-columns:minmax(15em,1fr) 110px minmax(12em,1fr);align-items:center;gap:10px 20px;padding:7px 0;color:inherit;font-size:14px}
+#tab-alert-center .ac-row small{font-size:13px}
+#tab-alert-center .ac-row input[type=number]{width:100%;font-variant-numeric:tabular-nums}
+#tab-alert-center .ac-row input[type=checkbox]{appearance:none;position:relative;width:38px;height:22px;border-radius:20px;background:color-mix(in srgb,currentColor 27%,transparent);padding:0;cursor:pointer;margin:0}
+#tab-alert-center .ac-row input[type=checkbox]::after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:white}
+#tab-alert-center .ac-row input[type=checkbox]:checked{background:#1961bc}
+#tab-alert-center .ac-row input[type=checkbox]:checked::after{left:19px}
+#tab-alert-center .ac-row textarea{grid-column:2/-1;min-height:64px;resize:vertical}
+#tab-alert-center .ac-row textarea+small{grid-column:2/-1}
+#tab-alert-center .ac-block{border-top:1px solid var(--wb-border);padding:9px 0;margin-top:6px}
+#tab-alert-center .ac-summary,#tab-alert-center .ac-zone aside{border-left:3px solid #438eed;padding:8px 12px;background:var(--wb-fill)}
+#tab-alert-center .ac-zone [aria-invalid=true]{border-color:#e35445;outline-color:#e35445}
+#tab-alert-center .ac-meta{font-size:13px;color:var(--wb-sub)}
+#tab-alert-center :is(.ac-meta,output,.line,.ac-sheet p,#acDelivery div){white-space:pre-line;overflow-wrap:anywhere}
+#tab-alert-center output:not(:empty){display:block;max-height:360px;overflow:auto;padding:10px 12px;background:var(--wb-fill);border-radius:8px}
+#tab-alert-center .ac-sheet{position:fixed;inset:0 0 0 auto;width:min(570px,100vw);max-height:100dvh;height:100%;margin:0;box-sizing:border-box;background:var(--surface,#182337);color:inherit;border:0;padding:24px;overflow:auto}
+#tab-alert-center .ac-sheet::backdrop{background:#09152880}
+body[theme-mode=light] #tab-alert-center .ac-sheet{background:white;color:#142034}
+@media(max-width:950px){
+ #tab-alert-center .ac-zone{padding:12px}
+ #tab-alert-center .ac-row{grid-template-columns:minmax(0,1fr) 96px;gap:6px 12px}
+ #tab-alert-center .ac-row :is(small,textarea),#tab-alert-center .ac-row textarea+small{grid-column:1/-1}
+ #tab-alert-center .ac-row input[type=checkbox]{justify-self:end}
+}

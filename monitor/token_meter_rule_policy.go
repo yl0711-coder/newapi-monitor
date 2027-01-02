@@ -98,7 +98,7 @@ func (m *Monitor) advanceTokenMeterRuleChanges(ctx context.Context, state TokenM
 		}
 		if len(ids) > 0 {
 			job.CursorID = ids[len(ids)-1]
-			if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ? AND checked_at>0", state.SourceEpoch, ids).Update("next_check_at", tokenMeterRuleDue).Error; err != nil {
+			if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ? AND checked_at>0", state.SourceEpoch, ids).Updates(tokenWake(tokenWakeRule)).Error; err != nil {
 				return err
 			}
 			if err := tokenMeterOwned(tx, state).UpdateColumn("through", gorm.Expr("MIN(through,coverage_from)")).Error; err != nil {
@@ -133,6 +133,15 @@ func tokenMeterRuleReadCoverage(db *gorm.DB, epoch string, from, to int64, p tok
 	}
 	if len(dates) > 0 {
 		coverage.Pending = dates[0]
+	}
+	// A failed dependency can leave a bounded wall-time retry instead
+	// of the priority marker. It still belongs to this policy.
+	var retry []int64
+	if err = db.Table("token_meter_observations INDEXED BY idx_tm_wake_through").Where(tokenPendingWakeSQL+" AND source_epoch=? AND created_at>=? AND created_at<? AND (wake_reasons & ?)<>0", epoch, from, to, tokenWakeRule).Order("created_at,log_id").Limit(1).Pluck("created_at", &retry).Error; err != nil {
+		return
+	}
+	if len(retry) > 0 && (coverage.Pending == 0 || coverage.Pending > retry[0]) {
+		coverage.Pending = retry[0]
 	}
 	const fp = "COALESCE(CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.rule_config.policy_fingerprint') END,'')"
 	history := db.Model(&TokenMeterFinding{}).Select("source_epoch,log_id,occurred_at,rule_version,evidence_json").Where("source_epoch=? AND current=1 AND revision>0 AND occurred_at>=? AND occurred_at<?", epoch, from, to)

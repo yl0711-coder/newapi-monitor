@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-// Production 2026-12-03: report 3.9 MB + control 12.9 MB. Each part is within
+// Exercise 9 MiB + 8 MiB, larger than the old combined limit. Each part is within
 // the reader's per-part bound, so the writer must accept and the reader must
 // read it back; only a part over 16 MiB is refused.
 func TestGroupGovernancePublicationBoundIsPerPart(t *testing.T) {
-	report := bytes.Repeat([]byte("r"), 4<<20)
-	control := bytes.Repeat([]byte("c"), 13<<20)
+	report := bytes.Repeat([]byte("r"), 9<<20)
+	control := bytes.Repeat([]byte("c"), 8<<20)
 	if err := ggCheckPublicationBound(report, control); err != nil {
 		t.Fatalf("parts within bound refused: %v", err)
 	}

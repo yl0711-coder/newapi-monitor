@@ -799,3 +799,12 @@ test('charges that could not be explained are found and shown to staff only',asy
   v.openDetail({...row});assert.doesNotMatch(v.el('ulModalBody').innerHTML,/扣费核对/);
   v.context.location.hash='#tab=usage-logs&type=billing_unverified';assert.equal(v.readHash().type,'billing_unverified');
 });
+test('one explicit lookup coalesces repeated activation until it finishes',async()=>{
+  const read=deferred(),v=fixture(()=>read.promise),id='9007199254740993';
+  const first=v.openLinkedLog('fixture',id),next=v.openLinkedLog('fixture',id);
+  assert.equal(v.calls.length,1);
+  assert.equal(v.calls[0].options.cache,'no-store');
+  read.resolve(ok({...row,id,source_epoch:'fixture'}));
+  await Promise.all([first,next]);assert.equal(v.st.items[0].id,id);
+  assert.equal(v.calls.length,1);assert.match(v.el('ulStats').textContent,/当前值/);
+});

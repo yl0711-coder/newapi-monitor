@@ -18,6 +18,7 @@ body{max-width:none!important;margin:0!important;padding:0!important;overflow-x:
 .monitor-nav.tabs::-webkit-scrollbar-thumb{background:rgb(var(--crg-394155));border-radius:999px;border:2px solid rgb(var(--crb-11141d))}
 .monitor-nav.tabs::-webkit-scrollbar-track{background:transparent}
 .monitor-nav.tabs .tab{position:relative;display:flex;align-items:center;gap:12px;width:100%;padding:14px 13px;border:1px solid transparent;border-radius:12px;color:rgb(var(--cr-98a3b8));font-size:16px;line-height:1;border-bottom:1px solid transparent;white-space:nowrap}
+.monitor-nav.tabs .tab:focus-visible,.monitor-mobile-tabs.tabs .tab:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .monitor-nav.tabs .tab:hover{color:var(--text);background:rgb(var(--cra-ffffff) / calc(.025 * var(--cr-af)))}
 .monitor-nav.tabs .tab.active{color:rgb(var(--cr-dedbff));background:rgb(var(--cra-6366f1) / calc(.18 * var(--cr-af)));border-color:rgb(var(--cra-7871ff) / calc(.1 * var(--cr-af)));font-weight:600}
 .monitor-nav-icon{width:23px;height:23px;display:grid;place-items:center;flex:none}

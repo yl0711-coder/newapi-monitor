@@ -29,11 +29,10 @@ import (
 
 const (
 	storeIntegrityTimeout = 60 * time.Second
-	// Ordinary restarts (no release-window proof) quick_check both stores
-	// within this budget. Production took 23 s (main) and 35 s (usage facts)
-	// during the 2026-12-09 release; 30 s would turn any unplanned restart
-	// into a restart loop. Keep the previously proven 3 minutes.
+	// Keep the v1.20.0 integrity budget floor and separate large-store cap.
+	// Full quick_check belongs to the explicit offline maintenance command.
 	storeStartupIntegrityTimeout  = 3 * time.Minute
+	storeStartupIntegrityMax      = 10 * time.Minute
 	storeShutdownIntegrityTimeout = 5 * time.Second
 	// Offline maintenance is an explicit operator action. It has a separate
 	// budget from startup so a multi-GiB SQLite check cannot make ordinary
@@ -57,6 +56,24 @@ const (
 	startupIntegrityMarkerFull    = "full_quick_check"
 	startupIntegrityMarkerClean   = "clean_shutdown"
 )
+
+// A release without a matching stopped-write proof may still need one
+// bounded quick_check while preparing the migration snapshot. The production floor
+// also applies to smaller stores.
+// Scale the budget from the file size and keep a hard upper bound so a corrupt
+// file cannot hold startup forever.
+func storeStartupIntegrityBudget(path string) time.Duration {
+	budget := storeStartupIntegrityTimeout
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		const perChunk = 128 << 20
+		chunks := (info.Size() + perChunk - 1) / perChunk
+		budget += time.Duration(chunks) * 15 * time.Second
+	}
+	if budget > storeStartupIntegrityMax {
+		return storeStartupIntegrityMax
+	}
+	return budget
+}
 
 // startupIntegrityMarker is a proof produced only after all Monitor writers
 // have stopped and their SQLite handles have been closed. Offline maintenance
@@ -224,11 +241,13 @@ func sqliteReadOnlyDSN(path string) string {
 	return u.String()
 }
 
-// Backup members are closed snapshot files. Let SQLite read their pages
-// through the OS file cache, including on shared backup mounts where one
-// read syscall per 4 KiB page dominates a full quick_check. This is a
-// virtual mapping limit; SQLite can fall back to ordinary reads.
+// Large local snapshots under a constrained page cache suffer repeated
+// major faults with a multi-GiB mapping. Use bounded SQLite page reads.
+// Small files and direct shared mounts still benefit from mapped reads.
 func sqliteBackupReadOnlyDSN(path string) string {
+	if localBackupPageReads(path) {
+		return sqliteReadOnlyDSN(path) + "&_pragma=mmap_size(0)"
+	}
 	return sqliteReadOnlyDSN(path) + "&_pragma=mmap_size(2147418112)"
 }
 
@@ -761,8 +780,13 @@ func (m *Monitor) startStoreMaintenance(ctx context.Context) {
 }
 
 func storeBackupFile(ctx context.Context, path string) (*storeBackupFileManifest, error) {
-	digest, bytes, err := fileSHA256Context(ctx, path)
-	if err != nil {
+	var digest string
+	var bytes int64
+	if err := runStoreStage(ctx, "backup_file_digest", path, func() error {
+		var err error
+		digest, bytes, err = fileSHA256Context(ctx, path)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	return &storeBackupFileManifest{File: filepath.Base(path), Bytes: bytes, SHA256: digest}, nil
@@ -925,6 +949,17 @@ func storeBackupPublicationRevisionCompatible(mainRevision, factsRevision int64)
 	return mainRevision == factsRevision || (mainRevision == 1 && factsRevision == 0)
 }
 
+func publishBackupManifest(ctx context.Context, dir string, manifest storeBackupSetManifest) (string, error) {
+	var path string
+	err := runStoreStage(ctx, "backup_manifest_publish", dir, func() error {
+		var writeErr error
+		path, writeErr = writeStoreBackupSetManifest(dir, manifest)
+		return writeErr
+	})
+	// Return the owned path even if the budget expired during the rename.
+	return path, err
+}
+
 func writeStoreBackupSetManifest(dir string, manifest storeBackupSetManifest) (string, error) {
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -960,16 +995,24 @@ func writeStoreBackupSetManifest(dir string, manifest storeBackupSetManifest) (s
 	}
 	cleanup = false
 	if err := syncDirectory(dir); err != nil {
-		return "", err
+		return finalPath, err
 	}
 	return finalPath, nil
 }
 
 func verifyStoreBackupSetFile(ctx context.Context, dir string, expected *storeBackupFileManifest) (string, error) {
+	return verifyBackupWithMirrors(ctx, dir, expected, nil)
+}
+
+func verifyBackupWithMirrors(ctx context.Context, dir string, expected *storeBackupFileManifest, mirrors map[string]string) (string, error) {
 	if expected == nil || expected.File == "" || filepath.Base(expected.File) != expected.File {
 		return "", errors.New("备份集文件名无效")
 	}
 	path := filepath.Join(dir, expected.File)
+	return checkBackupMember(ctx, path, expected, mirrors[path])
+}
+
+func checkBackupMember(ctx context.Context, path string, expected *storeBackupFileManifest, mirror string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return "", err
@@ -981,10 +1024,17 @@ func verifyStoreBackupSetFile(ctx context.Context, dir string, expected *storeBa
 	if err != nil {
 		return "", err
 	}
-	if actual.SHA256 != expected.SHA256 {
+	if actual.Bytes != expected.Bytes || actual.SHA256 != expected.SHA256 {
 		return "", fmt.Errorf("备份集文件 hash 不一致: %s", expected.File)
 	}
-	db, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(path))
+	checkPath := path
+	if mirror != "" {
+		if err := verifyBackupMirror(ctx, path, mirror, expected); err != nil {
+			return "", err
+		}
+		checkPath = mirror
+	}
+	db, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(checkPath))
 	if err != nil {
 		return "", err
 	}
@@ -995,6 +1045,14 @@ func verifyStoreBackupSetFile(ctx context.Context, dir string, expected *storeBa
 	}
 	if closeErr != nil {
 		return "", closeErr
+	}
+	if mirror != "" {
+		if err := checkPublishedFileUnchanged(path, info); err != nil {
+			return "", err
+		}
+		if err := verifyPinnedSnapshotSidecars(mirror); err != nil {
+			return "", err
+		}
 	}
 	return path, nil
 }
@@ -1276,6 +1334,43 @@ func (m *Monitor) preflightStoreRestoreActivation(parent context.Context, mainPa
 	return syncDirectory(mainDir)
 }
 
+// Flush large restores in bounded runs. Accumulating dirty pages for an
+// entire member can block unrelated SQLite commits during final writeback.
+// The caller still syncs and verifies the completed file before publication.
+func copyStoreRestoreMember(ctx context.Context, dst *os.File, src io.Reader, expected int64) error {
+	const chunk = 16 << 20
+	buf := make([]byte, 1<<20)
+	input := snapshotDigestReader{ctx: ctx, Reader: src}
+	output := struct{ io.Writer }{dst}
+	started := time.Now()
+	var syncs int
+	for expected > chunk {
+		n, err := io.CopyBuffer(output, io.LimitReader(input, chunk), buf)
+		if err != nil {
+			return err
+		}
+		if n != chunk {
+			return io.ErrUnexpectedEOF
+		}
+		if err := dst.Sync(); err != nil {
+			return err
+		}
+		syncs++
+		expected -= n
+	}
+	n, err := io.CopyBuffer(output, io.LimitReader(input, expected+1), buf)
+	if err != nil {
+		return err
+	}
+	if n != expected {
+		return errors.New("恢复文件大小与清单不一致")
+	}
+	if syncs > 0 {
+		slog.Info("SQLite restore copy", "segments_synced", syncs, "elapsed_ms", time.Since(started).Milliseconds())
+	}
+	return ctx.Err()
+}
+
 func (m *Monitor) markBackupSetFailed(mainEnabled, factsEnabled bool) {
 	failedAt := time.Now().Unix()
 	m.storeBackupSetLastFailure.Store(failedAt)
@@ -1456,7 +1551,7 @@ func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, main
 			_ = src.Close()
 			return err
 		}
-		_, copyErr := io.Copy(dst, src)
+		copyErr := copyStoreRestoreMember(ctx, dst, src, store.expected.Bytes)
 		syncErr := dst.Sync()
 		dstCloseErr := dst.Close()
 		srcCloseErr := src.Close()
@@ -1566,16 +1661,37 @@ func RestoreStoreBackupSet(parent context.Context, manifestPath, targetDir, main
 	return nil
 }
 
-// createStoreBackupSet holds the member-lifecycle and facts-publication
-// barriers across both VACUUM INTO operations. This is intentionally a single
-// low-frequency operation: it trades Tail progress during the snapshot for a
-// restorable main+facts pair, while all read endpoints continue using WAL.
+const (
+	backupSnapshot int32 = iota + 1
+	backupIntegrity
+	backupDigest
+	backupPublish
+	backupCheckpoint
+)
+
+func (m *Monitor) tokenBackupPhase() string {
+	switch m.tokenMeterLifecycle.backupPhase.Load() {
+	case backupCheckpoint:
+		return "checkpoint"
+	case backupSnapshot:
+		return "snapshot"
+	case backupIntegrity:
+		return "integrity"
+	case backupDigest:
+		return "digest"
+	case backupPublish:
+		return "publish_check"
+	}
+	return "idle"
+}
+
 func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, mainEnabled, factsEnabled bool) (string, error) {
 	if !mainEnabled && !factsEnabled {
 		return "", errors.New("没有可备份的 SQLite 文件")
 	}
 	m.storeBackupMu.Lock()
 	defer m.storeBackupMu.Unlock()
+	defer m.tokenMeterLifecycle.backupPhase.Store(0)
 	dir := m.storeBackupDir()
 	paths := m.backupSourcePaths(mainEnabled, factsEnabled)
 	if mainEnabled && m.tokenMeterMigrating.Load() {
@@ -1617,7 +1733,9 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 	if err := m.snapshotRuntimeMembers(ctx, members); err != nil {
 		return fail(err)
 	}
-	for _, member := range members {
+	for i := range members {
+		member := &members[i]
+		m.tokenMeterLifecycle.backupPhase.Store(backupDigest)
 		if err := member.seal(ctx); err != nil {
 			return fail(err)
 		}
@@ -1633,11 +1751,14 @@ func (m *Monitor) createStoreBackupSet(parent context.Context, now time.Time, ma
 			return fail(err)
 		}
 	}
-	manifestPath, err := writeStoreBackupSetManifest(dir, manifest)
+	m.tokenMeterLifecycle.backupPhase.Store(backupPublish)
+	manifestPath, err := publishBackupManifest(ctx, dir, manifest)
+	if manifestPath != "" {
+		created = append(created, manifestPath)
+	}
 	if err != nil {
 		return fail(err)
 	}
-	created = append(created, manifestPath)
 	if err := runStoreStage(ctx, "backup_verify_published_set", manifestPath, func() error {
 		_, err := verifyStoreBackupManifest(ctx, manifestPath, &manifest)
 		return err
@@ -1690,43 +1811,19 @@ func (m *Monitor) createSQLiteBackup(
 	lastSuccess, lastFailure, lastBytes *atomic.Int64,
 	prune bool,
 ) (string, error) {
-	if db == nil {
-		return "", errors.New("SQLite 未初始化")
-	}
-	if m.usageFactsFullHistoryMode() {
-		if ok, err := m.usageFactHistoryCapacityOK(); !ok {
-			lastFailure.Store(time.Now().Unix())
-			return "", fmt.Errorf("磁盘水位禁止创建全量 SQLite 备份: %w", err)
-		}
-	}
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
 	defer cancel()
-	dir := m.storeBackupDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", fmt.Errorf("创建备份目录失败: %w", err)
-	}
-	stamp := now.UTC().Format("20060102-150405.000000000")
-	finalPath := filepath.Join(dir, prefix+stamp+storeBackupSuffix)
-	tmpPath := filepath.Join(dir, "."+prefix+stamp+".tmp")
-	_ = os.Remove(tmpPath)
-	defer os.Remove(tmpPath)
-	if err := vacuumBackupFile(ctx, db, tmpPath); err != nil {
+	var snap storeBackupCapture
+	defer snap.cleanup()
+	if err := m.captureSQLiteBackup(ctx, now, db, prefix, &snap); err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", err
 	}
-	if err := checkBackupSnapshot(ctx, tmpPath); err != nil {
+	if err := m.publishSQLiteBackup(ctx, &snap); err != nil {
 		lastFailure.Store(time.Now().Unix())
 		return "", err
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", err
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		lastFailure.Store(time.Now().Unix())
-		return "", fmt.Errorf("发布备份失败: %w", err)
-	}
+	dir, finalPath := m.storeBackupDir(), snap.final
 	info, err := os.Stat(finalPath)
 	if err != nil {
 		lastFailure.Store(time.Now().Unix())
@@ -1743,6 +1840,84 @@ func (m *Monitor) createSQLiteBackup(
 		}
 	}
 	return finalPath, nil
+}
+
+func (m *Monitor) captureSQLiteBackup(ctx context.Context, now time.Time, db *gorm.DB, prefix string, s *storeBackupCapture) error {
+	if db == nil {
+		return errors.New("SQLite 未初始化")
+	}
+	if m.usageFactsFullHistoryMode() {
+		if ok, err := m.usageFactHistoryCapacityOK(); !ok {
+			return fmt.Errorf("磁盘水位禁止创建全量 SQLite 备份: %w", err)
+		}
+	}
+	dir := m.storeBackupDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("创建备份目录失败: %w", err)
+	}
+	stamp := now.UTC().Format("20060102-150405.000000000")
+	s.final = filepath.Join(dir, prefix+stamp+storeBackupSuffix)
+	s.target = filepath.Join(dir, "."+prefix+stamp+".tmp")
+	if _, err := os.Lstat(s.target); !errors.Is(err, os.ErrNotExist) {
+		s.target = ""
+		return errors.New("备份临时文件已存在")
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	inSet := ctx.Value(storeOperationKey{}) == "backup_set"
+	if inSet {
+		m.tokenMeterLifecycle.backupPhase.Store(backupSnapshot)
+	}
+	if err := m.snapshotStore(ctx, sqlDB, s); err != nil {
+		return fmt.Errorf("创建 SQLite 一致性快照失败: %w", err)
+	}
+	if inSet && db == m.tokenMeterStore() && m.tokenWALSize() >= 16<<20 {
+		// The backup held a read snapshot. Offer the accumulated WAL to a
+		// passive checkpoint on this pool, outside the shared writer.
+		// Readers keep their snapshots. A busy checkpoint is advisory.
+		m.tokenMeterLifecycle.backupPhase.Store(backupCheckpoint)
+		start := time.Now()
+		var busy, frames, copied int
+		e := sqlDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied)
+		slog.Info("SQLite post-snapshot checkpoint", "busy", busy, "frames", frames, "copied", copied, "elapsed_ms", time.Since(start).Milliseconds(), "completed", e == nil)
+	}
+	return nil
+}
+
+func (m *Monitor) publishSQLiteBackup(ctx context.Context, s *storeBackupCapture) error {
+	backupDB, err := sql.Open("sqlite", sqliteBackupReadOnlyDSN(s.path))
+	if err != nil {
+		return err
+	}
+	if ctx.Value(storeOperationKey{}) == "backup_set" {
+		m.tokenMeterLifecycle.backupPhase.Store(backupIntegrity)
+	}
+	verifyErr := runStoreStage(ctx, "backup_snapshot_quick_check", s.path, func() error { return sqliteQuickCheck(ctx, backupDB) })
+	closeErr := backupDB.Close()
+	if verifyErr != nil {
+		return fmt.Errorf("备份完整性校验失败: %w", verifyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("关闭备份校验连接失败: %w", closeErr)
+	}
+	if err := s.transfer(ctx); err != nil {
+		return err
+	}
+	start := time.Now()
+	if err := os.Chmod(s.target, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(s.target, s.final); err != nil {
+		return fmt.Errorf("发布备份失败: %w", err)
+	}
+	slog.Info("SQLite 发布备份成员", "stage", "backup_member_publish", "store", filepath.Base(s.final), "elapsed_us", time.Since(start).Microseconds())
+	if s.path == s.target {
+		s.path = ""
+	}
+	s.target = ""
+	return nil
 }
 
 func pruneStoreBackups(dir string, retention int) error {

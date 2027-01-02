@@ -314,6 +314,10 @@ func TestBackupRetentionRestartResumeAndSourceReplacement(t *testing.T) {
 }
 
 func TestBackupRetentionRealPairRestore(t *testing.T) {
+	t.Run("OnlineBackupPair", checkStoreOnlineBackupPair)
+	t.Run("SnapshotStream", checkStoreSnapshotStream)
+	t.Run("DirectPages", checkStoreDirectPages)
+	t.Run("SnapshotOwnership", checkStoreSnapshotOwnership)
 	dir := t.TempDir()
 	m := &Monitor{cfg: Settings{StorePath: filepath.Join(dir, "main.db"), UsageFactsStorePath: filepath.Join(dir, "facts.db"), StoreBackupDir: filepath.Join(dir, "backups"), StoreBackupRetentionDays: 2}}
 	if err := m.openStore(m.cfg.StorePath); err != nil {

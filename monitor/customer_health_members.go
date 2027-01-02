@@ -192,25 +192,26 @@ func (m *Monitor) listCustomerHealthMembers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"members": members})
 }
 
-func customerHealthGroupInput(c *gin.Context) (string, string, bool) {
+func customerHealthGroupInput(c *gin.Context) (string, string, bool, bool) {
 	var in struct {
-		Name string `json:"name"`
-		Note string `json:"note"`
+		MonthlyCard bool   `json:"monthly_card"`
+		Name        string `json:"name"`
+		Note        string `json:"note"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return "", "", false
+		return "", "", false, false
 	}
 	name, note, err := normalizeGroupInput(in.Name, in.Note)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return "", "", false
+		return "", "", false, false
 	}
-	return name, note, true
+	return name, note, in.MonthlyCard, true
 }
 
 func (m *Monitor) createCustomerHealthGroup(c *gin.Context) {
-	name, note, ok := customerHealthGroupInput(c)
+	name, note, card, ok := customerHealthGroupInput(c)
 	if !ok {
 		return
 	}
@@ -223,7 +224,7 @@ func (m *Monitor) createCustomerHealthGroup(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("客户维护公司已达上限 %d 个", maxCustomerGroups)})
 		return
 	}
-	group := CustomerHealthGroup{Name: name, Note: note, CreatedAt: time.Now().Unix()}
+	group := CustomerHealthGroup{Name: name, MonthlyCard: card, Note: note, CreatedAt: time.Now().Unix()}
 	if err := m.storeDB.Create(&group).Error; err != nil {
 		if customerHealthConflict(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "创建失败：公司名可能已存在"})
@@ -237,30 +238,71 @@ func (m *Monitor) createCustomerHealthGroup(c *gin.Context) {
 
 func (m *Monitor) updateCustomerHealthGroup(c *gin.Context) {
 	var in struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
-		Note string `json:"note"`
+		ID          int64   `json:"id"`
+		MonthlyCard *bool   `json:"monthly_card"`
+		Name        *string `json:"name"`
+		Note        *string `json:"note"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil || in.ID <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "id required"})
 		return
 	}
-	name, note, err := normalizeGroupInput(in.Name, in.Note)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	// 月卡开关不提交旧快照中的公司资料。继续支持旧客户端一次保存多个字段。
+	if in.Name == nil && (in.MonthlyCard == nil || in.Note != nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供公司名或月卡状态"})
 		return
 	}
-	res := m.storeDB.Model(&CustomerHealthGroup{}).Where("id = ?", in.ID).Updates(map[string]any{"name": name, "note": note})
-	if res.Error != nil {
-		if customerHealthConflict(res.Error) {
+	var name, note string
+	if in.Name != nil {
+		var raw string
+		if in.Note != nil {
+			raw = *in.Note
+		}
+		var err error
+		name, note, err = normalizeGroupInput(*in.Name, raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+	err := m.runLocalWrite(c.Request.Context(), localWriteNormal, func(tx *gorm.DB) error {
+		var current CustomerHealthGroup
+		if err := tx.First(&current, in.ID).Error; err != nil {
+			return err
+		}
+		values := map[string]any{}
+		if in.Name != nil {
+			values["name"] = name
+		}
+		if in.Note != nil {
+			values["note"] = note
+		}
+		change := in.MonthlyCard != nil && current.MonthlyCard != *in.MonthlyCard
+		if change {
+			values["monthly_card"] = *in.MonthlyCard
+			values["balance_revision"] = current.BalanceRevision + 1
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		if err := tx.Model(&current).Updates(values).Error; err != nil {
+			return err
+		}
+		if change && *in.MonthlyCard {
+			return acRetireMonthly(tx, in.ID, time.Now().Unix())
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "公司不存在"})
+		return
+	}
+	if err != nil {
+		if customerHealthConflict(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "保存失败：公司名可能已存在"})
 		} else {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存客户维护公司失败"})
 		}
-		return
-	}
-	if res.RowsAffected == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "公司不存在"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -493,9 +535,10 @@ func (m *Monitor) updateCustomerHealthMember(c *gin.Context) {
 // writes only the independent customer-health tables.
 func (m *Monitor) createCustomerHealthCustomer(c *gin.Context) {
 	var in struct {
-		Company string `json:"company"`
-		Input   string `json:"input"`
-		UserID  int64  `json:"user_id"`
+		MonthlyCard bool   `json:"monthly_card"`
+		Company     string `json:"company"`
+		Input       string `json:"input"`
+		UserID      int64  `json:"user_id"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -524,7 +567,7 @@ func (m *Monitor) createCustomerHealthCustomer(c *gin.Context) {
 			if count >= maxCustomerGroups {
 				return fmt.Errorf("客户维护公司已达上限 %d 个", maxCustomerGroups)
 			}
-			group = CustomerHealthGroup{Name: name, CreatedAt: time.Now().Unix()}
+			group = CustomerHealthGroup{Name: name, MonthlyCard: in.MonthlyCard, CreatedAt: time.Now().Unix()}
 			if err := tx.Create(&group).Error; err != nil {
 				return err
 			}

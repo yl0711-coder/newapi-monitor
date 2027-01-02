@@ -19,7 +19,7 @@ func TestTokenMeterLocalRetryPublishesOnce(t *testing.T) {
 	const id = int64(4001)
 	tokenMeterAddTestLog(t, m, id, at, 7, 100, 600000, "local-retry-fixture")
 	creates := map[string]int{}
-	cb := m.storeDB.Callback().Create()
+	cb := m.queuedWriteStore().Callback().Create()
 	if e := cb.After("gorm:create").Register("test:busy-token-publication", func(tx *gorm.DB) {
 		table := tx.Statement.Table
 		if table != "token_meter_observations" && table != "token_meter_findings" {
@@ -65,6 +65,8 @@ func TestTokenMeterLocalRetryPublishesOnce(t *testing.T) {
 // must reopen and reread the local work queue.
 func TestTokenMeterPeerWriteSnapshotRetry(t *testing.T) {
 	m := tokenMeterTestMonitor(t)
+	// BEGIN IMMEDIATE prevents this interleaving. Exercise the fallback.
+	m.queuedWriteRetryAt = time.Now().Add(time.Minute)
 	const now = int64(1740000000)
 	o := TokenMeterObservation{SourceEpoch: "isolated", ChannelID: 7, UserID: 1, Model: "model", GroupName: "group", Protocol: "anthropic", CreatedAt: now}
 	if e := queueTokenMeterPeerChange(m.storeDB, o, now); e != nil {

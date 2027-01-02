@@ -157,7 +157,7 @@ func (m *Monitor) saveCustomerHealthSourceProgressLocked(dayStart, through, read
 		current.TTFTCoverageThroughTs >= through {
 		// Existing databases may predate the per-day ledger.  Even a no-op
 		// cursor update must materialize its already proven day certificate.
-		return m.storeDB.Transaction(func(tx *gorm.DB) error {
+		return m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 			return m.persistCustomerHealthDayCoverageTx(tx, current)
 		})
 	}
@@ -192,7 +192,7 @@ func (m *Monitor) saveCustomerHealthSourceProgressLocked(dayStart, through, read
 	if readTarget > 0 {
 		next.ReadNextTs, next.ReadTargetTs = through, readTarget
 	}
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+	return m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 		// A single-row cursor is about to move to a newer day.  Preserve the
 		// outgoing day's certified interval before replacing that row, in the
 		// same SQLite transaction as the incoming day's certificate.
@@ -312,7 +312,7 @@ func (m *Monitor) advanceCustomerHealthSourceCursorFromRealtime(from, to int64) 
 		state.TTFTCoverageFromTs != dayStart || state.TTFTCoverageThroughTs < state.ThroughTs {
 		state.ThroughTs = through
 		state.UpdatedAt = time.Now().Unix()
-		return m.storeDB.Transaction(func(tx *gorm.DB) error {
+		return m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 			if err := tx.Model(&CustomerHealthSourceCursor{}).Where("id = ?", 1).Updates(map[string]any{
 				"through_ts": through, "updated_at": state.UpdatedAt,
 			}).Error; err != nil {
@@ -374,7 +374,7 @@ func (m *Monitor) loadCustomerHealthSourceCursorLocked(dayStart, target int64) (
 		state.TTFTCoverageThroughTs = dayStart
 		state.UpdatedAt = time.Now().Unix()
 		coveredThrough = dayStart
-		if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
+		if err := m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 			if err := tx.Model(&CustomerHealthSourceCursor{}).Where("id = ?", 1).Updates(map[string]any{
 				"ttft_semantics_version":   ttftCoverageSemanticsVersion,
 				"ttft_coverage_from_ts":    dayStart,

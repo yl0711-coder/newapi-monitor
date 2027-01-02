@@ -2,8 +2,10 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -215,9 +217,12 @@ func sendMail(c AlertConfig, subject, body string) error {
 }
 
 func sendMailWithContext(ctx context.Context, c AlertConfig, subject, body, messageID string) error {
+	return sendSMTP(ctx, c, subject, body, messageID)
+}
+func sendSMTP(ctx context.Context, c AlertConfig, subject, body, messageID string, options ...mail.Option) error {
 	to := recipientList(c.Recipients)
 	if len(to) == 0 {
-		return fmt.Errorf("无收件人")
+		return fmt.Errorf("%w: 无收件人", errACRejected)
 	}
 	from := c.SMTPFrom
 	if from == "" {
@@ -225,10 +230,10 @@ func sendMailWithContext(ctx context.Context, c AlertConfig, subject, body, mess
 	}
 	msg := mail.NewMsg()
 	if err := msg.From(from); err != nil {
-		return fmt.Errorf("发件人无效: %w", err)
+		return fmt.Errorf("%w: 发件人无效: %w", errACRejected, err)
 	}
 	if err := msg.To(to...); err != nil {
-		return fmt.Errorf("收件人无效: %w", err)
+		return fmt.Errorf("%w: 收件人无效: %w", errACRejected, err)
 	}
 	msg.Subject(subject)
 	if messageID != "" {
@@ -250,11 +255,47 @@ func sendMailWithContext(ctx context.Context, c AlertConfig, subject, body, mess
 	} else {
 		opts = append(opts, mail.WithTLSPolicy(mail.TLSMandatory)) // 587 STARTTLS
 	}
-	cl, err := mail.NewClient(c.SMTPHost, opts...)
-	if err != nil {
-		return fmt.Errorf("创建邮件客户端失败: %w", err)
+	if deadline, ok := ctx.Deadline(); ok {
+		opts = append(opts, mail.WithTimeout(max(time.Millisecond, min(15*time.Second, time.Until(deadline)))))
 	}
-	return cl.DialAndSendWithContext(ctx, msg)
+	cl, err := mail.NewClient(c.SMTPHost, append(opts, options...)...)
+	if err != nil {
+		return fmt.Errorf("%w: 创建邮件客户端失败: %w", errACRejected, err)
+	}
+	if err = cl.DialWithContext(ctx); err != nil {
+		var reply *textproto.Error
+		if errors.As(err, &reply) && reply.Code >= 500 {
+			return fmt.Errorf("%w: %w", errACRejected, err)
+		}
+		return fmt.Errorf("%w: %w", errACBeforeSend, err)
+	}
+	defer func() { _ = cl.Close() }()
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errACBeforeSend, ctx.Err())
+	}
+	err = cl.Send(msg)
+	// The final DATA reply, not the later RSET or QUIT, acknowledges delivery.
+	if msg.IsDelivered() {
+		return nil
+	}
+	var failure *mail.SendError
+	if errors.As(err, &failure) {
+		code := failure.ErrorCode()
+		switch {
+		case code >= 500 && code <= 599:
+			return fmt.Errorf("%w: %w", errACRejected, err)
+		case code >= 400 && code <= 499:
+			return fmt.Errorf("%w: %w", errACRetryRejected, err)
+		case failure.Reason == mail.ErrSMTPDataClose || failure.Reason == mail.ErrWriteContent || failure.Reason == mail.ErrAmbiguous:
+			return err
+		default:
+			return fmt.Errorf("%w: %w", errACBeforeSend, err)
+		}
+	}
+	if err == nil {
+		return errors.New("SMTP acceptance unknown")
+	}
+	return err
 }
 
 // htmlWrap 把纯文本报警内容包成一封简洁好看的 HTML 邮件(深色卡片 + 红色顶边)。

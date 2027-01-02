@@ -17,6 +17,7 @@ var tokenMeterTestTables = []string{
 	"token_meter_events",
 	"token_meter_exports",
 	"token_meter_findings",
+	"token_meter_health_counts",
 	"token_meter_notices",
 	"token_meter_observation_counts",
 	"token_meter_observations",

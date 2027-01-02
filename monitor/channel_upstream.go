@@ -2298,6 +2298,12 @@ func syncAICodeWithBalanceWithPacer(ctx context.Context, client *http.Client, ro
 		body, err := doUpstreamJSON(ctx, client, http.MethodGet, aicodeWithEndpoint(row.BaseURL, "/api/v1/balance"), map[string]string{
 			"Authorization": "Bearer " + apiKey,
 		}, nil)
+		// Only save validation passes a pacer. Connection setup can consume
+		// the whole interval, leaving consecutive requests back-to-back
+		// at the provider. Start the next gap after this response.
+		if pacer != nil {
+			pacer.next = time.Now().Add(pacer.interval)
+		}
 		if err != nil {
 			var statusErr *upstreamHTTPError
 			if errors.As(err, &statusErr) && (statusErr.Status == http.StatusUnauthorized || statusErr.Status == http.StatusForbidden) {

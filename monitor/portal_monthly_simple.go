@@ -132,6 +132,10 @@ const simpleSubscriptionRefPrefix = ";subscriptions=sha256:"
 //
 //	{"2": {"name": "GPT模型调用服务月卡", "price": "10000.00"}}
 //	{"16": {"trial": true}}
+//	{"21": {"name": "模型调用服务月卡", "pending": true}}
+//
+// pending means the service is in use but its price is not agreed: the bill
+// says 待确认 instead of an amount, so it cannot be combined with price/trial.
 func SimpleSubscriptionConfig(plansJSON, overridesJSON string) (map[int64]simplePlan, map[int64]simplePlan, error) {
 	parse := func(raw string) (map[int64]simplePlan, error) {
 		out := map[int64]simplePlan{}
@@ -139,9 +143,10 @@ func SimpleSubscriptionConfig(plansJSON, overridesJSON string) (map[int64]simple
 			return out, nil
 		}
 		var in map[string]struct {
-			Name  string `json:"name"`
-			Price string `json:"price"`
-			Trial bool   `json:"trial"`
+			Name    string `json:"name"`
+			Price   string `json:"price"`
+			Trial   bool   `json:"trial"`
+			Pending bool   `json:"pending"`
 		}
 		dec := json.NewDecoder(strings.NewReader(raw))
 		dec.DisallowUnknownFields()
@@ -153,7 +158,10 @@ func SimpleSubscriptionConfig(plansJSON, overridesJSON string) (map[int64]simple
 			if err != nil || id <= 0 {
 				return nil, fmt.Errorf("subscription config: invalid id %q", k)
 			}
-			p := simplePlan{Name: strings.TrimSpace(v.Name), Trial: v.Trial}
+			if v.Pending && (v.Trial || v.Price != "") {
+				return nil, fmt.Errorf("subscription config: %s is pending and cannot have a price or trial", k)
+			}
+			p := simplePlan{Name: strings.TrimSpace(v.Name), Trial: v.Trial, Pending: v.Pending}
 			if v.Price != "" {
 				r, ok := new(big.Rat).SetString(v.Price)
 				if !ok || r.Sign() < 0 {

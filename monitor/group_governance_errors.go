@@ -300,7 +300,7 @@ func (m *Monitor) rebuildGroupGovernanceErrorMinute(parent context.Context, now 
 	if err != nil {
 		return err
 	}
-	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return projection.publish(tx, now) })
+	return m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error { return projection.publish(tx, now) })
 }
 
 // Delivery details are optional and use the SAME source slot and deadline as

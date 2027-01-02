@@ -86,7 +86,13 @@ func TestTokenMeterVendorSiblingOnNextSourcePage(t *testing.T) {
 			f.request(t, "evidence/vendor", f.root, f.csrf, f.receipt, 200)
 			f.request(t, "evidence/vendor", f.root, f.csrf, f.official(), 200)
 			tokenMeterDrain(t, f.m, f.now)
+			if expire {
+				// Complete the last comparison before capturing the revision
+				// whose audit record and downloadable export we verify.
+				tokenMeterDrain(t, f.m, time.Now())
+			}
 			first, v := f.current(t)
+			t.Logf("before expiry revision=%d risk=%t", first.Revision, first.Risk)
 			if v.SupplierDebit.State != "verified" || v.OfficialCount.State != "verified" {
 				t.Fatal(v)
 			}
@@ -99,9 +105,19 @@ func TestTokenMeterVendorSiblingOnNextSourcePage(t *testing.T) {
 				if err := f.m.cleanupTokenMeter(t.Context(), time.Now()); err != nil {
 					t.Fatal(err)
 				}
+				afterExpiry, _ := f.current(t)
+				if afterExpiry.Revision != first.Revision || afterExpiry.ResultHash != first.ResultHash || afterExpiry.VendorJSON != first.VendorJSON {
+					t.Fatal("same-key comparison revised immutable receipts during expiry")
+				}
+				var n int64
+				rvCheck(t, f.m.storeDB.Model(&TokenMeterObservation{}).Where("log_id=8001").Count(&n).Error)
+				if n != 0 {
+					t.Fatal("settled sibling not expired")
+				}
 			}
 			f.readPage(t, "live", f.now)
 			next, v := f.current(t)
+			t.Logf("sibling revision=%d risk=%t", next.Revision, next.Risk)
 			if next.Revision != first.Revision+1 || !v.IdentityAmbiguous || v.SupplierDebit.State != "ambiguous" || v.SupplierDebit.Amount != nil ||
 				v.OfficialCount.State != "ambiguous" || v.OfficialCount.InputTokens != nil || len(v.SupplierDebit.References) != 1 || len(v.OfficialCount.References) != 1 || next.Risk != first.Risk {
 				t.Fatal("late sibling did not retract the current external values atomically", next.Revision, v)
@@ -126,8 +142,14 @@ func TestTokenMeterVendorDelayedIngestRehydratesFrozen(t *testing.T) {
 	f.readPage(t, "live", f.now)
 	f.readPage(t, "ingest", f.now) // Establish the independent, lagging closure cursor.
 	tokenMeterDrain(t, f.m, f.now)
+	tokenMeterDrain(t, f.m, time.Now())
 	if err := f.m.cleanupTokenMeter(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	var remaining int64
+	rvCheck(t, f.m.storeDB.Model(&TokenMeterObservation{}).Where("log_id=8001").Count(&remaining).Error)
+	if remaining != 0 {
+		t.Fatal("late receipt must start from frozen evidence only")
 	}
 	f.request(t, "evidence/vendor", f.root, f.csrf, f.receipt, 200)
 	published, v := f.current(t)
@@ -220,6 +242,7 @@ func TestTokenMeterVendorRotatedSharedFrozenRequest(t *testing.T) {
 			f.readPage(t, "live", f.now)
 			tokenMeterDrain(t, f.m, f.now)
 			f.current(t)
+			tokenMeterDrain(t, f.m, now)
 			if err := f.m.cleanupTokenMeter(t.Context(), now); err != nil {
 				t.Fatal(err)
 			}

@@ -271,7 +271,9 @@ test('root opens usage logs with only the exact source and decimal ID',()=>{
  const h=harness();h.state.detailItem=item();h.state.detailItem.request.log_id='9007199254740993';
  delete h.state.detailItem.request.user_id;
  const click=h.element('taUsageLog').listeners.click;click();assert.equal(h.navigation.length,0);
- h.state.access=access;click();assert.deepEqual(h.navigation,[{tab:'usage-logs',source_epoch:h.state.detailItem.request.source_epoch,log_id:'9007199254740993'}]);
+ h.state.access=access;click();assert.equal(h.navigation.length,0);
+ h.element('taDetail').showModal();click();click();
+ assert.deepEqual(h.navigation,[{tab:'usage-logs',source_epoch:h.state.detailItem.request.source_epoch,log_id:'9007199254740993'}]);
 });
 test('a report-only viewer can expand permitted measuring fields without opening a protected endpoint',async()=>{
  const h=harness(),row=item();row.result.local_source=true;delete row.request.user_id;

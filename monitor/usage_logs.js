@@ -512,7 +512,7 @@ async function getJSON(url,signal){
   const abort=()=>ctrl.abort();if(signal){signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort()}
   const timer=setTimeout(()=>{timedOut=true;ctrl.abort()},30000);
   try{
-  const res=await fetch(url,{credentials:'same-origin',headers:{Accept:'application/json'},signal:ctrl.signal});
+  const res=await fetch(url,{cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'},signal:ctrl.signal});
   if(res.status===401){location.href='/login';throw new Error('未登录')}
   const j=await res.json().catch(()=>null);
   if(!j)throw new Error('HTTP '+res.status);
@@ -1101,7 +1101,20 @@ async function openUser(id){
 }
 
 // ---------- 入口 ----------
-async function openLinkedLog(epoch,id){
+// Only coalesce a live selection. Closing or leaving the page cancels it.
+function linkedLookup(epoch,id){
+  const req=st.linkedLookup;
+  return req && req.epoch===epoch && req.id===id && req.seq===st.modalSeq && req.ctrl && !req.ctrl.signal.aborted ? req : null;
+}
+function openLinkedLog(epoch,id){
+  const active=linkedLookup(epoch,id);
+  if(active)return active.promise;
+  const promise=readLinkedLog(epoch,id);
+  const req={epoch,id,seq:st.modalSeq,ctrl:st.modalAbort,promise};
+  st.linkedLookup=req;
+  return promise.finally(()=>{if(st.linkedLookup===req)st.linkedLookup=null});
+}
+async function readLinkedLog(epoch,id){
   st.items=[];st.total=0;st.totalKnown=false;st.hasMore=false;st.stat=null;st.rates=null;
   $('ulPager').textContent='';
   $('ulStats').textContent='按消费日志 ID 精确定位';
@@ -1121,6 +1134,7 @@ async function openLinkedLog(epoch,id){
     st.items=[item];st.total=1;st.totalKnown=true;renderTable();
     $('ulPager').textContent='消费日志 ID '+id+' · 1 笔';
     openDetail(item);
+    $('ulStats').textContent='使用日志当前值 · Token 原判定与历史证据保持不变';
   }catch(e){
     if(seq!==st.modalSeq||ctrl.signal.aborted)return;
     $('ulModalBody').textContent=e.message;
@@ -1129,6 +1143,9 @@ async function openLinkedLog(epoch,id){
 }
 
 async function activate(){
+  const params=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1));
+  const active=linkedLookup(params.get('source_epoch'),params.get('log_id'));
+  if(active)return active.promise;
   if(st.inited)deactivate();
   const seq=(st.activationSeq||0)+1;st.activationSeq=seq;
   if(!st.inited){
@@ -1136,7 +1153,7 @@ async function activate(){
     if(!st.pageSize)st.pageSize=preferredPageSize();
   }
   applySite();
-  const params=window.monitorHashParams?window.monitorHashParams():new URLSearchParams(location.hash.slice(1));
+
   const fromHash=readHash(params);
   // Pin the default range to the displayed selection. Otherwise each page
   // change silently advances its upper bound and changes the query scope.

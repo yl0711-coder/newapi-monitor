@@ -19,6 +19,7 @@ const ch={
   inited:false,
   loading:false,
   saving:false,
+  monthlyGroup:null,
   // generation 用于作废离开页面前发出的旧请求：旧响应回来时若代次已变，
   // 无权改写页面。与 logchain.js 同一套做法。
   generation:0,
@@ -177,11 +178,13 @@ async function addCustomer(){
   }
 }
 
-function setFormError(msg){ch.formError=msg}
+function setFormError(msg){ch.formError=msg;if(!msg)ch.monthlyGroup=null}
 
 // onRowClick 事件委托。按钮判定必须排在整行展开之前：
 // 否则点「删除」会同时触发展开，页面在确认框弹出时抖一下。
 function onRowClick(e){
+  const monthly=e.target.closest('[data-ch-monthly]');
+  if(monthly){toggleMonthly(+monthly.dataset.chMonthly);return}
   const alert=e.target.closest('[data-ch-low]');
   if(alert){
     const id=+alert.dataset.chLow;
@@ -247,12 +250,26 @@ async function deleteCompany(groupID){
   }
 }
 
-// saveCompany 改公司名。
+// 以已保存状态为准。保存成功后立即撤掉不再适用的旧余额，即使刷新失败也不显示旧判断。
+async function toggleMonthly(groupID){
+  const row=ch.report?.rows?.find(r=>r.group_id===groupID);
+  if(!row||ch.saving)return;
+  const monthly=!row.monthly_card;
+  ++ch.generation;
+  ch.abort?.abort();ch.abort=null;ch.loading=false;
+  await post('/customer-health/groups/update',{id:groupID,monthly_card:monthly},'保存月卡状态失败',
+    `ch-group-monthly:${groupID}:${monthly}`,groupID,()=>{
+      row.monthly_card=monthly;
+      delete row.company_balance;
+    });
+}
+
+
 // actionKey 带上目标名：改成 A 失败后改成 B，是两个不同的动作，不该共用幂等键。
 async function saveCompany(groupID){
   const name=String($('chEditName-'+groupID)?.value||'').trim();
   if(!name){setFormError('公司名不能为空');render();return}
-  const ok=await post('/customer-health/groups/update',{id:groupID,name},'改名失败',
+  const ok=await post('/customer-health/groups/update',{id:groupID,name},'保存公司设置失败',
     `ch-group-rename:${groupID}:${name}`);
   if(ok){ch.editing=null;render()}
 }
@@ -292,15 +309,16 @@ async function chMutate(path,payload,actionKey){
 
 // post 是简单写操作的公共外壳：统一错误提示 + 成功后重新取数。
 // 不各写一遍，避免有的分支忘了刷新，页面显示与库里不一致。
-async function post(url,body,failLabel,actionKey){
+async function post(url,body,failLabel,actionKey,monthlyGroup=null,onSaved=null){
   if(ch.saving)return false;
-  ch.saving=true;setFormError('');render();
+  ch.saving=true;setFormError('');ch.monthlyGroup=monthlyGroup;render();
   try{
     const {res,data}=await chMutate(url,body,actionKey);
     if(!res.ok||data?.ok===false){
       setFormError((data&&data.error)||(failLabel+' HTTP '+res.status));
       return false;
     }
+    onSaved?.();
     await load(true);
     return true;
   }catch(e){
@@ -374,7 +392,7 @@ function rowHTML(r){
   const cls=[bad?'lc-err':'',open?'lc-open':''].filter(Boolean).join(' ');
   const metric=v=>metricsReady?num(v):'<span class="ch-unknown">—</span>';
   const tds=[
-    `<td class="ch-company"><button type="button" class="ch-company-toggle" aria-expanded="${open}"><span class="ch-arrow">${open?'▾':'▸'}</span>${esc(r.company)}</button>${patternOverview(r)}</td>`,
+    `<td class="ch-company"><button type="button" class="ch-company-toggle" aria-expanded="${open}"><span class="ch-arrow">${open?'▾':'▸'}</span>${esc(r.company)}</button>${patternOverview(r)}${companyBalanceNotes(r)}</td>`,
     companyBalanceCell(r),
     `<td><div><b>${metric(r.total)}</b></div><div class="ch-mix">`+
       `<span class="ok">正常 ${metric(r.success)}</span>`+
@@ -468,7 +486,9 @@ function patternOverview(r){
   const full=(p.day_type==='weekend'?p.weekend:p.weekday)?.full;
   const usual=Number.isFinite(full?.median_usd)?`通常全天 ${patternMoney(full.median_usd)}。`:'';
   return `<div class="ch-pattern-summary">${usual}${esc(p.summary||'')}</div>`+
-    (p.reason&&!p.low&&!p.summary?.includes(p.reason)?`<span class="ch-pattern-note">${esc(p.reason)}</span>`:'')+
+    (p.reason&&!p.low&&!(p.observation&&p.decision==="unknown")&&!p.summary?.includes(p.reason)?`<span class="ch-pattern-note">${esc(p.reason)}</span>`:'')+
+    (p.profile?'<span class="ch-pattern-note">'+esc(p.profile)+' · 同期扣费 '+num(p.active_days)+' / '+num(p.reference_dates?.length||0)+' 天</span>':'')+
+    (p.observation?'<span class="ch-pattern-note">'+esc(p.observation)+'</span>':'')+
     patternChart(p.days||[])+
     (p.low?`<button type="button" class="ch-mini ch-danger" data-ch-low="${r.group_id}" aria-controls="chPattern-${r.group_id}">消耗偏低</button>`:'');
 }
@@ -481,10 +501,11 @@ function patternDetails(r){
     `<tr><th scope="row">${label} · ${period}</th><td>${s?.n??0}</td><td>${patternMoney(s?.median_usd)}</td><td>${Number.isFinite(s?.p25_usd)&&Number.isFinite(s?.p75_usd)?patternMoney(s.p25_usd)+' ～ '+patternMoney(s.p75_usd):'—'}</td></tr>`).join('');
   const comparison=(label,c)=>`<tr><th scope="row">${label} ${esc(c?.date||'')}</th><td>${patternMoney(c?.net_usd)}</td><td>${patternMoney(c?.delta_usd)}</td><td>${pct(c?.change_pct)}</td><td>${esc(c?.reason||'')}</td></tr>`;
   const dates=(p.reference_dates||[]).map(esc).join('、');
-  const daily=(p.days||[]).map(d=>`<tr><th scope="row">${esc(d.date)}</th><td>${esc(dayState[d.state]||'未取得')}</td><td>${patternMoney(d.spend_usd)}</td><td>${patternMoney(d.refund_usd)}</td><td>${patternMoney(d.net_usd)}</td><td>${patternMoney(d.same_time_net_usd)}</td></tr>`).join('');
+  const daily=(p.days||[]).map(d=>`<tr><th scope="row">${esc(d.date)}</th><td>${esc(dayState[d.state]||'未取得')}</td><td>${patternMoney(d.spend_usd)}</td><td>${patternMoney(d.refund_usd)}</td><td>${patternMoney(d.net_usd)} ${esc(d.full_special||"")}</td><td>${patternMoney(d.same_time_net_usd)} ${esc(d.same_special||"")}${d.charged?" · 有扣费":""}</td></tr>`).join('');
   return `<section class="ch-pattern" id="chPattern-${r.group_id}" tabindex="-1">
     <h3>近两周净消耗</h3><p>按当前成员回看 · 单位为美元 · 金额截至 ${stamp(p.as_of_ts)} · 同期比较截至 ${stamp(p.cutoff_ts)}</p>
-    <p><b>${p.low?'消耗偏低 · ':''}本期 ${patternMoney(p.today_usd)}　预警下限 ${patternMoney(p.lower_usd)}</b>　${esc(p.reason==='消耗偏低'?'':p.reason||'')}</p>
+    <p><b>${p.low?'消耗偏低 · ':''}本期 ${patternMoney(p.today_usd)}　预警下限 ${patternMoney(p.lower_usd)}</b>　${esc(p.reason==='消耗偏低'||p.observation&&p.decision==='unknown'?'':p.reason||'')}</p>
+    <p>${esc(p.profile||'规律待判断')} · 同期活跃 ${num(p.active_days??0)} / ${num(p.reference_dates?.length||0)} 天 · 有扣费日同期净额中位数 ${patternMoney(p.active_median_usd)} · MAD ${patternMoney(p.mad_usd)} ${esc(p.observation||'')}${Number.isFinite(p.without_week_lower_usd)?' · 不含上周同日下限 '+patternMoney(p.without_week_lower_usd):''}</p>
     <p>参照日期　${dates||'暂无可比日期'}</p>
     <div class="ch-pattern-grid"><div><table><caption>公司通常消耗</caption><thead><tr><th>时段</th><th>样本天数</th><th>中位数</th><th>通常范围（P25–P75）</th></tr></thead><tbody>${distribution('工作日',p.weekday)}${distribution('周末',p.weekend)}</tbody></table>
     <table><caption>同一截止对比</caption><thead><tr><th>参照</th><th>净消耗</th><th>今天减参照</th><th>变化率</th><th>说明</th></tr></thead><tbody>${comparison('昨天',p.yesterday)}${comparison('上周同日',p.last_week)}</tbody></table></div>
@@ -496,24 +517,36 @@ function balanceMoney(usd){
   return Number.isFinite(usd)?'$'+balanceNumber.format(usd):null;
 }
 
+function balanceBasis(row){
+  const pattern=row.spend_pattern,period=pattern?.[pattern.day_type];
+  const median=money(period?.full?.median_usd);
+  return median===null?'':(pattern.day_type==='weekend'?'周末':'工作日')+'典型全天净消耗 '+median+'（'+num(period.full.n)+' 天）';
+}
+
 function companyBalanceCell(row){
   const b=row.company_balance;
-  if(!b)return '<td class="ch-company-balance">余额未核全</td>';
-  if(b.state==='no_members')return '<td class="ch-company-balance">无有效成员</td>';
+  if(row.monthly_card||b?.state==='monthly_card')return '<td class="ch-company-balance">月卡用户</td>';
+  if(!b||b.state==='no_members')return '<td class="ch-company-balance">'+(b?'无有效成员':'余额未核全')+'</td>';
   const subtotal=balanceMoney(b.verified_usd);
-  if(b.state==='partial'){
-    const count='余额未核全（已核实 '+num(b.verified_members)+'/'+num(b.members)+'）';
-    return '<td class="ch-company-balance">'+(subtotal===null?'':'已核实小计 <b>'+esc(subtotal)+'</b>')+
-      '<span class="ch-spend-state">'+count+'</span></td>';
-  }
-  const pattern=row.spend_pattern;
-  const period=pattern?.[pattern.day_type];
-  const median=money(period?.full?.median_usd);
-  const low=b.state==='low';
-  const label=low?'余额仅够约一天或更少':b.state==='sufficient'?'':'日耗待判断';
-  const title=median===null?'':(pattern.day_type==='weekend'?'周末':'工作日')+'典型全天净消耗 '+median+'（'+num(period.full.n)+' 天）';
-  return '<td class="ch-company-balance'+(low?' ch-balance-low':'')+'" title="'+esc(title)+'"><b>'+esc(subtotal??'未取得')+'</b>'+
-    (label?'<span class="ch-spend-state">'+label+'</span>':'')+'</td>';
+  if(b.state==='partial')return '<td class="ch-company-balance">'+(subtotal===null?'余额未核全':'已核实小计 <b>'+esc(subtotal)+'</b>')+'</td>';
+  return '<td class="ch-company-balance'+(b.state==='low'?' ch-balance-low':'')+'" title="'+esc(balanceBasis(row))+'"><b>'+esc(subtotal??'未取得')+'</b></td>';
+}
+
+function companyBalanceNotes(row){
+  const b=row.company_balance;
+  if(row.monthly_card||b?.state==='monthly_card')return '';
+  const partial=b?.state==='partial';
+  const unavailable=!b||b.state==='no_members'||partial;
+  const label=partial?'余额未核全（已核实 '+num(b.verified_members)+'/'+num(b.members)+'）':
+    unavailable?'':b.state==='low'?'余额不足典型全天消耗的 50%':b.state==='sufficient'?'':'日耗待判断';
+  const comparison=unavailable?'今日比较不可判断':b.today_comparison==='below'?'余额低于今日已用':
+    b.today_comparison==='not_below'?b.today_reason||'余额未低于今日已用':'今日比较不可判断 · '+(b.today_reason||'待核实');
+  const stamp=ts=>ts?esc(localDateTime(ts)):'未知';
+  return '<div class="ch-balance-notes">'+
+    (label?'<span class="ch-spend-state">'+esc(label)+'</span>':'')+
+    (unavailable?'':'<span>'+esc(balanceBasis(row)||'典型全天消耗待核实')+'</span>')+
+    '<span>余额最早核实 '+stamp(b?.earliest_balance_ts)+' · 已用截至 '+stamp(row.spend_through_ts)+'</span>'+
+    '<span class="ch-today">'+esc(comparison)+'</span></div>';
 }
 
 function memberBalance(balance){
@@ -573,11 +606,20 @@ function detailHTML(r){
         <button type="button" class="ch-mini" data-ch-jump="${mb.user_id}">去排障</button>
         ${editing?`<button type="button" class="ch-mini ch-danger" data-ch-deluser="${mb.user_id}">删除用户</button>`:''}
       </div>`}).join('')}</div>`;
+  const isCurrent=ch.monthlyGroup===r.group_id;
+  const monthly=`<div class="ch-card-setting">
+      <button type="button" role="switch" class="ch-mini ch-card-switch" id="chMonthly-${r.group_id}"
+        data-ch-monthly="${r.group_id}" aria-checked="${!!r.monthly_card}" aria-disabled="${ch.saving}" aria-label="是否为月卡用户">
+        是否为月卡用户 · ${r.monthly_card?'已开启':'已关闭'}</button>
+      <span class="ch-hint">月卡用户不判断余额，保留消耗分析</span>
+      ${isCurrent&&ch.saving?'<span role="status">正在保存…</span>':''}
+      ${isCurrent&&ch.formError?'<span role="alert">'+esc(ch.formError)+'</span>':''}
+    </div>`;
   const editBox=editing?`<div class="ch-edit">
       <label>公司名
         <input id="chEditName-${r.group_id}" type="text" maxlength="64" value="${esc(r.company)}">
       </label>
-      <button type="button" class="ch-mini" data-ch-save="${r.group_id}">保存公司名</button>
+      <button type="button" class="ch-mini" data-ch-save="${r.group_id}">保存公司设置</button>
       <label>再加一个用户
         <input id="chEditUser-${r.group_id}" type="text" placeholder="用户ID或已同步用户名">
       </label>
@@ -589,7 +631,7 @@ function detailHTML(r){
       ${deleteControlHTML(r)}
       <span class="ch-hint">本页不列请求日志，具体内容点「去排障」</span>
     </div>`;
-  return `<div class="ch-detail">${patternDetails(r)}${stats}${metricsNote}${spendNote}${primary}${reason}${members}${editBox}${actions}</div>`;
+  return `<div class="ch-detail">${monthly}${patternDetails(r)}${stats}${metricsNote}${spendNote}${primary}${reason}${members}${editBox}${actions}</div>`;
 }
 
 })();

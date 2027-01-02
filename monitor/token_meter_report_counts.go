@@ -48,11 +48,12 @@ func migrateTokenMeterCounts(tx *gorm.DB) error {
 	// belong to this group. Only that group, within one indexed bucket,
 	// needs a maximum recomputation. Pre-migration groups have generation 0.
 	remainingMax := fmt.Sprintf("(SELECT COALESCE(MAX(o.report_generation),0) FROM %s o WHERE o.source_epoch=%s.source_epoch AND o.created_at>=%s.bucket AND o.created_at<%s.bucket+%d AND (%s)=(%s) AND %s)", obs, table, table, table, tokenMeterCountBucket, dbKey, groupKey, tokenMeterCountVisible("o"))
+	// Each removal has exactly one OLD key or at most one observation
+	// identified by its (epoch, log ID) primary key. A tuple IN subquery
+	// can scan every report bucket for each deleted or updated observation.
 	remove := func(key, generation, fromWhere string) string {
-		// OLD is a single row; a finding can shadow at most one observation
-		// by (source_epoch,log_id). A missing row yields NULL and matches
-		// nothing. IN can scan every group of the epoch for each decrement.
-		return "UPDATE " + table + " SET n=n-1,generation=CASE WHEN n>1 AND generation>0 AND generation=" + generation + " THEN " + remainingMax + " ELSE generation END WHERE (" + tokenMeterCountKeys + ")=(SELECT " + key + fromWhere + ")"
+		match := "(" + tokenMeterCountKeys + ")=(SELECT " + key + fromWhere + ")"
+		return "UPDATE " + table + " SET n=n-1,generation=CASE WHEN n>1 AND generation>0 AND generation=" + generation + " THEN " + remainingMax + " ELSE generation END WHERE " + match
 	}
 	oldVisible, newVisible := tokenMeterCountVisible("OLD"), tokenMeterCountVisible("NEW")
 	// The separate report-generation trigger can execute before or after
@@ -89,16 +90,15 @@ func migrateTokenMeterCounts(tx *gorm.DB) error {
 			return err
 		}
 	}
-	// The split copies existing triggers as well as rows. Replace just the
-	// old decrement bodies in this transaction, without rebuilding counts.
-	var old []string
-	if err := tx.Raw(`SELECT name FROM sqlite_schema WHERE type='trigger'
- AND name IN ('tm_report_count_obs_delete','tm_report_count_obs_update','tm_report_count_hide','tm_report_count_enter')
- AND instr(sql,?)>0`, "("+tokenMeterCountKeys+") IN (SELECT ").Scan(&old).Error; err != nil {
+	// Replace only legacy removals in the existing migration transaction.
+	// Their contributions are still valid. Count them before dropping any
+	// triggers so an upgrade never forces a full rollup reconstruction.
+	var legacy []string
+	if err := tx.Raw("SELECT name FROM sqlite_schema WHERE type='trigger' AND name IN ('tm_report_count_obs_delete','tm_report_count_obs_update','tm_report_count_hide','tm_report_count_enter') AND instr(sql,?)>0", "("+tokenMeterCountKeys+") IN (SELECT ").Scan(&legacy).Error; err != nil {
 		return err
 	}
-	for _, name := range old {
-		if err := tx.Exec("DROP TRIGGER " + quoteTokenMeterIdent(name)).Error; err != nil {
+	for _, name := range legacy {
+		if err := tx.Exec("DROP TRIGGER " + name).Error; err != nil {
 			return err
 		}
 	}

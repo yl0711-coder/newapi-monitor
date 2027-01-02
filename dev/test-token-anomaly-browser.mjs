@@ -16,12 +16,23 @@ assert.ok(args.includes('--browser')&&args.includes('--out'));
 const out=path.resolve(option('--out'));mkdirSync(out,{recursive:true});
 const scratch=path.resolve(args.includes('--scratch')?option('--scratch'):out);mkdirSync(scratch,{recursive:true});
 const profile=mkdtempSync(path.join(scratch,'profile-')),browserTemp=mkdtempSync(path.join(scratch,'temp-')),downloads=mkdtempSync(path.join(scratch,'downloads-'));
-const html=readFileSync(path.join(root,'monitor/page.html'),'utf8'),embedSource=readFileSync(path.join(root,'monitor/server.go'),'utf8');
+const html=readFileSync(path.join(root,'monitor/page.html'),'utf8'),embedSource=['server.go','customer_analysis_views.go'].map(file=>readFileSync(path.join(root,'monitor',file),'utf8')).join('\n');
 const embedMap=new Map([...embedSource.matchAll(/\/\/go:embed ([^\r\n]+)\r?\nvar (\w+)/g)].map(m=>[m[2],m[1]]));
+embedMap.set('customerAnalysisBundle',[embedMap.get('customerAnalysisPanelsJS'),embedMap.get('customerAnalysisJS')]);
 const assets=new Map([...embedSource.matchAll(/r\.GET\("([^"\n]+\.(?:js|css))",[\s\S]*?c\.Data\(http\.StatusOK, "[^"]+", (?:\[\]byte\()?([\w]+)\)?\)/g)].map(m=>[m[1],embedMap.get(m[2])]));
 // Theme assets use the shared static route table in RegisterRoutes.
 for(const m of embedSource.matchAll(/"([^"\n]+\.(?:js|css))":\s*\{(\w+),\s*"(?:text\/css|application\/javascript); charset=utf-8"\}/g)){
  const file=embedMap.get(m[2]);assert.ok(file,'missing embed for '+m[1]);assets.set(m[1],file);
+}
+// Mirror registerWorkbenches' shared embed.FS routes. A reference must be
+// both embedded and served by the production registration loop.
+const wb=readFileSync(path.join(root,'monitor/workbench_integration.go'),'utf8');
+const embedded=new Set(wb.match(/\/\/go:embed ([^\r\n]+)\r?\nvar wbAssets embed\.FS/)?.[1].split(/\s+/));
+const routes=wb.match(/for _, path := range \[\]string\{([^}]+)\} \{[\s\S]*?wbAssets\.ReadFile\(path\)[\s\S]*?r\.GET\("\/"\+path,/);
+assert.ok(routes,'missing workbench registration');
+for(const file of JSON.parse('['+routes[1]+']')){
+ assert.ok(embedded.has(file)&&/^[a-z_]+\.(?:css|js)$/.test(file),'missing workbench embed for '+file);
+ assets.set('/'+file,file);
 }
 for(const match of html.matchAll(/(?:href|src)="(\/[^"?]+\.(?:css|js))(?:\?[^"]*)?"/g)){
  assert.ok(assets.get(match[1]),'page asset is absent from the fixture: '+match[1]);
@@ -29,7 +40,10 @@ for(const match of html.matchAll(/(?:href|src)="(\/[^"?]+\.(?:css|js))(?:\?[^"]*
 const requests=[],checks=[],exceptions=[],external=[],consoleErrors=[];
 const sha256=data=>createHash('sha256').update(data).digest('hex');
 const servedAssets={'page.html':sha256(html)};
-let scenario='complete';
+const slowFirst=args.includes('--slow-first');
+let scenario=slowFirst?'slow-first':'complete';
+let releaseReport,releaseHealth;
+const firstReport=new Promise(r=>{releaseReport=r}),firstHealth=new Promise(r=>{releaseHealth=r});
 let progressStage='initial';
 let autoGeneration=0;
 const localAssessment={state:'local_metering_difference',evidence_level:'exact',local_difference_confirmed:true,upstream_overcharge_confirmed:false,upstream_reason:'upstream_billing_evidence_missing',missing_fields:[],request_length_bytes:'1000',request_length_meaning:'whole_http_request_not_body_or_token_count',input_tokens:'10000',output_tokens:'2',model:'fixture-model',request_path:'/v1/messages',normal_quota_from:'9007199254740992',normal_quota_to:'9007199254740992',actual_quota:'9007199254740993',formula_difference_quota:'1',reference_input_upper:null,reference_input_difference:null};
@@ -41,8 +55,9 @@ const server=createServer(async(req,res)=>{
  requests.push({method:req.method,path:url.pathname,query:url.search,body,mode});
  if(url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(html);return}
  if(assets.has(url.pathname)){
-  const file=assets.get(url.pathname),bytes=readFileSync(path.join(root,'monitor',file));
-  servedAssets[file]=sha256(bytes);
+  const file=assets.get(url.pathname),read=name=>readFileSync(path.join(root,'monitor',name));
+  const bytes=Array.isArray(file)?Buffer.concat([read(file[0]),Buffer.from('\n'),read(file[1])]):read(file);
+  servedAssets[Array.isArray(file)?url.pathname:file]=sha256(bytes);
   res.writeHead(200,{'Content-Type':url.pathname.endsWith('.css')?'text/css':'application/javascript'});res.end(bytes);return;
  }
  if(url.pathname==='/me'){json(res,200,{name:'Local synthetic browser',is_root:true});return}
@@ -56,6 +71,10 @@ const server=createServer(async(req,res)=>{
  if(url.pathname==='/usage-logs/shortcuts'){json(res,200,{success:true,data:[]});return}
  if(url.pathname==='/data'){json(res,200,{enabled:false});return}
  const p=url.pathname.replace('/anomalies/token/','');
+ if(mode==='slow-first'){
+  if(p==='detection/query')await firstReport;
+  if(p==='health'||p==='detection/health'){await firstHealth;json(res,503,{available:false});return}
+ }
  if(p==='detection/query'){
   if(mode==='progress'){json(res,200,progressFixture(body,progressStage));return}
   if(mode==='slow')await new Promise(r=>setTimeout(r,700));
@@ -190,6 +209,24 @@ try {
  await call('Emulation.setTimezoneOverride',{timezoneId:'America/New_York'});
  await call('Page.addScriptToEvaluateOnNewDocument',{source:"{const NativeDate=Date,start=NativeDate.now(),now=()=>1792138980000+NativeDate.now()-start;window.Date=class extends NativeDate{constructor(...a){super(...(a.length?a:[now()]))}static now(){return now()}}}"});
  await call('Page.navigate',{url:origin+'/#tab=anomalies'});
+ if(slowFirst)await check('slow first report survives a real refresh interval, missing health and access changes',async()=>{
+  await waitFor("document.getElementById('taList')?.getAttribute('aria-busy')==='true'");
+  const started=Date.now();await pause(31000);
+  assert.equal(queryBodies().length,1);
+  for(const p of ['health','detection/health'])assert.ok(requests.some(r=>r.path==='/anomalies/token/'+p));
+  releaseReport();
+  await waitFor("document.querySelector('[data-ta-detail]') && document.getElementById('taCoverage').innerText.includes('覆盖未知')");
+  assert.equal(queryBodies().length,1);
+  const elapsed=Date.now()-started;
+  await screenshot('00-slow-health');
+  releaseHealth();await pause(250);
+  assert.ok(await evaluate("document.getElementById('taCoverage').innerText.includes('覆盖未知') && !!document.querySelector('[data-ta-detail]')"));
+  scenario='disabled';await completeQuery(()=>click('#taRefresh'));
+  await waitFor("document.getElementById('taExportNote').textContent.includes('导出开关关闭')");
+  scenario='complete';await completeQuery(()=>click('#taRefresh'));
+  await waitFor("document.getElementById('taExportNote').textContent.includes('仅生成本地脱敏包') && !document.getElementById('taCoverage').innerText.includes('健康信息未取得')");
+  return {firstReportMs:elapsed,firstRequests:1,healthStatus:503,accessRestored:true};
+ });
  await waitFor("document.querySelector('[data-ta-detail]')!==null");
  if(args.includes('--progress-only'))await check('first assessment, retained outcomes and collector failures in one window',async()=>{
   scenario='progress';
@@ -461,7 +498,7 @@ try {
  });
  assert.equal(external.length,0);assert.equal(exceptions.length,0,JSON.stringify(exceptions));
  assert.ok(requests.filter(r=>r.method==='POST').every(r=>r.path.startsWith('/anomalies/token/')||r.path.startsWith('/logchain/investigations')));
-}catch(e){failure=e;try{await screenshot('99-failure')}catch{}console.error(e.stack);process.exitCode=1}
+}catch(e){releaseReport();releaseHealth();failure=e;try{await screenshot('99-failure')}catch{}console.error(e.stack);process.exitCode=1}
 finally{
  clearTimeout(watchdog);
  writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({scope:'Repository page/JS/CSS; real Chrome mouse and keyboard, synthetic loopback API. No 8204, production, real SMTP or source scans.',browser:version?.product,profile,servedAssets,checks,requests,exceptions,external,consoleErrors,failure:failure?.stack},null,2));

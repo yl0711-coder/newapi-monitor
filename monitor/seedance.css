@@ -1,0 +1,5 @@
+#tab-seedance .sd-grid{display:grid;grid-template-columns:minmax(240px,1fr) minmax(0,2.2fr);gap:16px}
+#tab-seedance .sd-trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+#tab-seedance .sd-trio>div{border-left:3px solid #4688cf;padding:0 10px}
+#tab-seedance .sd-proof{border-left:2px solid var(--wb-border);padding:8px 14px}
+@media(max-width:850px){#tab-seedance .sd-grid,#tab-seedance .sd-trio{grid-template-columns:minmax(0,1fr)}}

@@ -18,7 +18,9 @@ const ST_HEADERS={
   // 新增 tab 时必须同步加，否则页面标题静默串台。
   'usage-logs':{title:'使用日志',subtitle:'通用日志 · 与 new-api 管理员使用日志一致 · 只读查询 new-api 从库',icon:'logs'},
   logchain:{title:'客户排障',subtitle:'逐条请求 · 客户 / 令牌 / 分组 / 模型 · 渠道 → 上游主域名 · 上游返回原文',icon:'search'},
-  alerts:{title:'问题预警',subtitle:'未到达任何渠道的请求 · 哪个客户、请求什么、为什么被拒',icon:'alert'}
+  seedance:{title:'API 验收与诊断',subtitle:'Seedance · 交付记录、故障证据与单任务复测',icon:'search'},
+  'alert-center':{title:'问题预警',subtitle:'四区业务规则与事件记录',icon:'alert'},
+  alerts:{title:document.body?.dataset?.center==='on'?'前置错误':'问题预警',subtitle:'未到达任何渠道的请求 · 哪个客户、请求什么、为什么被拒',icon:'alert'}
 };
 const ST_ICONS={
   logs:'<svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',

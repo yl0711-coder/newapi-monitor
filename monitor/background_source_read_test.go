@@ -146,7 +146,7 @@ func TestStabilityProblemWindowFreesSourceSlotBeforeLocalWrite(t *testing.T) {
 	var writes atomic.Int32
 	var slotHeld atomic.Bool
 	var notBeforeAtWrite atomic.Int64
-	if err := m.storeDB.Callback().Create().Before("gorm:create").Register("test:problem_window_slot", func(db *gorm.DB) {
+	if err := m.queuedWriteStore().Callback().Create().Before("gorm:create").Register("test:problem_window_slot", func(db *gorm.DB) {
 		if db.Statement.Table != "stability_problem_ingest_states" {
 			return
 		}

@@ -24,7 +24,7 @@ func archiveRollbackMeter(main *gorm.DB) error {
 			return err
 		}
 		var objects []tokenMeterSchemaObject
-		if err := tx.Raw("SELECT type,name FROM sqlite_master WHERE type IN ('trigger','index') AND tbl_name GLOB 'token_meter_*' AND sql IS NOT NULL ORDER BY type DESC,name").Scan(&objects).Error; err != nil {
+		if err := tx.Raw("SELECT type,name FROM sqlite_master WHERE type IN ('trigger','index') AND (tbl_name GLOB 'token_meter_*' OR tbl_name='ac_token_publication') AND sql IS NOT NULL ORDER BY type DESC,name").Scan(&objects).Error; err != nil {
 			return err
 		}
 		for _, o := range objects {

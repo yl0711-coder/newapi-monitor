@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -62,16 +61,20 @@ func storeBackupRestoreBudget(manifestPath string) time.Duration {
 }
 
 type runtimeBackupMember struct {
-	db         *gorm.DB
-	tmp, final string
-	dest       **storeBackupFileManifest
+	db      *gorm.DB
+	final   string
+	capture storeBackupCapture
+	owner   *Monitor
+	prefix  string
+	stamp   string
+	dest    **storeBackupFileManifest
 }
 
 func (m *Monitor) runtimeBackupMembers(dir string, set *storeBackupSetManifest, main, facts bool) []runtimeBackupMember {
 	var members []runtimeBackupMember
 	add := func(db *gorm.DB, prefix string, dest **storeBackupFileManifest) {
 		members = append(members, runtimeBackupMember{
-			db: db, final: filepath.Join(dir, prefix+set.SetID+storeBackupSuffix), dest: dest,
+			db: db, owner: m, prefix: prefix, stamp: set.SetID, final: filepath.Join(dir, prefix+set.SetID+storeBackupSuffix), dest: dest,
 		})
 	}
 	if main {
@@ -89,9 +92,7 @@ func (m *Monitor) runtimeBackupMembers(dir string, set *storeBackupSetManifest, 
 
 func removeRuntimeTemps(members []runtimeBackupMember) {
 	for _, member := range members {
-		if member.tmp != "" {
-			_ = os.Remove(member.tmp)
-		}
+		member.capture.cleanup()
 	}
 }
 
@@ -109,7 +110,7 @@ func (m *Monitor) snapshotRuntimeMembers(ctx context.Context, members []runtimeB
 	return nil
 }
 
-// Only the two live VACUUMs must observe the same authorization epoch.
+// Only the two live captures must observe the same authorization epoch.
 // No hash, integrity scan or token-meter work holds either barrier.
 func (m *Monitor) snapshotRuntimePair(parent context.Context, members []runtimeBackupMember) error {
 	ctx, cancel := context.WithTimeout(parent, storeBackupTimeout)
@@ -138,31 +139,24 @@ func (m *Monitor) snapshotRuntimeMember(ctx context.Context, member *runtimeBack
 	if _, err := os.Lstat(member.final); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("备份目标已存在或不可用: %s", filepath.Base(member.final))
 	}
-	f, err := os.CreateTemp(filepath.Dir(member.final), "."+filepath.Base(member.final)+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	member.tmp = f.Name()
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return vacuumBackupFile(ctx, member.db, member.tmp)
-}
-
-func vacuumBackupFile(ctx context.Context, db *gorm.DB, tmpPath string) error {
-	if db == nil {
+	if member.db == nil {
 		return errors.New("SQLite 未初始化")
 	}
-	sqlDB, err := db.DB()
+	member.capture.final = member.final
+	member.capture.target = filepath.Join(filepath.Dir(member.final), "."+member.prefix+member.stamp+".tmp")
+	db, err := member.db.DB()
 	if err != nil {
 		return err
 	}
-	escaped := strings.ReplaceAll(tmpPath, "'", "''")
-	if err := runStoreStage(ctx, "backup_vacuum_into", tmpPath, func() error {
-		_, err := sqlDB.ExecContext(ctx, "VACUUM INTO '"+escaped+"'")
+	m.tokenMeterLifecycle.backupPhase.Store(backupSnapshot)
+	if err := m.snapshotStore(ctx, db, &member.capture); err != nil {
 		return err
-	}); err != nil {
-		return fmt.Errorf("创建 SQLite 一致性快照失败: %w", err)
+	}
+	if member.db == m.tokenMeterStore() && m.tokenWALSize() >= 16<<20 {
+		m.tokenMeterLifecycle.backupPhase.Store(backupCheckpoint)
+		// A passive checkpoint is advisory and never waits for readers.
+		var busy, frames, copied int
+		_ = db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied)
 	}
 	return nil
 }
@@ -186,31 +180,53 @@ func checkBackupSnapshot(ctx context.Context, tmpPath string) error {
 // Bind the first digest to the scan of the private snapshot. Publication
 // verifies the same bytes again against this in-memory value, never against
 // a possibly replaced manifest alone.
-func (member runtimeBackupMember) seal(ctx context.Context) error {
-	before, err := retentionRegularFile(member.tmp)
+func (member *runtimeBackupMember) seal(ctx context.Context) error {
+	before, err := retentionRegularFile(member.capture.path)
 	if err != nil {
 		return err
 	}
-	if err := verifyPinnedSnapshotSidecars(member.tmp); err != nil {
+	if err := verifyPinnedSnapshotSidecars(member.capture.path); err != nil {
 		return err
 	}
-	file, err := storeBackupFile(ctx, member.tmp)
+	file, err := storeBackupFile(ctx, member.capture.path)
 	if err != nil {
 		return err
 	}
-	if err := checkBackupSnapshot(ctx, member.tmp); err != nil {
+	member.owner.tokenMeterLifecycle.backupPhase.Store(backupIntegrity)
+	if err := checkBackupSnapshot(ctx, member.capture.path); err != nil {
 		return err
 	}
-	after, err := retentionRegularFile(member.tmp)
+	after, err := retentionRegularFile(member.capture.path)
 	if err != nil || !snapshotFileUnchanged(before, after) || file.Bytes != after.Size() {
 		return errors.New("备份快照在校验期间发生变化")
 	}
-	if err := verifyPinnedSnapshotSidecars(member.tmp); err != nil {
+	if err := verifyPinnedSnapshotSidecars(member.capture.path); err != nil {
 		return err
 	}
-	if err := os.Rename(member.tmp, member.final); err != nil {
+	member.owner.tokenMeterLifecycle.backupPhase.Store(backupDigest)
+	if err := member.capture.transfer(ctx); err != nil {
 		return err
 	}
+	if other := member.capture.transferred; other != nil && (other.Bytes != file.Bytes || other.SHA256 != file.SHA256) {
+		return errors.New("备份跨盘传输与原快照不匹配")
+	}
+	if err := verifyPinnedSnapshotSidecars(member.capture.target); err != nil {
+		return err
+	}
+	if err := os.Chmod(member.capture.target, 0600); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(member.final); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("备份目标已存在或不可用")
+	}
+	if err := os.Rename(member.capture.target, member.final); err != nil {
+		return err
+	}
+	if member.capture.path == member.capture.target {
+		member.capture.path = ""
+	}
+	member.capture.target = ""
+	member.capture.targetOwned = false
 	file.File = filepath.Base(member.final)
 	*member.dest = file
 	return nil

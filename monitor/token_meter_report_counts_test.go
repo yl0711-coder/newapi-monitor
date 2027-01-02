@@ -12,6 +12,7 @@ import (
 // visible row. This also distinguishes a current finding from its observation
 // when their timestamps, status, or dimensions differ.
 func TestTokenMeterCountBucketsMatchRows(t *testing.T) {
+	t.Run("CountTriggerUpgrade", checkTokenCountTriggerUpgrade)
 	f := tokenWebFixture(t)
 	db := f.m.storeDB
 	const start = int64(2000000100) // aligned to 300 seconds

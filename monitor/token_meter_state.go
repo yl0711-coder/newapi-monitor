@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -33,7 +34,7 @@ func tokenMeterRepairGapKey(from int64) string {
 	return fmt.Sprintf("repair-gap/%020d", from)
 }
 
-const tokenMeterGapSelect = "SELECT window_from,window_to FROM token_meter_states WHERE source_epoch=? AND task>=? AND task<?"
+const tokenMeterGapSelect = "SELECT window_from,window_to FROM token_meter_states WHERE source_epoch=? AND task>=? AND task<? AND COALESCE(through,0)<window_to"
 
 // Gaps are disjoint half-open ranges ordered by their start in the existing
 // (source_epoch, task) primary key. Only one preceding gap can intersect.
@@ -48,9 +49,26 @@ func tokenMeterReportRepairGaps(tx *gorm.DB, epoch string, from, to int64) ([]to
 // Each retry opens a new transaction on the metering store. Source rows, edge
 // evidence and SMTP delivery must stay outside this callback.
 func (m *Monitor) tokenMeterLocalWrite(ctx context.Context, write func(*gorm.DB) error) error {
-	return retryUpstreamLocalStore(ctx, func() error {
-		return m.tokenMeterStore().WithContext(ctx).Transaction(write)
-	})
+	_, err := m.tokenMeterLocalWriteWithStats(ctx, write)
+	return err
+}
+
+func (m *Monitor) tokenMeterLocalWriteWithStats(ctx context.Context, write func(*gorm.DB) error) (localWriteRetryStats, error) {
+	return m.tokenMeterWrite(ctx, localWriteTokenCoverage, write)
+}
+
+// A separate SQLite file owns a separate writer. Never queue metering
+// transactions behind the main store. Legacy and offline modes keep the queue.
+func (m *Monitor) tokenMeterWrite(ctx context.Context, priority localWritePriority, write func(*gorm.DB) error) (localWriteRetryStats, error) {
+	if m.tokenMeterDB == nil || m.tokenMeterDB == m.storeDB {
+		return m.runLocalWriteWithStats(ctx, priority, write)
+	}
+	var stats localWriteRetryStats
+	req := &localWriteRequest{ctx: ctx, priority: priority, write: write}
+	err := retryUpstreamLocalStoreWithStats(ctx, func() error {
+		return executeStoreWrite(m.tokenMeterDB, req, &stats)
+	}, &stats)
+	return stats, err
 }
 
 // All cursors are local to the stable source epoch. An expired reader must
@@ -60,19 +78,21 @@ func (m *Monitor) claimTokenMeter(ctx context.Context, initial TokenMeterState) 
 	now := time.Now().Unix()
 	owner := rand.Text()
 	until := now + 30
-	switch initial.Task {
-	case "live", "ingest", "repair":
+	if tokenSourceTask(initial.Task) || strings.HasPrefix(initial.Task, "repair-gap/") {
 		// The low-priority reader can wait through the shared cooldown before
 		// starting its one-second query. A valid waiter must retain its fence.
 		until += int64(backgroundSourceLowWaitTimeout / time.Second)
 	}
 	err := m.tokenMeterLocalWrite(ctx, func(tx *gorm.DB) error {
 		claimed = TokenMeterState{}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&initial).Error; err != nil {
+		lease := tx.Model(&TokenMeterState{}).Where("source_epoch=? AND task=? AND lease_until<=?", initial.SourceEpoch, initial.Task, now)
+		if strings.HasPrefix(initial.Task, "repair-gap/") {
+			// A selector never creates a gap or reopens a reconciled range.
+			lease = lease.Where("window_from=? AND window_to=? AND COALESCE(through,0)<window_to", initial.WindowFrom, initial.WindowTo)
+		} else if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&initial).Error; err != nil {
 			return err
 		}
-		q := tx.Model(&TokenMeterState{}).Where("source_epoch=? AND task=? AND lease_until<=?", initial.SourceEpoch, initial.Task, now).
-			Updates(map[string]any{"lease_owner": owner, "lease_until": until, "lease_generation": gorm.Expr("lease_generation+1")})
+		q := lease.Updates(map[string]any{"lease_owner": owner, "lease_until": until, "lease_generation": gorm.Expr("lease_generation+1")})
 		if q.Error != nil || q.RowsAffected == 0 {
 			return q.Error
 		}
@@ -181,7 +201,7 @@ func (m *Monitor) releaseTokenMeter(ctx context.Context, state TokenMeterState, 
 		fields["last_failure_reason"] = code
 		fields["error"] = code
 	}
-	_ = retryUpstreamLocalStore(short, func() error { return tokenMeterCommit(m.tokenMeterStore().WithContext(short), state, fields) })
+	_ = m.tokenMeterLocalWrite(short, func(tx *gorm.DB) error { return tokenMeterCommit(tx, state, fields) })
 }
 
 func tokenMeterProjectionJSON(value any) string {

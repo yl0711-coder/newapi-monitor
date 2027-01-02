@@ -13,6 +13,8 @@ func TestCustomerHealthMoneyRetryRealWALSnapshot(t *testing.T) {
 	for _, mode := range []string{"local minute proof", "collected amount", "collected balance"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newTestMonitor(t)
+			// Exercise deferred transactions after a queued handle open failure.
+			m.queuedWriteRetryAt = time.Now().Add(time.Minute)
 			source := customerMoneyTestSource(t, m)
 			customerMoneyTestMember(t, m, "fixture", 101)
 			day := customerHealthDayStart(time.Now().Unix())

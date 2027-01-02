@@ -70,6 +70,7 @@ type tokenMeterRuleView struct {
 	Reason string `json:"reason"`
 }
 type tokenMeterResultRow struct {
+	PageUsage                                                                string `json:"-"`
 	LogID, OccurredAt, Revision, PublishedAt, UserID, ChannelID, Checked     int64
 	Model, GroupName, Supplier, Status, ResultHash, RulesJSON, EvidenceGrade string
 	Risk                                                                     bool
@@ -164,9 +165,21 @@ func tokenMeterRulePredicate(rule, evidence string) (string, []any) {
 }
 
 func tokenMeterFilterSQL(q tokenMeterFilter, observationSignatures []string, source string, args []any) (string, []any) {
-	sql := "WITH pop AS (" + source + `), with_rules AS (SELECT *, ` + tokenMeterRuleArraySQL + ` AS rules_json FROM pop),
- results AS (SELECT *, ` + tokenMeterClassifySQL + ` AS status FROM with_rules)
- SELECT * FROM results WHERE 1=1 `
+	return tokenMeterSelectSQL(q, observationSignatures, source, args, "*")
+}
+
+// Keep the same predicates for counts, summaries and pages. A compound
+// population can otherwise materialize the rule array and classify every
+// individual row before the count query groups identical rule payloads.
+func tokenMeterSelectSQL(q tokenMeterFilter, observationSignatures []string, source string, args []any, columns string) (string, []any) {
+	sql := "WITH pop AS (" + source + ")"
+	if columns == "*" || q.Rule != "" || q.Evidence != "" || (q.Status != "" && q.Status != "candidate" && q.Status != "pending") {
+		sql += `, with_rules AS (SELECT *, ` + tokenMeterRuleArraySQL + ` AS rules_json FROM pop),
+ results AS (SELECT *, ` + tokenMeterClassifySQL + ` AS status FROM with_rules)`
+	} else {
+		sql += ", results AS (SELECT * FROM pop)"
+	}
+	sql += " SELECT " + columns + " FROM results WHERE 1=1 "
 	add := func(where string, v any) { sql += " AND " + where; args = append(args, v) }
 	if q.UserSet || q.UserID != 0 {
 		add("user_id=?", q.UserID)
@@ -368,7 +381,7 @@ func tokenMeterCountStatuses(tx *gorm.DB, q tokenMeterFilter, now int64, selecte
 		bucketGroup = ",bucket"
 	}
 	q.Rule, q.Evidence = "", ""
-	sql, args := tokenMeterFilterSQL(q, nil, source, bindings)
+	sql, args := tokenMeterSelectSQL(q, nil, source, bindings, "revision,raw_rules,checked,risk,weight,recheck_at,generation,occurred_at")
 	args = append(args, bind...)
 	counts := `WITH compact AS (
  SELECT revision>0 AS revision, raw_rules, checked, risk, SUM(weight) AS n, SUM(CASE WHEN checked>0 AND recheck_at BETWEEN 1 AND ? THEN weight ELSE 0 END) AS updating,MAX(generation) AS generation` + bucketColumn + `
@@ -492,6 +505,7 @@ func tokenMeterReportSummary(in tokenMeterReportSummaryInput) (gin.H, gin.H) {
 	}
 	breakdown, dims := tokenMeterBreakdown(in.population, in.root)
 	summary["source_complete"] = sourceComplete
+	summary["repair_complete"] = len(in.repairGaps) == 0
 	summary["pending_reference_changes"] = in.updatingReferences
 	summary["unprocessed_requests"] = in.scoped.Counts["pending"]
 	summary["insufficient_requests"] = in.scoped.Counts["insufficient"]
@@ -540,7 +554,10 @@ func tokenMeterReadPopulation(tx *gorm.DB, q tokenMeterFilter, signatures []stri
 		rows = append(rows, source.rows)
 		bounds = append(bounds, source.args...)
 	}
-	sql, args := tokenMeterFilterSQL(q, signatures, strings.Join(rows, " UNION ALL "), bounds)
+	// Only the page needs display columns. Keep every selected row for
+	// the monetary and dimension summaries in this same read transaction.
+	const columns = "occurred_at,user_id,channel_id,model,group_name,risk,actual_quota,formula_delta,estimate_low,estimate_high,subject,unit,quota_per_unit,loss_reason,loss_method"
+	sql, args := tokenMeterSelectSQL(q, signatures, strings.Join(rows, " UNION ALL "), bounds, columns)
 	var population []tokenMeterResultRow
 	err := tx.Raw(sql+" LIMIT ?", append(args, tokenMeterSummaryLimit+1)...).Scan(&population).Error
 	return population, err
@@ -571,9 +588,7 @@ func tokenMeterPageSQL(q tokenMeterFilter, signatures []string, sources []tokenM
 	}
 	pageSQL := "WITH requested_page AS (" + strings.Join(branches, " UNION ALL ") + ordered + ") SELECT p.*"
 	pageSQL += ", f.rule_version AS frozen_rule_version, json_extract(NULLIF(f.evidence_json,''),'$.rule_config.policy_fingerprint') AS frozen_policy, EXISTS(SELECT 1 FROM token_meter_observations live WHERE live.source_epoch=f.source_epoch AND live.log_id=f.log_id) AS retained_observation"
-	for _, pair := range [][2]string{{"total", "total"}, {"fields.prompt_tokens.value", "input"}, {"output", "output"}, {"read", "cache_read"}, {"write", "cache_write"}, {"layout_version", "parser"}, {"path", "route"}} {
-		pageSQL += ",CASE WHEN p.revision>0 THEN json_extract(NULLIF(f.evidence_json,''),'$.usage." + pair[0] + "') ELSE json_extract(NULLIF(o.usage_json,''),'$." + pair[0] + "') END AS " + pair[1]
-	}
+	pageSQL += ",CASE WHEN p.revision>0 THEN json_extract(NULLIF(f.evidence_json,''),'$.usage') ELSE o.usage_json END AS page_usage"
 	pageSQL += ",json_extract(NULLIF(f.evidence_json,''),'$.assessment.reference.high') AS reference_high,json_extract(NULLIF(f.evidence_json,''),'$.assessment.reference.count') AS reference_count,COALESCE(json_extract(NULLIF(f.evidence_json,''),'$.identity.request_hmac'),o.request_hmac,'') AS request_ref,COALESCE(json_extract(NULLIF(f.evidence_json,''),'$.entry.status'),o.link_status,'') AS link_state"
 	pageSQL += ",CASE WHEN p.revision>0 THEN json_extract(NULLIF(f.evidence_json,''),'$.entry.request_length') ELSE o.edge_bytes END AS bytes FROM requested_page p LEFT JOIN token_meter_findings f ON p.revision>0 AND f.source_epoch=? AND f.log_id=p.log_id AND f.revision=p.revision LEFT JOIN token_meter_observations o ON p.revision=0 AND o.source_epoch=? AND o.log_id=p.log_id ORDER BY p.occurred_at" + order + ",p.log_id" + order
 	return pageSQL, pageArgs
@@ -752,6 +767,16 @@ func (m *Monitor) parseTokenMeterQuery(c *gin.Context) (tokenMeterParsedQuery, b
 	return p, true
 }
 
+// A reconciliation can change coverage without changing a single finding.
+// Invalidate an old page key even when counts and generations did not move.
+func tokenRepairSnapshot(tx *gorm.DB, q tokenMeterFilter, n int, generation int64, gaps []tokenMeterRepairGap) (string, error) {
+	stamp, err := tokenMeterReportSnapshot(tx, q, n, generation)
+	if err != nil || len(gaps) == 0 {
+		return stamp, err
+	}
+	return tokenMeterProjectionHash([]any{stamp, gaps}), nil
+}
+
 func (m *Monitor) tokenMeterQuery(c *gin.Context) {
 	parsed, ok := m.parseTokenMeterQuery(c)
 	if !ok {
@@ -787,26 +812,25 @@ func (m *Monitor) tokenMeterQuery(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		if a, ok := states["assess"]; ok {
-			a.Through = tokenMeterRuleThrough(a.Through, ruleCoverage.Pending, ruleCoverage.Frozen, ruleCoverage.Unverified)
-			states["assess"] = a
+		if err = tokenReportThrough(tx, q.SourceEpoch, states, ruleCoverage); err != nil {
+			return err
 		}
 		mark("watermarks")
 		now := time.Now().Unix()
 		scoped, window, navigation, err := tokenMeterReportCounts(tx, q, now)
+		mark("counts")
 		if err != nil {
 			return err
 		}
-		mark("counts")
 		selected := navigation.Total
 		if q.Status != "" {
 			selected = navigation.Counts[q.Status]
 		}
-		stamp, err := tokenMeterReportSnapshot(tx, q, selected, navigation.Generation[q.Status])
+		stamp, err := tokenRepairSnapshot(tx, q, selected, navigation.Generation[q.Status], repairGaps)
+		mark("snapshot")
 		if err != nil {
 			return err
 		}
-		mark("snapshot")
 		if hasAfter && stamp != q.Snapshot {
 			stale = true
 			return nil
@@ -817,25 +841,28 @@ func (m *Monitor) tokenMeterQuery(c *gin.Context) {
 		truncated := selected > tokenMeterSummaryLimit
 		var population []tokenMeterResultRow
 		if !truncated && selected > 0 {
-			if population, err = tokenMeterReadPopulation(tx, q, navigation.ObservationSignatures, pageSources); err != nil {
-				return err
-			}
+			population, err = tokenMeterReadPopulation(tx, q, navigation.ObservationSignatures, pageSources)
 		}
 		mark("summary")
+		if err != nil {
+			return err
+		}
 		var page []tokenMeterResultRow
-		pageSQL, pageArgs := tokenMeterPageSQL(q, navigation.ObservationSignatures, pageSources, hasAfter, after)
 		if selected > 0 {
-			if err := tx.Raw(pageSQL, append(pageArgs, q.Limit+1, q.SourceEpoch, q.SourceEpoch)...).Scan(&page).Error; err != nil {
-				return err
-			}
+			pageSQL, pageArgs := tokenMeterPageSQL(q, navigation.ObservationSignatures, pageSources, hasAfter, after)
+			err = tx.Raw(pageSQL, append(pageArgs, q.Limit+1, q.SourceEpoch, q.SourceEpoch)...).Scan(&page).Error
+		}
+		mark("list")
+		if err != nil {
+			return err
 		}
 		more := len(page) > q.Limit
-		if more {
-			page = page[:q.Limit]
-		}
+		page = page[:min(len(page), q.Limit)]
 		items := make([]gin.H, 0, len(page))
-		mark("list")
 		for _, r := range page {
+			if err := r.readPageUsage(); err != nil {
+				return err
+			}
 			items = append(items, m.tokenMeterPageItem(r, q.SourceEpoch, root, now, policy))
 		}
 		source, a := states["ingest"], states["assess"]
@@ -895,4 +922,18 @@ func (m *Monitor) tokenMeterViewItem(r tokenMeterResultRow, epoch string, root b
 	display["reference_samples"] = tokenMeterValue(r.ReferenceCount)
 	result := gin.H{"local_source": true, "status": r.Status, "candidate": r.Risk, "rules": tokenMeterRuleViews(r.RulesJSON), "source_complete": r.Checked > 0, "actual_quota": tokenMeterValue(r.ActualQuota), "formula_difference_quota": tokenMeterValue(r.FormulaDelta), "estimate_low_quota": tokenMeterValue(r.EstimateLow), "estimate_high_quota": tokenMeterValue(r.EstimateHigh)}
 	return gin.H{"request": head, "result": result, "display": display}
+}
+
+func tokenReportThrough(tx *gorm.DB, epoch string, states map[string]TokenMeterState, coverage tokenMeterRuleCoverage) error {
+	a, ok := states["assess"]
+	if !ok {
+		return nil
+	}
+	end, err := tokenReviewThrough(tx, epoch, a.CoverageFrom, a.Through)
+	if err != nil {
+		return err
+	}
+	a.Through = tokenMeterRuleThrough(end, coverage.Pending, coverage.Frozen, coverage.Unverified)
+	states["assess"] = a
+	return nil
 }

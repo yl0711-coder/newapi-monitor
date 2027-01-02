@@ -15,11 +15,17 @@ import (
 )
 
 type tokenMeterLifecycle struct {
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	scanRound atomic.Uint64
-	timings   map[string]tokenMeterTaskTiming
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	scanRound   atomic.Uint64
+	backupPhase atomic.Int32
+	pressureDue atomic.Bool
+	timings     map[string]tokenMeterTaskTiming
+	nextPages   map[string]int
+	pauseUntil  map[string]time.Time
+	expiry      [2]tokenExpiryKey
+	flow        tokenMeterFlow
 }
 
 func (m *Monitor) startTokenMeterLocal(parent context.Context) {
@@ -56,10 +62,14 @@ func (m *Monitor) startTokenMeterLocal(parent context.Context) {
 					rows, err = run(work, now)
 				})
 				if err != nil && ctx.Err() == nil {
-					slog.Warn("Token metering local worker yielded", "interval_seconds", int(pace.base.Seconds()))
+					slog.Warn("Token metering local worker yielded", "worker", name, "class", localWriteFailureType(err), "interval_seconds", int(pace.base.Seconds()))
 				}
 				delay = pace.next(delay, rows, err)
-				if !waitSourceLifecycle(ctx, delay) {
+				wait := delay
+				if err == nil && (name == "token_meter_assessment" && rows > 0 || name == "token_meter_cleanup") {
+					wait = max(250*time.Millisecond, delay-time.Since(now))
+				}
+				if !waitSourceLifecycle(ctx, wait) {
 					return
 				}
 			}
@@ -81,7 +91,7 @@ func (m *Monitor) startTokenMeterLocal(parent context.Context) {
 		task("token_meter_delivery", fixedTokenMeterPace(15*time.Minute), withoutTokenMeterRows(m.runTokenMeterDelivery))
 		return
 	}
-	task("token_meter_assessment", tokenMeterAssessmentPace, m.runTokenMeterAssessmentRound)
+	task("token_meter_assessment", tokenMeterAssessmentPace, m.tokenMeterAssessmentRound)
 	task("token_meter_delivery", fixedTokenMeterPace(15*time.Second), withoutTokenMeterRows(m.runTokenMeterDelivery))
 }
 
@@ -114,28 +124,78 @@ func withoutTokenMeterRows(run func(context.Context, time.Time) error) func(cont
 	return func(ctx context.Context, now time.Time) (int, error) { return 0, run(ctx, now) }
 }
 
-func (m *Monitor) runTokenMeterAssessmentRound(c context.Context, now time.Time) (int, error) {
-	return runTokenMeterBatches(c, now, m.assessTokenMeter)
+// Target a short writer turn, including checkpoint cost. Never grow faster
+// than four rows per successful full transaction. Keep all FIFO shares.
+func (m *Monitor) tokenAssessmentLimit() int {
+	top := 32
+	if m.tokenMeterLifecycle.backupPhase.Load() != 0 {
+		top = 8
+	}
+	last := m.tokenMeterLastTiming("assess")
+	if last == nil || last.PageLimit == 0 {
+		return top
+	}
+	work := last.BodyUS + last.FinishUS
+	switch {
+	case last.Failure != "" || work > 250000 || last.QueueUS > 200000:
+		return min(top, max(4, last.PageLimit/2))
+	case last.PageLimit == 4 && work <= 160000 && last.QueueUS < 25000:
+		// The cost of compiling the two guarded updates and syncing the
+		// journal is largely fixed. Do not stick to four rows after a single
+		// transient storage stall. The usual backoff still applies at eight.
+		return min(top, 8)
+	case work > 100000 || last.QueueUS > 50000:
+		return min(top, last.PageLimit)
+	default:
+		return min(top, last.PageLimit+4)
+	}
 }
 
-func runTokenMeterBatches(c context.Context, now time.Time, assess func(context.Context, time.Time) (int, error)) (int, error) {
+func (m *Monitor) runTokenMeterAssessmentRound(ctx context.Context, now time.Time) error {
+	_, err := m.tokenMeterAssessmentRound(ctx, now)
+	return err
+}
+
+// Keep the production deadline and reduce the batch after contention. Reuse
+// the same clock and due timestamp for all independent commits in a round.
+func (m *Monitor) tokenMeterAssessmentRound(ctx context.Context, now time.Time) (int, error) {
+	end := time.Now().Add(4250 * time.Millisecond)
+	next := func(i int) int {
+		if i > 0 {
+			last := m.tokenMeterLastTiming("assess")
+			if last == nil || i >= 8 && last.QueueUS > 100000 || i >= 16 && (m.tokenMeterLifecycle.backupPhase.Load() != 0 || last.QueueUS > 50000 || last.BodyUS+last.FinishUS > 200000) {
+				return 0
+			}
+			cost := max(last.AssessBatchUS, last.WriteUS+last.ComputeUS+last.DueReadUS)
+			if time.Until(end) < max(150*time.Millisecond, 2*time.Duration(cost)*time.Microsecond) {
+				return 0
+			}
+		}
+		return m.tokenAssessmentLimit()
+	}
+	return runMeterAssessmentBatches(ctx, now, 32, next, m.assessTokenMeterLimit)
+}
+
+func runMeterAssessmentBatches(c context.Context, now time.Time, rounds int, next func(int) int, assess func(context.Context, time.Time, int) (int, error)) (int, error) {
 	total := 0
 	deadline, bounded := c.Deadline()
-	for i := 0; i < 8; i++ {
+	for i := 0; i < rounds; i++ {
 		if err := c.Err(); err != nil {
 			return total, err
 		}
-		started := time.Now()
-		n, err := assess(c, now)
-		if err != nil {
-			return total, err // A rolled-back batch is not progress.
-		}
-		total += n
-		if n < 32 {
+		take := next(i)
+		if take <= 0 {
 			break
 		}
-		// Each batch commits independently. Leave a 25% cushion over the
-		// last batch or yield to the next round without a failure backoff.
+		started := time.Now()
+		n, err := assess(c, now, take)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < take {
+			break
+		}
 		if bounded {
 			spent := time.Since(started)
 			if time.Until(deadline) < spent+spent/4 {
@@ -164,7 +224,8 @@ func (m *Monitor) runTokenMeterSource(ctx context.Context) {
 	for ctx.Err() == nil {
 		start := time.Now()
 		m.runTokenMeterSourceRound(ctx, start)
-		if !waitSourceLifecycle(ctx, max(0, 30*time.Second-time.Since(start))) {
+		interval := m.tokenSourceInterval(start)
+		if !waitSourceLifecycle(ctx, max(0, interval-time.Since(start))) {
 			return
 		}
 	}
@@ -180,36 +241,115 @@ func (m *Monitor) runTokenMeterSourceRound(ctx context.Context, now time.Time) {
 	if limit <= 0 || limit > tokenMeterPageLimit {
 		limit = tokenMeterPageLimit
 	}
-	// Each independent cursor gets a turn before any gets a second page.
-	// The fourth existing slot goes to the most delayed outstanding live or
-	// verification read. A failed transfer cannot consume the other cursors'
-	// entire round. Connection, admission and local failures still stop it.
-	order := [...]string{"live", "ingest", "repair"}
+	m.tokenSourceSlots(work, now, limit)
+}
+
+func (m *Monitor) tokenSourceSlots(work context.Context, now time.Time, limit int) {
+	// A delayed live cursor must still finish every page. While it is
+	// catching up, spend the spare read on a provisional tail, and rotate
+	// the other slots so a long gate wait never starves the same cursor.
 	start := m.tokenMeterLifecycle.scanRound.Add(1) - 1
-	catchup := ""
+	order, err := m.tokenSourceOrder(work, now, start)
+	if err != nil {
+		slog.Warn("Token metering cursor lookup", "class", localWriteFailureType(err))
+		return
+	}
+	catchup, reclaimedTask := "", ""
+	lastLane := order[len(order)-1]
 	var maxLag int64
+	// A smaller replay can succeed before the rest of an interrupted
+	// pressure pass is reclaimed. Resume once per source turn, under the
+	// same budget, without needing another rejected page to make progress.
+	cleaned, err := m.resumeTokenPressure(work, now)
+	if err != nil {
+		slog.Warn("Token capacity check failed", "class", localWriteFailureType(err))
+		return
+	}
 	for i := range 4 {
 		task := catchup
+		// Only after all independent cursors have had their first turn.
+		// Re-read a blocked page from the unchanged committed key if we
+		// reclaimed space. No extra query or transaction budget.
+		if reclaimedTask != "" {
+			task = reclaimedTask
+		}
 		if i < len(order) {
-			task = order[(start+uint64(i))%uint64(len(order))]
+			task = order[i]
+		}
+		if reclaimedTask == "" && m.tokenGapTurn(len(order), start, i, task) && m.runTokenGapSlot(work, now, limit) {
+			continue
 		}
 		if task == "" || work.Err() != nil {
 			return
 		}
-		pageSize := limit
-		if prior := m.tokenMeterLastTiming(task); prior != nil {
-			pageSize = tokenMeterNextPageSize(limit, prior)
+		pageSize, err := m.tokenAdmitPage(work, task, limit, now)
+		if err != nil {
+			m.recordTokenMeterTiming(task, tokenMeterTaskTiming{Failure: "local_capacity_read", FailureType: localWriteFailureType(err)})
+			return
 		}
-		more, err := m.scanTokenMeterPage(work, task, now, pageSize)
+		if pageSize == 0 {
+			continue
+		}
+		progress, err := m.scanTokenSourceStep(work, task, now, pageSize)
 		measured := m.tokenMeterLastTiming(task)
 		if err != nil {
-			if ctx.Err() == nil {
-				slog.Warn("Token metering scan yielded", "task", task)
+			if work.Err() == nil {
+				slog.Warn("Token metering scan yielded", "task", task, "timing", measured)
 			}
-			if measured != nil && (measured.Failure == "source_receive_timeout" || measured.Failure == "source_execute_timeout") {
+			if errors.Is(err, errTokenMeterCapacity) && measured != nil && measured.FailureType == "capacity" {
+				// Only the normal retention operation can reclaim space. A
+				// failed page stays fenced at its previous committed key.
+				m.tokenPauseLane(task, now)
+				if i == 3 {
+					m.tokenMeterLifecycle.pressureDue.Store(true)
+					return
+				}
+				if cleaned {
+					continue
+				}
+				cleaned = true
+				freed, expireErr := m.expireTokenMeterBatch(work, now.Unix()-tokenMeterObservationRetention, true)
+				if expireErr != nil {
+					return
+				}
+				if freed >= 50 && task != "repair" && reclaimedTask == "" {
+					reclaimedTask = task
+				}
+				continue
+			}
+			if measured != nil && tokenTransientRead(measured.Failure) {
+				m.tokenPauseLane(task, now)
+				// Do not repeatedly open sockets against a saturated pool.
+				// A connection released by another reader can be reused.
+				if measured.Failure == "source_connection_timeout" && m.prodDB.Stats().Idle == 0 {
+					return
+				}
 				continue
 			}
 			return
+		}
+		more := progress.more()
+		if task == "recent" && i < 3 && !progress.pendingPage && progress.behind {
+			// A saved page just closed. Do not pin another old range
+			// before reconsidering the latest minute under the same fence.
+			more, err = m.tokenRecentNeeded(work, now)
+			if err != nil {
+				slog.Warn("Token metering tail lookup", "class", localWriteFailureType(err))
+				return
+			}
+		}
+		if task == "recent" && !more && i == 2 && len(order) == 4 {
+			// A third supplemental page may be unnecessary. Return its
+			// admission to the original lane instead of reclaiming a closed tail.
+			order[3] = lastLane
+		}
+		if task == "recent" && more && i == 0 && len(order) == 4 {
+			// Always give an older cursor the second slot. Borrow at
+			// most two additional slots for a tail that is still behind.
+			order[3] = "recent"
+			if measured != nil && measured.LagSeconds >= 60 {
+				order[2] = "recent"
+			}
 		}
 		if i < len(order) && more && task != "repair" && measured != nil && (catchup == "" || measured.LagSeconds > maxLag) {
 			catchup, maxLag = task, measured.LagSeconds
@@ -217,25 +357,9 @@ func (m *Monitor) runTokenMeterSourceRound(ctx context.Context, now time.Time) {
 	}
 }
 
-// A query deadline affects this cursor only. Keep the stable key unchanged;
-// reduce bytes/rows on its next turn and recover gradually on fast transfers.
-func tokenMeterNextPageSize(limit int, last *tokenMeterTaskTiming) int {
-	if last.PageLimit <= 0 {
-		return limit
-	}
-	n := min(limit, last.PageLimit)
-	if last.Failure == "source_execute_timeout" || last.Failure == "source_receive_timeout" {
-		return max(min(16, limit), n/2)
-	}
-	if last.Status == "success" && last.SourceSQLUS < 750000 {
-		return min(limit, n+max(1, n/4))
-	}
-	return n
-}
-
 var errTokenMeterCapacity = errors.New("token observation capacity reached")
 
-// Seven days of the measured 212k/day historical workload, rounded up.
+// Historical default only. Size changes require explicit deployment approval.
 // The main-store reserve has precedence over this row budget.
 const tokenMeterDefaultObservationLimit = 1600000
 
@@ -267,27 +391,40 @@ func tokenMeterAmount(key string, fallback float64) float64 {
 	return fallback
 }
 
-func (m *Monitor) tokenMeterCapacity(tx *gorm.DB, epoch string, facts []TokenMeterObservation) error {
+func (m *Monitor) tokenHeadroom(tx *gorm.DB) (int64, error) {
 	capacity := m.cfg.TokenMeterMaxObservations
 	if capacity <= 0 {
 		capacity = tokenMeterDefaultObservationLimit
 	}
 	var count int64
-	if err := tx.Model(&TokenMeterObservation{}).Count(&count).Error; err != nil {
-		return err
+	if err := tx.Raw("SELECT COALESCE(SUM(n),0) FROM token_meter_health_counts").Scan(&count).Error; err != nil {
+		return 0, err
 	}
-	if count+int64(len(facts)) <= int64(capacity) {
+	return int64(capacity) - count, nil
+}
+
+func (m *Monitor) tokenMeterCapacity(tx *gorm.DB, epoch string, facts []TokenMeterObservation, known ...int) error {
+	if len(known) > 0 && known[0] == len(facts) {
 		return nil
 	}
-	ids := make([]int64, 0, len(facts))
-	for _, f := range facts {
-		ids = append(ids, f.LogID)
-	}
-	var existing int64
-	if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ?", epoch, ids).Count(&existing).Error; err != nil {
+	free, err := m.tokenHeadroom(tx)
+	if err != nil || free >= int64(len(facts)) {
 		return err
 	}
-	if count+int64(len(facts))-existing > int64(capacity) {
+	// Standalone admission probes may not have the matched page yet.
+	var existing int64
+	if len(known) > 0 {
+		existing = int64(known[0])
+	} else {
+		ids := make([]int64, 0, len(facts))
+		for _, f := range facts {
+			ids = append(ids, f.LogID)
+		}
+		if err := tx.Model(&TokenMeterObservation{}).Where("source_epoch=? AND log_id IN ?", epoch, ids).Count(&existing).Error; err != nil {
+			return err
+		}
+	}
+	if int64(len(facts))-existing > max(0, free) {
 		return errTokenMeterCapacity
 	}
 	return nil
@@ -322,11 +459,15 @@ func (m *Monitor) cleanupTokenMeter(ctx context.Context, now time.Time) error {
 		}
 		remaining := tables[:0]
 		for _, stmt := range tables {
-			res := m.tokenMeterStore().WithContext(ctx).Exec(stmt.sql, stmt.cut)
-			if res.Error != nil {
+			var affected int64
+			if _, err := m.tokenMeterWrite(ctx, localWriteBackground, func(tx *gorm.DB) error {
+				res := tx.Exec(stmt.sql, stmt.cut)
+				affected = res.RowsAffected
 				return res.Error
+			}); err != nil {
+				return err
 			}
-			if res.RowsAffected > 0 {
+			if affected > 0 {
 				remaining = append(remaining, stmt)
 			}
 		}

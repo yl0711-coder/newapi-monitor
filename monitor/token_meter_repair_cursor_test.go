@@ -151,6 +151,16 @@ func TestTokenMeterRepairHandoffAfterIdleLastPage(t *testing.T) {
 }
 
 func TestTokenMeterRepairGapRestart(t *testing.T) {
+	t.Run("ExactRescan", checkSpecificTokenGap)
+	t.Run("Fences", checkGapFences)
+	t.Run("Mismatch", checkGapMismatch)
+	t.Run("VerifiedPrefixCorrection", checkTokenGapPrefixCorrection)
+	t.Run("ExpiryAcrossEpochs", checkTokenGapExpiryAcrossEpochs)
+	t.Run("RollingExpiry", checkTokenGapRollingExpiry)
+	t.Run("CompletedBlockCorrection", checkTokenGapCompletedBlockCorrection)
+	t.Run("LateSourceAcrossBlocks", checkTokenGapLateSourceAcrossBlocks)
+	t.Run("FourBusyLanes", checkTokenGapBusyLanes)
+	t.Run("Reconciliation", checkGapBoundaries)
 	m := tokenMeterTestMonitor(t)
 	const base = int64(1796631900)
 	const from = base - 600 // 16:15 Beijing

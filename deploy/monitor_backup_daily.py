@@ -64,6 +64,27 @@ def wait_for_today(find_root, deadline, slot="00:00", *, finished=lambda path: T
         sleep(60)
 
 
+def clear_older(cfg, modules, resolve, aws, state, now, finished):
+    """Deliver a set left from before today's slot, e.g. the catch-up after a release.
+
+    Left here, it can fill the disk so far that Monitor refuses today's backup,
+    and this job would wait for that backup in vain. Its outcome sets no
+    receipt: only today's set decides whether the daily backup succeeded.
+    """
+    root = resolve()
+    path = newest_manifest(root)
+    hour, minute = map(int, cfg.get("slot", "00:00").split(":"))
+    if (not path or set_time(path.name[11:-5]) >= now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+            or any(p.name.endswith(".tmp") for p in root.iterdir()) or not finished(path)):
+        return
+    print("delivering an older set first to make room", flush=True)
+    failures = []
+    with modules[0].exclusive(state):
+        deliver(cfg, modules, resolve, aws, state, now, failures, lambda name, ok: None, finished)
+    if failures:
+        raise ValueError("; ".join(failures))
+
+
 # Monitor publishes the manifest, re-reads the whole set, and deletes it again if
 # that last check fails. Only these messages mean the set is there to stay.
 FINISHED = ("Monitor 双库成套在线备份完成", "Monitor 双库备份已完成", "现有成套备份已验证")
@@ -221,6 +242,10 @@ def run(cfg, modules, resolve, aws, *, wait_seconds, finished=lambda path: True,
     state = host.verified_state(Path(cfg["state"]))
     if wait_seconds:
         try:
+            try:
+                clear_older(cfg, modules, resolve, aws, state, now, finished)
+            except ERRORS as e:
+                print(f"older set not cleared: {e}", flush=True)
             wait_for_today(resolve, now() + timedelta(seconds=wait_seconds), cfg.get("slot", "00:00"),
                            finished=finished, now=now)
         except (*ERRORS, Interrupted):

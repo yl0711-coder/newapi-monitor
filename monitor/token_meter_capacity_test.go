@@ -27,7 +27,13 @@ func TestTokenMeterRetentionSizing(t *testing.T) {
 	if err != nil || d.f.Risk {
 		t.Fatal("expected a valid normal fact", err)
 	}
-	normal := d.o
+	// This fixture measures deletion of settled facts. Complete the final
+	// comparison before replicating the row across the retention boundary.
+	final, err := m.decideTokenMeter(t.Context(), d.o, tokenMeterEntry{Status: "missing"}, ts+3600)
+	if err != nil || final.o.NextPhase != 4 || final.o.NextCheckAt != 1<<63-1 || final.f.Risk {
+		t.Fatal("unsettled sizing input", err)
+	}
+	normal := final.o
 	q = 600000
 	o = m.tokenMeterObservation("isolated-sizing", raw, ts)
 	d, err = m.decideTokenMeter(t.Context(), o, tokenMeterEntry{Status: "missing"}, ts)

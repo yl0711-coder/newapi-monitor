@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	glebarezsqlite "github.com/glebarez/go-sqlite" // 注册 database/sql 驱动 "sqlite"(纯 Go,免 cgo)
+	_ "github.com/glebarez/go-sqlite" // 注册 database/sql 驱动 "sqlite"(纯 Go,免 cgo)
 	"gorm.io/gorm"
 )
 
@@ -488,7 +488,16 @@ func newCountingFakeProdDB(t *testing.T) (*sql.DB, *usageQueryCounts) {
 	t.Helper()
 	counts := &usageQueryCounts{}
 	driverName := fmt.Sprintf("usage-counting-sqlite-%d", usageCountingDriverID.Add(1))
-	sql.Register(driverName, &usageCountingDriver{inner: &glebarezsqlite.Driver{}, counts: counts})
+	// Use the registered driver, including the test-only SHA-256 scalar.
+	// A zero-value driver drops the registered functions.
+	base, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql.Register(driverName, &usageCountingDriver{inner: base.Driver(), counts: counts})
+	if err := base.Close(); err != nil {
+		t.Fatal(err)
+	}
 	db, err := sql.Open(driverName, t.TempDir()+"/prod.db")
 	if err != nil {
 		t.Fatalf("open counting fake prod: %v", err)

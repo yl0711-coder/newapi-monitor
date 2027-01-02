@@ -64,6 +64,7 @@ func TestNewDerivesIndependentUsageFactsStorePath(t *testing.T) {
 }
 
 func TestCreateStoreBackupIsReadableAndPreservesData(t *testing.T) {
+	t.Run("BoundedRestore", checkBoundedStoreRestore)
 	m := newTestMonitor(t)
 	backupDir := filepath.Join(t.TempDir(), "verified backups")
 	m.cfg.StoreBackupEnabled = true
@@ -924,5 +925,50 @@ func TestPruneStoreBackupsKeepsNewestVerifiedFilesOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "unrelated.db")); err != nil {
 		t.Fatalf("unrelated file removed: %v", err)
+	}
+}
+
+func checkBoundedStoreRestore(t *testing.T) {
+	const size = 16<<20 + 3
+	src := strings.Repeat("a", size-3) + "end"
+	for _, tc := range []struct {
+		name   string
+		input  int
+		cancel bool
+	}{
+		{"exact", size, false}, {"short_chunk", size - 4, false}, {"short_tail", size - 1, false},
+		{"grown", size + 2, false}, {"cancel", size, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "restore-")
+			rvCheck(t, err)
+			defer f.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			input := strings.NewReader((src + "++")[:tc.input])
+			err = copyStoreRestoreMember(ctx, f, input, size)
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || input.Len() != size {
+					t.Fatal("cancelled restore", err)
+				}
+				return
+			}
+			if tc.input != size {
+				if err == nil || tc.input > size && input.Len() != 1 {
+					t.Fatal("unbounded or undetected size mismatch", err)
+				}
+				return
+			}
+			rvCheck(t, err)
+			rvCheck(t, f.Sync())
+			got, err := os.ReadFile(f.Name())
+			rvCheck(t, err)
+			if string(got) != src {
+				t.Fatal("corrupted member across flush boundary")
+			}
+		})
 	}
 }

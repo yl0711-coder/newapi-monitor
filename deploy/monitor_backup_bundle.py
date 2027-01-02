@@ -17,6 +17,8 @@ previous version left. Three rules decide what this host still keeps:
 Monitor's own current snapshot goes only once its release is stable, whatever the
 disk, and while the running image is labelled to start without it; its manifest and a record stay. An older
 image needs the files back first (docs/monitor-operations.md).
+A snapshot of a release that never finished belongs to no release directory. It
+goes once a later release is stable and delivered.
 An empty file KEEP-BACKUPS in the releases directory prolongs the observation.
 
   monitor_backup_bundle.py run --config FILE      one pass (from a timer)
@@ -52,6 +54,7 @@ RECORD = "offloaded.json"
 STABLE_SECONDS = 1800          # before the first delivery of a new release
 OBSERVE_SECONDS = 6 * 3600
 OVERDUE_SECONDS = 3 * 3600     # an undelivered release is a failure from here on
+STALLED_SECONDS = 9 * 3600     # the same, while the daily backup has the way
 PRESSURE_PERCENT = 70
 HOLD = "KEEP-BACKUPS"
 HOT_TRIES = 3
@@ -328,6 +331,57 @@ def pending(d, members):
         os.path.lexists(p) for _, p, _, _ in cold_files(d, members))
 
 
+def undelivered(root):
+    return [r for r in releases(root) if pending(r[1], r[3])]
+
+
+def drop_orphans(root, backup, newest, is_open):
+    """Remove snapshots left by releases that failed before they were recorded.
+
+    Only complete snapshots older than that of the newest release, which the
+    caller has found stable and delivered. A name found in any release's
+    record, also an old hand-made one, is not an orphan.
+    """
+    pins = {json.loads(p.read_text())["snapshot_dir"] for p in backup.glob(".pre-migration-plan-*.json")}
+    if len(pins) != 1:
+        raise ValueError("Monitor's current snapshot is not clear, nothing removed")
+    records = "".join(p.read_text() for p in root.glob("*/switched.json"))
+    removed = []
+    for d in sorted(backup.iterdir()):
+        if (not re.fullmatch(SNAPSHOT, d.name) or d.name >= newest[2] or d.name in pins or d.name in records
+                or d.is_symlink() or not (d / "READY").is_file()):
+            continue
+        files = sorted(d.iterdir(), key=lambda p: p.name != "READY")
+        if {p.name for p in files} - {"monitor.db", "usage-facts.db", "READY", "manifest.json", OFFLOADED}:
+            raise ValueError("unexpected files in the snapshot directory")
+        for p in files:
+            plain(p)
+        if is_open(files):
+            raise ValueError("a backup file is in use, nothing removed")
+        for p in files:
+            p.unlink()
+        d.rmdir()
+        (backup / f".pre-migrate-verification-{d.name}.json").unlink(missing_ok=True)
+        removed.append(d.name)
+    return removed
+
+
+def check_receiver(state, ssh):
+    """Keep a note for the host check while the short-term host lacks room."""
+    note = state / "receiver.low"
+    try:
+        s = request(ssh, "space", stdin=subprocess.DEVNULL)
+        room, need = int(s["room"]), int(s["need"])
+    except ERRORS as e:
+        print(f"short-term host space unknown: {e}", flush=True)
+        return
+    if room >= need:
+        note.unlink(missing_ok=True)
+    else:
+        write_record(note, {"room": room, "need": need})
+        print(f"short-term host is short of space: room={room} need={need}", flush=True)
+
+
 def deliver_all(todo, backup, state, bucket, guard, ssh, now):
     for _, d, pin, members in todo:
         if not pending(d, members):
@@ -388,6 +442,8 @@ def offload(root, backup, state, bucket, since, guard, *, ssh, is_open=opened, n
             had = True
         if had:
             removed.append(d.name)
+    if stable and (newest[1] / RECORD).exists():
+        removed += drop_orphans(root, backup, newest, is_open)
     if failure:
         print("removed local copies: " + (", ".join(removed) or "none"), flush=True)
         raise failure
@@ -488,10 +544,16 @@ def run(config):
     # delivered copies takes seconds and has to work at any time of the day.
     may_deliver = not 4 <= datetime.now(timezone.utc).hour < 8
 
+    check_receiver(state, cfg["ssh"])
+
     # The daily job tries its lock only once. Never be the reason it fails.
     busy = subprocess.run(["systemctl", "show", "nexus-offsite-backup.service", "-p", "ActiveState", "--value"],
                           check=True, capture_output=True, text=True, timeout=10).stdout.strip()
     if busy not in ("inactive", "failed"):
+        late = undelivered(root)
+        if late and time.time() - late[0][0] >= STALLED_SECONDS:
+            host.receipt(state, "release.failed")
+            raise ValueError(f"release backup still not delivered: {late[0][1].name}")
         print("the daily backup is running; next pass will retry")
         return
     with (root / ".deployment.lock").open("r+b") as lock:
@@ -512,8 +574,10 @@ def run(config):
                           lambda: host.guard_space(state, 1 << 30), ssh=cfg["ssh"], may_deliver=may_deliver,
                           healthy=lambda: since() is not None,
                           sheds=lambda: routes.inspect("nexusapi-monitor")[0]["Config"]["Labels"].get(LABEL) == "1"))
-            host.receipt(state, "release.ok")
-            (state / "release.failed").unlink(missing_ok=True)
+            # Giving way is no success: a reported failure stands until delivery.
+            if not ((state / "release.failed").exists() and undelivered(root)):
+                host.receipt(state, "release.ok")
+                (state / "release.failed").unlink(missing_ok=True)
         except BaseException:
             host.receipt(state, "release.failed")
             raise

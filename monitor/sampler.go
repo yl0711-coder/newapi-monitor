@@ -915,7 +915,7 @@ func (m *Monitor) sampleRangeWithPriorityOptions(ctx context.Context, fromTs, to
 		through = extendSampleMinutePrefix(through, w[0], closedThrough)
 	}
 	if includeCapacity && includeMetrics {
-		if err := m.storeDB.Transaction(func(tx *gorm.DB) error {
+		if err := m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 			return publishModelMinuteCoverage(tx, fromTs, through, time.Now().Unix())
 		}); err != nil {
 			slog.Warn("模型统计完整分钟证明发布延期；保留共享事实及原水位", "err", err)
@@ -1105,6 +1105,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	healthReady := true
 	var governance *ggErrorProjection
 	var observers []func(LogChainRow, logChainFault)
+	acProjection := m.acObserve(includeCapacity, &observers)
 	if includeCapacity && m.cfg.GroupGovernanceEnabled {
 		governance = newGGErrorProjection(userBatch)
 		observers = append(observers, governance.observe)
@@ -1180,6 +1181,7 @@ func (m *Monitor) sampleRangeSlice(ctx context.Context, fromTs, toTs int64, lowP
 	if err := m.commitSampleMinutes(ctx, ready, publish); err != nil {
 		return 0, 0, fmt.Errorf("SQLite 分钟发布 [%d,%d): %w", fromTs, toTs, err)
 	}
+	m.acPublishErrors(ctx, acProjection, complete, healthReady)
 	if includeMetrics {
 		return len(batch), complete.to, nil
 	}
@@ -1194,9 +1196,7 @@ func (m *Monitor) commitSampleMinutes(ctx context.Context, ready <-chan struct{}
 		return ctx.Err()
 	case <-ready:
 	}
-	return retryUpstreamLocalStore(ctx, func() error {
-		return m.queuedWriteStore().WithContext(ctx).Transaction(publish)
-	})
+	return m.runLocalWrite(ctx, localWriteNormal, publish)
 }
 
 // Both optional projections use savepoints so a failure cannot certify stale

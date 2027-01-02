@@ -138,6 +138,12 @@ func tokenMeterAdvanceReceiptKey(receipts []tokenMeterVendorReceipt, next TokenM
 		key, digest = next.PreviousKeyID, next.PreviousHMAC
 	}
 	for i := range receipts {
+		// A scheduled comparison on the same key must leave the frozen
+		// binding byte-identical. Capture the origin on the first actual
+		// rotation only. The bound check below still runs for every receipt.
+		if receipts[i].KeyID == key && receipts[i].RequestHMAC == digest {
+			continue
+		}
 		if receipts[i].OriginKeyID == "" {
 			receipts[i].OriginKeyID, receipts[i].OriginRequestHMAC = receipts[i].KeyID, receipts[i].RequestHMAC
 		}
@@ -383,7 +389,7 @@ func (m *Monitor) saveTokenMeterVendor(tx *gorm.DB, r tokenMeterVendorRecord, va
 		var newReceipts []tokenMeterVendorReceipt
 		newReceipts, changed = tokenMeterMergeReceipt(current, receipt)
 		if changed {
-			if err := tx.Model(&o).Updates(map[string]any{"vendor_json": tokenMeterProjectionJSON(newReceipts), "supplier": owner, "next_check_at": 1}).Error; err != nil {
+			if err := tx.Model(&o).Updates(tokenWakeReceipt(tokenMeterProjectionJSON(newReceipts), owner)).Error; err != nil {
 				return false, err
 			}
 		}

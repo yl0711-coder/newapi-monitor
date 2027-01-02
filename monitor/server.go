@@ -410,6 +410,7 @@ func (m *Monitor) RegisterRoutes(r *gin.Engine) {
 	// 不关闭服务端计算缓存/SQLite 快照，不改变其他模块的路由和鉴权。
 	reports := r.Group("/", noStoreSensitive, m.requireRole(roleAdmin))
 	m.registerTokenMeterRoutes(r)
+	m.registerWorkbenches(r)
 	{
 		view.GET("/", m.servePage)
 		view.GET("/monitor", m.servePage)
@@ -894,7 +895,7 @@ func (m *Monitor) testAlertHandler(c *gin.Context) {
 }
 
 func (m *Monitor) servePage(c *gin.Context) {
-	page := pageHTML
+	page := m.workbenchPage(pageHTML)
 	if m.referralAuth != nil {
 		page = strings.Replace(page, `<html`, `<html data-referral-enabled="true"`, 1)
 		page = strings.Replace(page, `<!-- referral-desktop-navigation -->`, `<div class="tab" data-tab="referral" title="代理商管理"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12a22 22 0 0 0 18 0M10 14h4"/></svg></span><span class="monitor-nav-label">代理商管理</span></div>`, 1)

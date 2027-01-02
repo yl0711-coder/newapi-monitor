@@ -128,6 +128,11 @@ func TestTokenMeterNoPageNeeded(t *testing.T) {
 }
 
 func TestTokenMeterPageCursorAndTakeover(t *testing.T) {
+	t.Run("BackupDuringSourceWait", checkTokenBackupDuringSourceWait)
+	t.Run("ConnectionTimeoutIsolation", checkTokenConnectionTimeout)
+	t.Run("CapacityAdmission", checkTokenCapacityAdmission)
+	t.Run("ResumeAfterPage", checkTokenResumeAfterPage)
+	t.Run("SavedPageCapacityAndSeal", checkTokenSavedPageCapacityAndSeal)
 	m := tokenMeterTestMonitor(t)
 	now := time.Now()
 	at := now.Unix()/60*60 - 120
@@ -180,5 +185,135 @@ func TestTokenMeterPageCursorAndTakeover(t *testing.T) {
 	}
 	if err := m.storeDB.Where("task='live'").Take(&state).Error; err != nil || state.Error != "source_execute" || state.LastFailureReason != state.Error || state.Through != now.Unix()/60*60 {
 		t.Fatal("failed read advanced water mark", err)
+	}
+}
+
+func checkTokenConnectionTimeout(t *testing.T) {
+	m := tokenMeterTestMonitor(t)
+	now := time.Now().Truncate(time.Minute)
+	ctx := t.Context()
+	tokenMeterAddTestLog(t, m, 1, now.Unix()-15, 7, 100, 120, "")
+	m.prodDB.SetMaxOpenConns(1)
+	hold, err := m.prodDB.Conn(ctx)
+	rvCheck(t, err)
+	defer hold.Close()
+	m.runTokenMeterSourceRound(ctx, now)
+	got := m.tokenMeterLastTiming("live")
+	if got == nil || got.Failure != "source_connection_timeout" || got.PoolInUse != 1 || got.PoolWaits != 1 ||
+		got.ConnectionUS < 900000 || got.PoolWaitUS == 0 || got.ExecuteUS != 0 || got.ReceiveUS != 0 || got.WriteUS != 0 ||
+		m.prodDB.Stats().WaitCount != 1 || tailState(t, m, "live").Through != now.Unix()-300 {
+		t.Fatalf("connection phase or shared backoff lost: %+v", got)
+	}
+	t.Logf("blocked live=%+v", got)
+	take, err := m.tokenAdmitPage(ctx, "live", 500, now.Add(30*time.Second))
+	rvCheck(t, err)
+	if take != 0 {
+		t.Fatal("cold connection was retried before backoff")
+	}
+	rvCheck(t, hold.Close())
+	m.runTokenMeterSourceRound(ctx, now.Add(30*time.Second))
+	got = m.tokenMeterLastTiming("live")
+	if got == nil || got.Status != "success" || got.PoolIdle != 1 || got.PoolWaits != 0 || got.ExecuteUS == 0 || got.ReceiveUS == 0 ||
+		got.BodyUS == 0 || got.FinishUS == 0 || m.tokenFlow().Added != 1 || tailState(t, m, "live").Through != now.Unix() {
+		t.Fatalf("idle connection did not unblock the fenced page: %+v", got)
+	}
+	t.Logf("recovered live=%+v", got)
+}
+
+func checkTokenCapacityAdmission(t *testing.T) {
+	m := tokenMeterTestMonitor(t)
+	now := time.Now().Truncate(time.Minute)
+	ctx := t.Context()
+	m.cfg.TokenMeterMaxObservations = 1
+	rvCheck(t, m.storeDB.Create(&TokenMeterObservation{SourceEpoch: "source-test", LogID: 99, CreatedAt: now.Unix() - 400, NextCheckAt: 1}).Error)
+	for id := int64(1); id <= 2; id++ {
+		tokenMeterAddTestLog(t, m, id, now.Unix()-2, 7, 100, 120, "")
+	}
+	m.runTokenMeterSourceRound(ctx, now)
+	before := tailState(t, m, "live")
+	if before.Error != "capacity" || before.CursorID != 0 {
+		t.Fatal("partial page", before)
+	}
+	m.runTokenMeterSourceRound(ctx, now.Add(30*time.Second))
+	if after := tailState(t, m, "live"); after != before {
+		t.Fatal("unnecessary full-page retry", before, after)
+	}
+	size, err := m.tokenAdmitPage(ctx, "live", 500, now.Add(time.Minute))
+	rvCheck(t, err)
+	if size != 1 {
+		t.Fatal("unbounded pressure probe", size)
+	}
+	m.cfg.TokenMeterMaxObservations = 2
+	size, err = m.tokenAdmitPage(ctx, "live", 500, now.Add(31*time.Second))
+	rvCheck(t, err)
+	if size != 1 {
+		t.Fatal("no single-seat recovery", size)
+	}
+	more, err := m.scanTokenMeterPage(ctx, "live", now, size)
+	rvCheck(t, err)
+	if !more || tailState(t, m, "live").CursorID != 1 || m.tokenFlow().Added != 1 {
+		t.Fatal("incorrect partial resume")
+	}
+	m.cfg.TokenMeterMaxObservations = 3
+	m.runTokenMeterSourceRound(ctx, now.Add(time.Minute))
+	if m.tokenFlow().Added != 2 || tailState(t, m, "live").Through < now.Unix() {
+		t.Fatal("tail not recovered")
+	}
+	var retained int64
+	rvCheck(t, m.storeDB.Model(&TokenMeterObservation{}).Where("log_id=99 AND next_check_at=1").Count(&retained).Error)
+	if retained != 1 {
+		t.Fatal("pending debit lost")
+	}
+}
+
+// A source slot was requested before backup, but SQLite's read transaction
+// and the result receiver start while the on-line snapshot is active.
+func checkTokenBackupDuringSourceWait(t *testing.T) {
+	m := tokenMeterTestMonitor(t)
+	now := time.Now().Truncate(time.Minute)
+	ctx := t.Context()
+	for i := int64(1); i <= 96; i++ {
+		tokenMeterAddTestLog(t, m, i, now.Unix()-15, 7, 100, 120, "")
+	}
+	release, err := m.acquireBackgroundSource(ctx)
+	rvCheck(t, err)
+	held := true
+	defer func() {
+		if held {
+			release()
+		}
+	}()
+	type result struct {
+		p   tokenSourceProgress
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { p, err := m.scanTokenSourceStep(ctx, "live", now, 500); done <- result{p, err} }()
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		_, waiters := m.backgroundSourceWaiterCounts()
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("source worker never entered the gate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.tokenMeterLifecycle.backupPhase.Store(backupSnapshot)
+	release()
+	held = false
+	got := <-done
+	rvCheck(t, got.err)
+	first := m.tokenMeterLastTiming("live")
+	if !got.p.pendingPage || first == nil || first.Rows != 64 || first.PageLimit != 64 || tailState(t, m, "live").CursorID != 64 {
+		t.Fatal("read ignored backup beginning during admission", got, first)
+	}
+	m.tokenMeterLifecycle.backupPhase.Store(0)
+	progress, err := m.scanTokenSourceStep(ctx, "live", now, 500)
+	rvCheck(t, err)
+	var count, quota int64
+	rvCheck(t, m.storeDB.Raw("SELECT COUNT(*),SUM(quota) FROM token_meter_observations WHERE source_epoch=?", "source-test").Row().Scan(&count, &quota))
+	if progress.pendingPage || count != 96 || quota != 96*120 || tailState(t, m, "live").Through != now.Unix() {
+		t.Fatal("lost the lookahead identity", progress, count, quota)
 	}
 }

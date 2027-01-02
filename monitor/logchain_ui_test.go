@@ -597,8 +597,8 @@ func TestLogChainFocusedReasonUIWiring(t *testing.T) {
 			t.Errorf("筛选原因模式前端接线缺少 %q", want)
 		}
 	}
-	if !strings.Contains(pageHTML, `<script src="/logchain.js?v=22"></script>`) {
-		t.Error("logchain.js 缓存版本未提升到 v22")
+	if !strings.Contains(pageHTML, `<script src="/logchain.js?v=23"></script>`) {
+		t.Error("logchain.js 缓存版本未提升到 v23")
 	}
 }
 
@@ -1112,7 +1112,7 @@ func TestLogChainBlindSpotsDropsBodyCapture(t *testing.T) {
 		}
 	}
 	js := string(logChainJS)
-	for _, want := range []string{"本页能力边界", "前往问题预警", "monitorNavigate('alerts')"} {
+	for _, want := range []string{"本页能力边界", "前往问题预警", "前往前置错误", "map(lcPreRouteNote)", "monitorNavigate('alerts')"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("能力边界前端缺少 %q", want)
 		}

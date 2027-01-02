@@ -121,18 +121,12 @@ func (m *Monitor) prepareTokenMeterStore(db, main *gorm.DB, path string) error {
 		if state.Phase == tokenMeterPhaseCopying {
 			return errors.New("主库 Token 计量表在复制完成前消失，拒绝将部分副本标记为完整")
 		}
-		if err := migrateTokenMeterMain(db); err != nil {
-			return fmt.Errorf("Token 计量库迁移失败: %w", err)
-		}
-		return setTokenMeterStorePhase(db, tokenMeterPhaseDropped)
+		return m.upgradeTokenMeterStore(db, tokenMeterPhaseDropped)
 	case state.Phase == tokenMeterPhaseCopied || state.Phase == tokenMeterPhaseDropped || state.Phase == tokenMeterPhaseArchive:
 		// After a restart there is no proof that another binary did not
 		// write to remaining source tables, even after a successful copy.
 		slog.Warn("重新发现主库旧计量表，将封存以供核对，独立库游标不变")
-		if err := migrateTokenMeterMain(db); err != nil {
-			return fmt.Errorf("Token 计量库迁移失败: %w", err)
-		}
-		return setTokenMeterStorePhase(db, tokenMeterPhaseArchive)
+		return m.upgradeTokenMeterStore(db, tokenMeterPhaseArchive)
 	default:
 		if err := createTokenMeterCopyTargets(db, main, legacy); err != nil {
 			return fmt.Errorf("准备 Token 计量表复制失败: %w", err)
@@ -161,7 +155,7 @@ type tokenMeterSchemaObject struct {
 func tokenMeterSchemaTables(db *gorm.DB) ([]tokenMeterSchemaObject, error) {
 	var rows []tokenMeterSchemaObject
 	err := db.Raw(`SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master
-WHERE type='table' AND name GLOB 'token_meter_*' AND name NOT IN (?,?) ORDER BY name`,
+WHERE type='table' AND (name GLOB 'token_meter_*' OR name IN ('ac_token_clock','ac_token_publication')) AND name NOT IN (?,?) ORDER BY name`,
 		tokenMeterLegacyCopyTableName(), TokenMeterStoreMigration{}.TableName()).Scan(&rows).Error
 	return rows, err
 }
@@ -213,12 +207,18 @@ func quoteTokenMeterIdent(name string) string {
 // runTokenMeterStoreMigration copies legacy rows, then removes them from the
 // main store. It retries until done; metering stays paused while copying.
 func (m *Monitor) runTokenMeterStoreMigration(ctx context.Context) {
+	inPlace := m.tokenMeterUpgrading.Load()
 	for ctx.Err() == nil {
-		err := m.copyTokenMeterLegacy(ctx)
+		run := m.copyTokenMeterLegacy
+		if inPlace {
+			run = m.runTokenMeterUpgrade
+		}
+		err := run(ctx)
 		if err == nil {
 			m.tokenMeterMigrationRetry.Store(false)
 			m.tokenMeterMigrating.Store(false)
-			slog.Info("Token 计量记录已迁入独立库")
+			m.tokenMeterUpgrading.Store(false)
+			slog.Info("Token 计量库已就绪", "in_place", inPlace)
 			break
 		}
 		if ctx.Err() != nil {
@@ -229,6 +229,9 @@ func (m *Monitor) runTokenMeterStoreMigration(ctx context.Context) {
 		if !waitSourceLifecycle(ctx, tokenMeterLegacyRetry) {
 			return
 		}
+	}
+	if inPlace && !m.tokenMeterLegacyCleanupPending() {
+		return
 	}
 	m.runTokenMeterLegacyCleanup(ctx)
 }
@@ -283,6 +286,9 @@ func (m *Monitor) copyTokenMeterLegacy(ctx context.Context) error {
 	if err := migrateTokenMeterMain(m.tokenMeterDB.WithContext(ctx)); err != nil {
 		return fmt.Errorf("build metering indexes: %w", err)
 	}
+	if err := acInstallJournal(m.storeDB.WithContext(ctx), m.tokenMeterDB.WithContext(ctx), true); err != nil {
+		return fmt.Errorf("migrate Token publication cursor: %w", err)
+	}
 	if err := setTokenMeterStorePhase(m.tokenMeterDB.WithContext(ctx), tokenMeterPhaseCopied); err != nil {
 		return err
 	}
@@ -305,6 +311,10 @@ func copyTokenMeterLegacyTriggers(conn *gorm.DB) error {
 	}
 	return conn.Transaction(func(tx *gorm.DB) error {
 		for _, t := range triggers {
+			// The old publication trigger reads ac_rule in the same file.
+			if t.Name == "ac_token_publish" || t.Name == "ac_token_prune" {
+				continue
+			}
 			ddl, err := tokenMeterIfNotExists(t.SQL, "TRIGGER")
 			if err != nil {
 				return fmt.Errorf("%s: %w", t.Name, err)
@@ -437,7 +447,7 @@ func (m *Monitor) dropTokenMeterLegacy(ctx context.Context) error {
 	}
 	var objects []tokenMeterSchemaObject
 	if err := main.Raw(`SELECT type,name,tbl_name,'' AS sql FROM sqlite_master
-WHERE type IN ('trigger','index') AND tbl_name GLOB 'token_meter_*' AND sql IS NOT NULL ORDER BY type DESC,name`).Scan(&objects).Error; err != nil {
+WHERE type IN ('trigger','index') AND (tbl_name GLOB 'token_meter_*' OR tbl_name='ac_token_publication') AND sql IS NOT NULL ORDER BY type DESC,name`).Scan(&objects).Error; err != nil {
 		return err
 	}
 	for _, o := range objects {
@@ -450,7 +460,7 @@ WHERE type IN ('trigger','index') AND tbl_name GLOB 'token_meter_*' AND sql IS N
 		}
 	}
 	var tables []tokenMeterSchemaObject
-	if err := main.Raw("SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE type='table' AND name GLOB 'token_meter_*' ORDER BY name").Scan(&tables).Error; err != nil {
+	if err := main.Raw("SELECT type,name,tbl_name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE type='table' AND (name GLOB 'token_meter_*' OR name IN ('ac_token_clock','ac_token_publication')) ORDER BY name").Scan(&tables).Error; err != nil {
 		return err
 	}
 	for _, t := range tables {

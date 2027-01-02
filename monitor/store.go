@@ -940,6 +940,7 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 			}
 			m.tokenMeterDB = nil
 			m.tokenMeterMigrating.Store(false)
+			m.tokenMeterUpgrading.Store(false)
 		}
 	}()
 	// 新建数据库在打开前不存在，需在建表前补做一次检查；已有库已经由上面的
@@ -1020,6 +1021,14 @@ func (m *Monitor) openStore(path string, startupContext ...context.Context) erro
 		timer.mark("main_auto_migrate")
 		if err := m.openTokenMeterStore(migrationCtx, db); err != nil {
 			return fmt.Errorf("Token 计量库迁移失败: %w", err)
+		}
+		if err := migrateWorkbenches(db, m.tokenMeterDB != nil); err != nil {
+			return fmt.Errorf("诊断与预警表迁移失败: %w", err)
+		}
+		if m.tokenMeterDB != nil && !m.tokenMeterMigrating.Load() {
+			if err := acInstallJournal(db, m.tokenMeterDB.WithContext(migrationCtx), true); err != nil {
+				return fmt.Errorf("Token 预警记录迁移失败: %w", err)
+			}
 		}
 		if err := migrateLegacyCustomerHealthTables(db); err != nil {
 			return fmt.Errorf("客户维护名单迁移失败: %w", err)
@@ -2140,8 +2149,7 @@ func (m *Monitor) storeTokensRange(since, until int64, windowSec float64) ([]Tok
 func (m *Monitor) rollupHours(sinceTs int64) error {
 	return m.runLocalRollupChunks("metric_samples", sinceTs, func(fromTs, toTs int64) (int64, error) {
 		query, args := hourRollupQuery(fromTs, toTs)
-		res := m.storeDB.Exec(query, args...)
-		return res.RowsAffected, res.Error
+		return m.writeRollupChunk(query, args...)
 	})
 }
 
@@ -2151,9 +2159,10 @@ func (m *Monitor) rollupHours(sinceTs int64) error {
 func (m *Monitor) rollupHourRange(fromTs, toTs int64) error {
 	query, args := hourRollupQuery(fromTs, toTs)
 	if toTs <= 0 {
-		return m.storeDB.Exec(query, args...).Error
+		_, err := m.writeRollupChunk(query, args...)
+		return err
 	}
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+	return m.runLocalWrite(m.taskContext(), localWriteBackground, func(tx *gorm.DB) error {
 		// A reclassification can turn a formerly non-empty hour into a proven
 		// zero-traffic hour. Delete+rebuild atomically so that stale legacy totals
 		// cannot survive an INSERT ... SELECT that now returns no row.

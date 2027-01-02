@@ -93,7 +93,7 @@ func (m *Monitor) resetStaleStabilityProblemClassification() error {
 	if from < 0 {
 		from = 0
 	}
-	err := m.storeDB.Transaction(func(tx *gorm.DB) error {
+	err := m.runLocalWrite(context.Background(), localWriteBackground, func(tx *gorm.DB) error {
 		var state StabilityProblemClassificationMigration
 		err := tx.First(&state, 1).Error
 		if err == nil && state.TrafficClassVersion == stabilityTrafficClassificationVersion {
@@ -305,7 +305,7 @@ func (m *Monitor) ensureProblemWindowPending(fromTs, toTs, now int64) error {
 	if len(states) == 0 {
 		return nil
 	}
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+	return m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
 		// bucket_ts is the durable cursor primary key. A pre-v5 complete row at
 		// the same minute must be replaced, not ignored, otherwise a >5000-row
 		// v5 probe can never create its paging cursor and repeats LIMIT 5001
@@ -350,13 +350,17 @@ func (m *Monitor) finishProblemMinute(tx *gorm.DB, state StabilityProblemIngestS
 }
 
 func (m *Monitor) continuePagedProblemIngest(ctx context.Context, state *StabilityProblemIngestState) (int, error) {
+	return m.continuePagedProblemRead(ctx, ctx, state, func() {})
+}
+
+func (m *Monitor) continuePagedProblemRead(ctx, readCtx context.Context, state *StabilityProblemIngestState, finishSource func()) (int, error) {
 	if state == nil {
 		return 0, nil
 	}
 	// Exactly one page per source-gate claim. Ten back-to-back SELECTs used to
 	// bypass global start spacing and could monopolize the production source.
 	limit := stabilityProblemPageSize
-	rows, err := m.prodDB.QueryContext(ctx, `SELECT /*+ MAX_EXECUTION_TIME(8000) */ id, created_at, channel_id,
+	rows, err := m.prodDB.QueryContext(readCtx, `SELECT /*+ MAX_EXECUTION_TIME(8000) */ id, created_at, channel_id,
 			COALESCE(model_name,''), COALESCE(`+"`group`"+`,''), COALESCE(content,'')
 			FROM logs
 			WHERE created_at >= ? AND created_at < ? AND type = 5
@@ -370,12 +374,13 @@ func (m *Monitor) continuePagedProblemIngest(ctx context.Context, state *Stabili
 	}
 	batch, scanErr := scanStabilityProblemRows(rows)
 	rows.Close()
+	finishSource()
 	if scanErr != nil {
 		m.reportSourceQueryError(scanErr)
 		return 0, scanErr
 	}
 	now := time.Now().Unix()
-	err = m.storeDB.Transaction(func(tx *gorm.DB) error {
+	err = m.runLocalWrite(ctx, localWriteBackground, func(tx *gorm.DB) error {
 		if err := upsertStabilityProblemStages(tx, problemStages(aggregateStabilityProblemRows(batch))); err != nil {
 			return err
 		}
@@ -462,7 +467,7 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 	if pending, err := m.pendingStabilityProblemStateInRange(fromTs, toTs); err != nil {
 		return 0, err
 	} else if pending != nil {
-		return m.continuePagedProblemIngest(cctx, pending)
+		return m.continuePagedProblemRead(ctx, cctx, pending, finishSource)
 	}
 	windowFrom, windowTo, err := m.nextUncoveredProblemWindow(fromTs, toTs)
 	if err != nil || windowFrom == 0 {
@@ -498,12 +503,8 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 		// 本轮探测已经达到读取预算；下一轮从最老分钟开始分页，不额外压生产库。
 		return 0, nil
 	}
-	// The fetched batch is in memory and the replace is rollback-safe, so a
-	// local BUSY is retried instead of discarding an already paid source read.
-	if err := retryStabilityLocalWrite(ctx, func(attempt context.Context) error {
-		return m.storeDB.WithContext(attempt).Transaction(func(tx *gorm.DB) error {
-			return m.markProblemWindowComplete(tx, windowFrom, windowTo, now, batch)
-		})
+	if err := m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error {
+		return m.markProblemWindowComplete(tx, windowFrom, windowTo, now, batch)
 	}); err != nil {
 		return 0, fmt.Errorf("保存稳定性问题窗口: %w", err)
 	}
@@ -513,14 +514,9 @@ func (m *Monitor) sampleStabilityProblemWindow(ctx context.Context, fromTs, toTs
 func (m *Monitor) loadOrExtendStabilityProblemLiveCursor(ctx context.Context, requestedFrom, requestedTo, now int64) (*StabilityProblemLiveCursor, error) {
 	var result StabilityProblemLiveCursor
 	migrationActive := m.stabilityProblemClassificationMigrationActive()
-	// Read-then-write: a WAL upgrade conflict returns BUSY_SNAPSHOT without
-	// honoring busy_timeout. Re-run the whole local transaction (nothing from
-	// the source is replayed) within the bounded local-write budget.
-	err := retryStabilityLocalWrite(ctx, func(attempt context.Context) error {
+	err := m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error {
 		result = StabilityProblemLiveCursor{}
-		return m.storeDB.WithContext(attempt).Transaction(func(tx *gorm.DB) error {
-			return loadOrExtendStabilityProblemLiveCursorTx(tx, &result, migrationActive, requestedFrom, requestedTo, now)
-		})
+		return loadOrExtendStabilityProblemLiveCursorTx(tx, &result, migrationActive, requestedFrom, requestedTo, now)
 	})
 	if err != nil {
 		return nil, err
@@ -627,8 +623,10 @@ func (m *Monitor) advanceStabilityProblemLiveCursor(cursor *StabilityProblemLive
 		updates["attempts"] = 0
 		updates["next_retry_at"] = 0
 	}
-	if err := m.storeDB.Model(&StabilityProblemLiveCursor{}).
-		Where("id = ? AND traffic_class_version = ?", cursor.ID, cursor.TrafficClassVersion).Updates(updates).Error; err != nil {
+	if err := m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
+		return tx.Model(&StabilityProblemLiveCursor{}).
+			Where("id = ? AND traffic_class_version = ?", cursor.ID, cursor.TrafficClassVersion).Updates(updates).Error
+	}); err != nil {
 		return err
 	}
 	cursor.NextTs = next
@@ -671,10 +669,12 @@ func (m *Monitor) recordStabilityProblemLiveFailure(cursor *StabilityProblemLive
 	}
 	nextRetryAt := now + int64(delay/time.Second)
 	message := truncateStabilityProblemMigrationError(err)
-	_ = m.storeDB.Model(&StabilityProblemLiveCursor{}).
-		Where("id = ? AND traffic_class_version = ?", cursor.ID, cursor.TrafficClassVersion).
-		Updates(map[string]any{"status": "running", "attempts": attempts, "next_retry_at": nextRetryAt,
-			"last_error": message, "last_failure_at": now, "updated_at": now}).Error
+	_ = m.runLocalWrite(context.Background(), localWriteBackground, func(tx *gorm.DB) error {
+		return tx.Model(&StabilityProblemLiveCursor{}).
+			Where("id = ? AND traffic_class_version = ?", cursor.ID, cursor.TrafficClassVersion).
+			Updates(map[string]any{"status": "running", "attempts": attempts, "next_retry_at": nextRetryAt,
+				"last_error": message, "last_failure_at": now, "updated_at": now}).Error
+	})
 	cursor.Attempts = attempts
 	cursor.NextRetryAt = nextRetryAt
 	cursor.LastError = message
@@ -802,7 +802,7 @@ func (m *Monitor) ensureStabilityProblemSourceCursor(fromTs, toTs, now int64) er
 	if toTs <= fromTs {
 		return nil
 	}
-	return m.storeDB.Transaction(func(tx *gorm.DB) error {
+	return m.runLocalWrite(context.Background(), localWriteBackground, func(tx *gorm.DB) error {
 		var marker StabilityProblemLiveCursor
 		markerErr := tx.First(&marker, "id = ? AND traffic_class_version = ?",
 			stabilityProblemSourceCutoverCursorID, stabilityTrafficClassificationVersion).Error

@@ -1,0 +1,12 @@
+.wb{--wb-border:color-mix(in srgb,currentColor 16%,transparent);--wb-sub:color-mix(in srgb,currentColor 75%,transparent);--wb-fill:color-mix(in srgb,currentColor 3%,transparent);font-size:14px;line-height:1.65;min-width:0;overflow-wrap:anywhere}
+.wb [hidden],.wb[hidden]{display:none!important}
+.wb h2,.wb h3,.wb p{margin:0 0 10px}.wb h2{font-size:20px}.wb h3{font-size:16px}
+.wb article,.wb details,.wb .wb-panel{border:1px solid var(--wb-border);border-radius:12px;padding:16px;background:var(--wb-fill);margin-bottom:14px;min-width:0}
+.wb .wb-row,.wb form{display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin:8px 0 14px}
+.wb label{display:grid;gap:4px;font-size:13px;max-width:100%;min-width:0}.wb small,.wb label{color:var(--wb-sub)}
+.wb :is(button,input,select,textarea,.wb-link){box-sizing:border-box;max-width:100%;padding:8px 10px;border:1px solid var(--wb-border);color:inherit;background:var(--wb-fill);border-radius:7px;font:inherit;min-width:0}
+.wb option{color:CanvasText;background:Canvas}.wb textarea{width:100%;min-height:88px}.wb .wide{width:100%}
+.wb button,.wb summary,.wb-link{cursor:pointer}.wb .primary,.wb [aria-pressed=true]{background:#1961bc;color:white;border-color:#1961bc}.wb button:hover,.wb a:hover{border-color:#438eed}
+.wb :focus-visible{outline:2px solid #438eed;outline-offset:3px}.wb [role=status]{font-weight:500;min-height:1.65em}.wb button:disabled{cursor:default;opacity:.55}
+.wb button.line{display:block;width:100%;text-align:left;margin:6px 0}.wb .tag{font-size:12px;padding:3px 7px;background:var(--wb-fill);border-radius:6px;border:1px solid var(--wb-border)}
+@media(max-width:600px){.wb article,.wb details,.wb .wb-panel{padding:12px}.wb form label{flex:1 1 130px}.wb label input{width:100%}.wb label input[type=checkbox]{width:auto}}

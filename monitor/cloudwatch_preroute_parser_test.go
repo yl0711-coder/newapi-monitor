@@ -283,19 +283,27 @@ func TestCloudWatchPreRouteQuotedModelContextKeepsStrictLabelValidation(t *testi
 	parser := newCloudWatchParserForTest(t, false)
 	prefix := "[ERR] 2026/09/28 - 12:00:00 | 202609281200001234 | user 17 | model "
 	for _, tc := range []struct {
-		name, model, wantModel string
+		name, model, category string
+		wantMalformed         bool
 	}{
-		{name: "balanced outer quotes", model: "'gpt-5'", wantModel: "gpt-5"},
-		{name: "unpaired quote", model: "'gpt-5"},
-		{name: "internal quote", model: "gpt-'5"},
-		{name: "secret-looking model", model: "'sk-sensitive'"},
+		{name: "balanced outer quotes", model: "'gpt-5'", category: "model_not_found"},
+		{name: "nested quotes", model: "''gpt-5''", wantMalformed: true},
+		{name: "unpaired quote", model: "'gpt-5", wantMalformed: true},
+		{name: "internal quote", model: "gpt-'5", wantMalformed: true},
+		{name: "secret-looking model", model: "'sk-sensitive'", wantMalformed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evidence, err := parser.parse(cloudWatchEvidenceInput{
 				Source: cwSourceWorkerNewAPI, EventID: cwTestEventID(tc.name),
 				TimestampMS: time.Now().UnixMilli(), Message: prefix + tc.model + " does not exist",
 			})
-			if err != nil || evidence.Category != "model_not_found" || evidence.Model != tc.wantModel {
+			if tc.wantMalformed {
+				if err != nil || evidence.Category != "model_not_found" || evidence.Model != "" || strings.Contains(fmt.Sprintf("%+v", evidence), "sensitive") {
+					t.Fatalf("unsafe optional model must leave a counted rejection without a label: err=%v", err)
+				}
+				return
+			}
+			if err != nil || evidence.Category != tc.category || evidence.Model != "gpt-5" {
 				t.Fatalf("quoted model was not parsed: category=%q model=%q err=%v", evidence.Category, evidence.Model, err)
 			}
 		})
@@ -312,7 +320,7 @@ func TestCloudWatchPreRouteNoChannelRedactedModel(t *testing.T) {
 		wantMalformed                      bool
 	}{
 		{name: "unknown model", message: message, wantCategory: "route_no_channel", wantGroup: "sample"},
-		{name: "independent model", message: message, model: "model-a", wantCategory: "route_no_channel", wantModel: "model-a", wantGroup: "sample"},
+		{name: "independent model", message: message, model: "model-a", wantCategory: "route_no_channel", wantGroup: "sample", wantModel: "model-a"},
 		{name: "other brackets", message: strings.Replace(message, "[REDACTED]", "[other]", 1), wantCategory: "route_no_channel", wantGroup: "sample"},
 		{name: "different case", message: strings.Replace(message, "[REDACTED]", "[redacted]", 1), wantCategory: "route_no_channel", wantGroup: "sample"},
 		{name: "quoted marker", message: strings.Replace(message, "[REDACTED]", "'[REDACTED]'", 1), wantCategory: "route_no_channel", wantGroup: "sample"},

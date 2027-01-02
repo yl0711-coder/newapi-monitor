@@ -38,6 +38,22 @@ def guard(root):
         raise ValueError("receiver disk would exceed the 80% watermark")
 
 
+def space(root):
+    """Room below the watermark, and what the next release and daily backup need.
+
+    Both arrive complete before the oldest copy goes, so they need extra room.
+    A quarter is added because the databases grow.
+    """
+    s = os.statvfs(root)
+    largest = []
+    for kind in ("sets", "release"):
+        folder = root / kind
+        sizes = [sum(f.stat().st_size for f in d.iterdir() if f.is_file())
+                 for d in folder.iterdir() if d.is_dir()] if folder.is_dir() else []
+        largest.append(max(sizes, default=0))
+    return {"room": max(0, (s.f_bavail - (s.f_blocks + 4) // 5) * s.f_frsize), "need": sum(largest) * 5 // 4}
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -168,6 +184,8 @@ def main(argv, request, stream):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if request == "status":
             return {"sets": published(root)}
+        if request == "space":
+            return space(root)
         if m := re.fullmatch(rf"put ({SET}) ([a-z.-]+)", request):
             return put(root, m[1], m[2], stream)
         if m := re.fullmatch(rf"commit ({SET})", request):

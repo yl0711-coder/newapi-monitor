@@ -684,7 +684,7 @@ func usageLogsPageSQL(where *usageLogWhere, source string, page, size int, curso
 func (m *Monitor) serveUsageLogDetail(c *gin.Context) {
 	epoch, rawID := c.Query("source_epoch"), c.Query("log_id")
 	id, err := strconv.ParseInt(rawID, 10, 64)
-	if epoch == "" || err != nil || id <= 0 || strconv.FormatInt(id, 10) != rawID {
+	if epoch == "" || len(c.QueryArray("source_epoch")) != 1 || len(c.QueryArray("log_id")) != 1 || err != nil || id <= 0 || strconv.FormatInt(id, 10) != rawID {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供数据来源和有效的消费日志 ID"})
 		return
 	}

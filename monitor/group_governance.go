@@ -958,7 +958,7 @@ func marshalGroupGovernanceJSON(value any) string {
 }
 
 func (m *Monitor) publishGroupGovernanceSnapshot(ctx context.Context, groups []GroupGovernanceGroup, users []GroupGovernanceUser, state GroupGovernanceState) error {
-	return m.storeDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return m.runLocalWrite(ctx, localWriteNormal, func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(&GroupGovernanceUser{}).Error; err != nil {
 			return err
 		}
@@ -985,16 +985,18 @@ func (m *Monitor) markGroupGovernanceFailure(syncErr error) {
 	}
 	now := time.Now().Unix()
 	message := groupGovernanceErrorSummary(syncErr)
-	var state GroupGovernanceState
-	err := m.storeDB.First(&state, groupGovernanceStateID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		state = GroupGovernanceState{ID: groupGovernanceStateID}
-	} else if err != nil {
-		return
-	}
-	state.LastAttemptAt, state.Complete, state.LastError = now, false, message
-	state.SourceErrorsJSON = marshalGroupGovernanceJSON([]string{message})
-	_ = m.storeDB.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, UpdateAll: true}).Create(&state).Error
+	_ = m.runLocalWrite(context.Background(), localWriteNormal, func(tx *gorm.DB) error {
+		var state GroupGovernanceState
+		err := tx.First(&state, groupGovernanceStateID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			state = GroupGovernanceState{ID: groupGovernanceStateID}
+		} else if err != nil {
+			return err
+		}
+		state.LastAttemptAt, state.Complete, state.LastError = now, false, message
+		state.SourceErrorsJSON = marshalGroupGovernanceJSON([]string{message})
+		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, UpdateAll: true}).Create(&state).Error
+	})
 }
 
 func groupGovernanceErrorSummary(err error) string {

@@ -16,6 +16,11 @@ func reopenTokenMeterHTTPFixture(t *testing.T, f *tokenMeterWebFixture) {
 	if err := f.m.storeDB.Raw("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path).Error; err != nil || path == "" {
 		t.Fatal("temporary main database not found")
 	}
+	// Reopening the main store transfers neither its writer nor the
+	// writer's independent SQLite handle. Leave the source/edge fixtures
+	// to their owners, and join the old writer before closing the pool.
+	f.m.closeLocalWriteScheduler()
+	f.m.closeQueuedWriteStore()
 	conn, err := f.m.storeDB.DB()
 	if err != nil {
 		t.Fatal(err)
@@ -31,8 +36,13 @@ func reopenTokenMeterHTTPFixture(t *testing.T, f *tokenMeterWebFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = raw.Close() })
-	f.m = &Monitor{cfg: f.m.cfg, storeDB: db}
+	next := &Monitor{cfg: f.m.cfg, storeDB: db}
+	t.Cleanup(func() {
+		next.closeLocalWriteScheduler()
+		next.closeQueuedWriteStore()
+		_ = raw.Close()
+	})
+	f.m = next
 	f.r = gin.New()
 	f.m.RegisterRoutes(f.r)
 }

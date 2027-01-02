@@ -2079,7 +2079,7 @@ function cloudWatchBlockBody(id){
         return `<div class="lc-cw-proof"><b>${esc(fields.join(' · ')||e.kind||'证据')}</b><small>证据引用 ${esc(e.event_ref||'—')}</small></div>`;
       }).join('')).join('')+'</details>');
     }
-    (res.blind_spots||res.caveats||[]).forEach(x=>technical.push(`<div class="lc-sub">${esc(x)}</div>`));
+    (res.blind_spots||res.caveats||[]).forEach(x=>technical.push(`<div class="lc-sub">${esc(lcPreRouteNote(x))}</div>`));
     parts.push(`<details class="lc-cw-technical"><summary>${historical?'查看历史任务与当时证据':'查看证据与查询详情'}</summary>${technical.join('')}</details>`);
   }
   return parts.join('');
@@ -2378,6 +2378,10 @@ function renderRadius(){
     `</details>`;
 }
 
+function lcPreRouteNote(value){
+  const text=String(value??'');
+  return document.body?.dataset?.center==='on'?text.replaceAll('问题预警','前置错误'):text
+}
 function renderBlindSpots(){
   const el=$('lcBlind');
   if(!el)return;
@@ -2387,8 +2391,8 @@ function renderBlindSpots(){
   try{open=localStorage.getItem(BLIND_OPEN_KEY)==='1'}catch(e){}
   el.innerHTML=`<details class="lc-blind-details"${open?' open':''}>`+
     `<summary class="lc-blind-head">本页能力边界（${lc.blindSpots.length} 项）</summary>`+
-    `<ul class="lc-blind-list">${lc.blindSpots.map(s=>`<li>${esc(s)}</li>`).join('')}</ul>`+
-    `<div class="lc-blind-actions"><button type="button" id="lcOpenAlerts">前往问题预警</button></div>`+
+    `<ul class="lc-blind-list">${lc.blindSpots.map(lcPreRouteNote).map(s=>`<li>${esc(s)}</li>`).join('')}</ul>`+
+    `<div class="lc-blind-actions"><button type="button" id="lcOpenAlerts">${document.body?.dataset?.center==='on'?'前往前置错误':'前往问题预警'}</button></div>`+
     `</details>`;
   el.querySelector('#lcOpenAlerts')?.addEventListener('click',()=>{
     if(window.monitorNavigate)window.monitorNavigate('alerts');

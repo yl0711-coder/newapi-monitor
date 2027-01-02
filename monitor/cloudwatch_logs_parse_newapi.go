@@ -447,11 +447,17 @@ func (p *cloudWatchEvidenceParser) addNewAPIContext(out *cloudWatchStructuredEvi
 		// from the message.
 		model = cwUnquoteLogModel(parsedModel)
 	}
-	// A confirmed pre-route rejection with an invalid model label counts in
-	// the unknown-model bucket. cwBusinessLabel returns an empty label on failure.
+	// Optional model labels never invalidate an otherwise proven rejection:
+	// callers choose the model name, and one failed row blocks its whole
+	// continuous window. Count the rejection under an unknown model and never
+	// keep the unsafe text. Identities, groups and non-rejection evidence
+	// stay strict.
 	var ok bool
-	if out.Model, ok = cwBusinessLabel(model, 128); !ok && out.Source == cwSourceWorkerNewAPI && !cwIsPreRouteClass(out.Category) {
-		return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+	if out.Model, ok = cwBusinessLabel(model, 128); !ok {
+		if out.Source == cwSourceWorkerNewAPI && !isPreRouteRejectionCategory(out.Category) {
+			return newCloudWatchEvidenceParseError(cwParseMalformed, out.Source)
+		}
+		out.Model = ""
 	}
 	if out.Group, ok = cwBusinessGroupLabel(group, 64); !ok {
 		if out.Source == cwSourceWorkerNewAPI {
@@ -501,15 +507,8 @@ func cwNewAPIModelContext(message string) string {
 		cwModelNotFoundContext, cwModelNotFoundAfter, cwModelNotFoundAfterZH,
 	} {
 		if match := pattern.FindStringSubmatch(message); len(match) == 2 {
-			model := strings.TrimSpace(match[1])
-			// NewAPI may quote a model in an English error sentence, e.g.
-			// model '<name>' does not exist. Only paired outer quotes are
-			// syntax; cwBusinessLabel still rejects unpaired/internal quotes,
-			// unsafe characters and secret-looking model values.
-			if len(model) >= 2 && model[0] == '\'' && model[len(model)-1] == '\'' {
-				model = model[1 : len(model)-1]
-			}
-			return model
+			// The caller removes at most one pair of formatting quotes.
+			return strings.TrimSpace(match[1])
 		}
 	}
 	return ""

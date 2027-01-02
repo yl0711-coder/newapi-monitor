@@ -438,10 +438,19 @@ func TestAICodeWithSaveValidationOnlyChecksChangedKeysAndOneBaseline(t *testing.
 func TestAICodeWithSaveValidationPacesRequests(t *testing.T) {
 	var mu sync.Mutex
 	var calls []time.Time
+	var firstResponse time.Time
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		calls = append(calls, time.Now())
+		first := len(calls) == 1
 		mu.Unlock()
+		if first {
+			// Simulate a first response slower than the configured gap.
+			time.Sleep(25 * time.Millisecond)
+			mu.Lock()
+			firstResponse = time.Now()
+			mu.Unlock()
+		}
 		_, _ = w.Write([]byte(`{"data":{"balance":"25","currency":"USD"}}`))
 	}))
 	defer server.Close()
@@ -463,6 +472,9 @@ func TestAICodeWithSaveValidationPacesRequests(t *testing.T) {
 	defer mu.Unlock()
 	if len(calls) != 3 {
 		t.Fatalf("calls=%d", len(calls))
+	}
+	if calls[1].Sub(firstResponse) < interval*3/4 {
+		t.Fatal("slow first response collapsed the next request interval")
 	}
 	for i := 1; i < len(calls); i++ {
 		if gap := calls[i].Sub(calls[i-1]); gap < interval-5*time.Millisecond {

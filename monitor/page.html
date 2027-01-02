@@ -585,9 +585,13 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   .ch-table .ch-pattern-grid tr>:first-child{text-align:left}
   .ch-balance{font-variant-numeric:tabular-nums;color:var(--text-muted)}
   .ch-balance b{color:var(--text)}
-  .ch-company-balance{font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}
-  .ch-company-balance .ch-spend-state{display:block;font-size:11px;color:var(--text-muted)}
-  .ch-table td.ch-balance-low,.ch-balance-low .ch-spend-state{color:var(--red);font-weight:600}
+  .lc-table.ch-table{min-width:1240px}
+  .ch-table td.ch-company-balance{font-variant-numeric:tabular-nums;word-break:normal;white-space:normal}
+  .ch-company-balance b{white-space:nowrap;overflow-wrap:normal}
+  .ch-balance-notes{border-top:1px solid var(--border);margin-top:8px;padding-top:6px;color:var(--text-muted);font-size:11px;line-height:1.6;font-weight:400;white-space:normal}
+  .ch-balance-notes span{display:block}
+  .ch-balance-notes .ch-today{color:var(--text);font-size:12px}
+  .ch-table td.ch-balance-low{color:var(--red);font-weight:600}
   .ch-list .ch-member{flex-wrap:wrap}
   .ch-company .ch-arrow{color:var(--text-muted);font-size:11px;margin-right:5px}
   .ch-mix span{font-size:11px;padding:1px 5px;border-radius:4px;margin-right:3px;white-space:nowrap}
@@ -631,6 +635,12 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   .ch-mid{color:var(--text-muted);font-size:12px;min-width:52px}
   .ch-mname{flex:1}
   .ch-mini{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
+  .ch-card-setting{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .ch-card-switch{display:inline-flex;align-items:center;gap:8px;min-height:32px}
+  .ch-card-switch::before{content:"";width:28px;height:16px;border-radius:8px;background:radial-gradient(circle at 8px 8px,var(--bg) 5px,transparent 6px),var(--text-muted)}
+  .ch-card-switch[aria-checked="true"]::before{background:radial-gradient(circle at 20px 8px,var(--bg) 5px,transparent 6px),var(--accent)}
+  .ch-card-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .ch-card-setting [role=alert]{color:var(--danger)}
   .ch-mini:hover{border-color:var(--accent)}
   .ch-mini.ch-danger{color:var(--danger,rgb(var(--cr-c0564f)))}
   .ch-mini.ch-danger:hover{border-color:var(--danger,rgb(var(--crb-c0564f)))}
@@ -673,6 +683,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   @media(max-width:900px){.sync-overview,.sync-upstream-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.sync-kv{grid-template-columns:repeat(2,minmax(0,1fr))}.sync-upstream-lanes{grid-template-columns:1fr}}@media(max-width:520px){.sync-overview,.sync-kv,.sync-upstream-summary{grid-template-columns:1fr}.sync-toolbar .btn{margin-left:0}.sync-upstream-head{flex-direction:column}.sync-upstream-progress{grid-template-columns:1fr}}
   code{background:rgb(var(--cra-ffffff) / calc(.06 * var(--cr-af)));padding:1px 5px;border-radius:4px;font-size:12px}
   .tabs{display:flex;gap:4px;margin:16px 0 0;border-bottom:1px solid var(--border)}
+  .tabs > :where(button[data-workbench-nav]){appearance:none;background:transparent;font:inherit;text-align:inherit;border:0;border-radius:0;margin:0}
   .tabs .tab{padding:10px 20px;font-size:14px;color:var(--text-muted);cursor:pointer;border-bottom:2px solid transparent;user-select:none}
   .tabs .tab:hover{color:var(--text)}
   .tabs .tab.active{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
@@ -689,7 +700,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <link rel="stylesheet" href="/token-anomaly.css?v=4">
 <link rel="stylesheet" href="/incident.css?v=2">
 </head>
-<body theme-mode="dark">
+<body theme-mode="dark" data-center="off" data-seedance="off">
 <script>if(document.documentElement.getAttribute('data-theme')==='light')document.body.removeAttribute('theme-mode')</script>
 <div class="monitor-shell">
   <aside class="monitor-sidebar" aria-label="Monitor 导航">
@@ -709,6 +720,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <div class="tab" data-tab="anomalies" title="异常监控"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/></svg></span><span class="monitor-nav-label">异常监控</span></div>
       <div class="tab" data-tab="sync" title="数据同步状态"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M20 7h-6V1"/><path d="M4 17h6v6"/><path d="M20 7a8 8 0 0 0-13.7-3.6L4 5.7M4 17a8 8 0 0 0 13.7 3.6l2.3-2.3"/></svg></span><span class="monitor-nav-label">数据同步状态</span></div>
       <div class="tab" data-tab="logchain" title="客户排障"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/><path d="M11 8v3"/><path d="M11 14h.01"/></svg></span><span class="monitor-nav-label">客户排障</span></div>
+      <!-- workbench-desktop -->
       <div class="tab" data-tab="alerts" title="问题预警"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></span><span class="monitor-nav-label">问题预警</span></div>
       <div class="tab" data-tab="customer-health" title="客户维护"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8z"/></svg></span><span class="monitor-nav-label">客户维护</span></div>
       <div class="tab" data-tab="group-governance" title="分组治理（测试）"><span class="monitor-nav-icon"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 7.2l3 8.2M16 7.2l-3 8.2M8 6h8"/></svg></span><span class="monitor-nav-label">分组治理</span></div>
@@ -747,6 +759,7 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <div class="tab" data-tab="model-statistics">模型统计</div>
       <div class="tab" data-tab="anomalies">异常监控</div>
       <div class="tab" data-tab="logchain">客户排障</div>
+      <!-- workbench-mobile -->
       <div class="tab" data-tab="alerts">问题预警</div>
       <!-- 顺序与侧栏一致（alerts 之后、group-governance 之前）。
            小屏会隐藏侧栏，这里漏一项就等于该页在移动端完全进不去。 -->
@@ -1557,10 +1570,10 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
       <table class="lc-table ch-table">
         <thead><tr>
           <th style="width:24%"><span class="lc-th">公司与消费规律</span><span class="lc-th-sub">近两周净消耗 · 点开看明细</span></th>
-          <th style="width:7%"><span class="lc-th">余额</span><span class="lc-th-sub">成员可用余额合计（平台美元）</span></th>
-          <th style="width:17%"><span class="lc-th" id="chRecordsHeading">今日日志记录</span><span class="lc-th-sub">正常 / 异常 / 错误记录</span></th>
+          <th style="width:190px"><span class="lc-th">余额</span><span class="lc-th-sub">成员可用余额合计（平台美元）</span></th>
+          <th style="width:15%"><span class="lc-th" id="chRecordsHeading">今日日志记录</span><span class="lc-th-sub">正常 / 异常 / 错误记录</span></th>
           <th style="width:11%"><span class="lc-th">记录稳定率</span><span class="lc-th-sub">日志条数口径 · 按责任方筛选</span></th>
-          <th style="width:14%"><span class="lc-th">主要模型</span><span class="lc-th-sub">最多模型 · 两个均超 40% 时都显示</span></th>
+          <th style="width:12%"><span class="lc-th">主要模型</span><span class="lc-th-sub">最多模型 · 两个均超 40% 时都显示</span></th>
           <th style="width:12%"><span class="lc-th" id="chSpendHeading">今日消耗</span><span class="lc-th-sub">已扣退款 · 取不到显示「—」</span></th>
           <th><span class="lc-th">疑似责任方</span><span class="lc-th-sub">渠道级推断 · 非逐条判定</span></th>
         </tr></thead>
@@ -1572,6 +1585,8 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
   </div>
 </div>
 
+<section class="tabpane wb" id="tab-seedance" hidden></section>
+<section class="tabpane wb" id="tab-alert-center" hidden></section>
 <div class="tabpane logchain-page" id="tab-alerts" hidden>
   <div class="lc-toolbar">
     <div>
@@ -1758,11 +1773,17 @@ fetch('/api/brand').then(function(r){return r.json()}).then(function(d){
 <script src="/channel-data-status.js?v=4"></script>
 <script src="/channel-pricing-observations.js?v=1"></script>
 <script src="/channel-management.js?v=23"></script>
-<script src="/logchain.js?v=22"></script>
+<link rel="stylesheet" href="/workbench.css?v=1">
+<link rel="stylesheet" href="/alert_center.css?v=1">
+<link rel="stylesheet" href="/seedance.css?v=1">
+<script src="/workbench.js?v=1"></script>
+<script src="/seedance.js?v=1"></script>
+<script src="/alert_center.js?v=1"></script>
+<script src="/logchain.js?v=23"></script>
 <script src="/usage-logs.js?v=12"></script>
 <script src="/customer-analysis.js?v=6"></script>
-<script src="/customer-health.js?v=7"></script>
-<script src="/alerts.js?v=4"></script>
+<script src="/customer-health.js?v=8"></script>
+<script src="/alerts.js?v=5"></script>
 <script src="/capacity.js?v=3"></script>
 <script src="/group-governance.js?v=1"></script>
 <script src="/finance.js?v=59"></script>
@@ -1840,7 +1861,7 @@ function renderBanner(s){
   const b=document.getElementById('banner'),m=document.getElementById('bannerMain');
   let cls,txt;
   // 主结论只由【错误】驱动(错误才需要立刻止损)。交付异常另起一段灰字追加,
-  // 不参与 bad/warn 三态配色——口径见 文档 09 §5.1「B 类不驱动 health」。
+  // 不参与 bad/warn 三态配色——口径见 文档 09 `5.1「B 类不驱动 health」。
   if(s.local_snapshot_only){cls='warn';txt='<span class="dot dot-y"></span> 本机快照预览，未开启实时采集；数据不会自动更新'}
   else if(s.view==='observed'&&!s.sampling_active){cls='bad';txt='<span class="dot dot-r"></span> 实时采样不可用或已停止；下方仅为已采集记录，不代表当前完整状态'}
   else if(s.view==='observed'){
@@ -2280,7 +2301,7 @@ async function loadMe(){
     if(res.status===401){location.href='/login';return}
     const d=await res.json();
     document.getElementById('userBox').innerHTML='👤 '+esc(d.name||'')+(d.is_root?' · 超级管理员':' · 管理员')+' · <a href="/logout" style="color:var(--accent)">退出</a>';
-    if(d.is_root)document.getElementById('alertLink').style.display='';
+    if(d.is_root&&document.body.dataset.center!=='on')document.getElementById('alertLink').style.display='';
     IS_ROOT=!!d.is_root;
     if(d.features&&d.features.finance_report===false)monitorFinanceReportDisabled();
     if(!IS_ROOT){
@@ -2310,9 +2331,15 @@ window.monitorNavigate=function(name,context){const q=new URLSearchParams();q.se
 window.monitorOpenEncoded=function(name,encoded){let context={};try{context=JSON.parse(decodeURIComponent(escape(atob(encoded))))}catch(e){}window.monitorNavigate(name,context)};
 let monitorLastTab=null; // 用于区分「换页」与「同页重查」，见下方滚动处理。
 function switchTab(name,preserveHash){
+  if(name==='alert-center'&&document.body.dataset.center!=='on')name='alerts';
   // 普通点击侧栏代表进入该页默认视图；必须先清掉旧跨页筛选，再执行页面激活。
   // 跨页按钮会先写入新 hash 并传 preserveHash=true，因此不会走这里。
-  if(!preserveHash)history.replaceState(null,'',location.pathname+location.search+'#tab='+name);
+  if(!preserveHash){
+    const prev=new URLSearchParams(location.hash.slice(1)).get('tab');
+    const feature=t=>t==='seedance'||t==='alert-center';
+    const op=prev!==name&&(feature(prev)||feature(name))?'pushState':'replaceState';
+    history[op](null,'',location.pathname+location.search+'#tab='+name);
+  }
   window.MonitorSite?.enter(name); // 必须在页面激活前确定站点，各页据此选择数据来源
   document.querySelectorAll('.tabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
   document.getElementById('tab-sync').hidden=(name!=='sync');
@@ -2328,7 +2355,9 @@ function switchTab(name,preserveHash){
   document.getElementById('tab-finance').hidden=(name!=='finance');
   document.getElementById('tab-logchain').hidden=(name!=='logchain');
   document.getElementById('tab-usage-logs').hidden=(name!=='usage-logs');
-document.getElementById('tab-alerts').hidden=(name!=='alerts');
+  if(document.getElementById('tab-seedance'))document.getElementById('tab-seedance').hidden=(name!=='seedance');
+  if(document.getElementById('tab-alert-center'))document.getElementById('tab-alert-center').hidden=(name!=='alert-center');
+  document.getElementById('tab-alerts').hidden=(name!=='alerts');
   document.getElementById('tab-customer-health').hidden=(name!=='customer-health');
   if(window.monitorShellSetTab)window.monitorShellSetTab(name);
   window.MonitorSite?.paint(name);
@@ -2350,6 +2379,7 @@ document.getElementById('tab-alerts').hidden=(name!=='alerts');
   else if(window.logChainDeactivate)window.logChainDeactivate();
   if(name==='customer-health'&&window.customerHealthActivate)window.customerHealthActivate();
   else if(window.customerHealthDeactivate)window.customerHealthDeactivate();
+window.monitorWorkbenchTab?.(name);
 if(name==='alerts'&&window.alertsActivate)window.alertsActivate();
 else if(window.alertsDeactivate)window.alertsDeactivate();
   if(name==='capacity'&&window.capacityActivate)window.capacityActivate();
@@ -4012,7 +4042,6 @@ setSeg();const _mePromise=loadMe();load();schedule();
 document.querySelectorAll('#longSeg a').forEach(a=>{a.href='javascript:void 0';a.classList.toggle('active',+a.dataset.d===longDays);a.addEventListener('click',e=>{e.preventDefault();longDays=+a.dataset.d;document.querySelectorAll('#longSeg a').forEach(x=>x.classList.toggle('active',x===a));loadLongTrend();});});
 loadLongTrend();
 // 默认落在「用户用量」;URL hash 带 tab(从报警设置返回/手动刷新)则恢复到该 tab。等 IS_ROOT 就位再渲染,模型/服务端数据后台预载
-_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|capacity|model-statistics|anomalies|usage|referral|stability|channels|finance|logchain|alerts|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED)&&!(tab==='referral'&&document.documentElement.dataset.referralEnabled!=='true');const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});
-</script>
+_mePromise.finally(()=>{const q=monitorHashParams(),tab=q.get('tab');const allowed=/^(sync|model|capacity|model-statistics|anomalies|usage|referral|stability|channels|finance|logchain|alerts|alert-center|seedance|group-governance|customer-health|usage-logs)$/.test(tab||'')&&!(tab==='finance'&&window.MONITOR_FINANCE_REPORT_DISABLED)&&!(tab==='referral'&&document.documentElement.dataset.referralEnabled!=='true');const target=allowed?tab:'usage';switchTab(target,true);window.dispatchEvent(new CustomEvent('monitor:navigate',{detail:{tab:target,context:window.monitorNavigationContext()}}))});</script>
 </body>
 </html>

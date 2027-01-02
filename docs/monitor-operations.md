@@ -2,7 +2,7 @@
 
 本文只涉及 `newapi-monitor` 容器及其独立数据卷。本次发布不修改、不构建、不部署 NewAPI 代码或镜像；Monitor 只兼容现有 NewAPI 接口和只读数据。NewAPI `logs` 复合索引若需增加，属于独立 DBA 变更，必须另行审批，不在 Monitor 容器启动或发布中自动执行。
 
-> 用户用量事实层在进入任何生产变更前，必须先使用隔离的本地 MySQL 合成/脱敏数据集完成容量、并发、一致性和故障注入验收。不得把 SSH 隧道、线上 DSN 或线上 NewAPI URL 用作“本机验收”数据源；当前阻断项见 [`test-reports/2026-08-14-usage-facts-local-director-acceptance.md`](test-reports/2026-08-14-usage-facts-local-director-acceptance.md)。
+> 用户用量事实层在进入任何生产变更前，必须先使用隔离的本地 MySQL 合成/脱敏数据集完成容量、并发、一致性和故障注入验收。不得把 SSH 隧道、线上 DSN 或线上 NewAPI URL 用作“本机验收”数据源；当前阻断项见 `test-reports/2026-08-14-usage-facts-local-director-acceptance.md`（原记录：`2026-08-14-usage-facts-local-director-acceptance.md`，已清理）。
 
 ## 数据边界
 
@@ -267,6 +267,18 @@ manifest 还记录编译期 `migration_plan`。同一 plan 后续重启会完整
 
 成套迁移快照默认独立保留 3 份，由 `MONITOR_STORE_MIGRATION_BACKUP_RETENTION` 控制（最大 30）；它与在线日备份的 7 份保留互不混用。升级前必须在容器内执行（宿主的 `/data`、`/backup` 不是这两个卷）：`docker exec nexusapi-monitor sh -c 'du -sh /data/nexus_monitor.db* /data/usage-facts.db* /backup'` 和 `docker exec nexusapi-monitor df -h /data /backup`。备份卷可用空间至少应大于 `1.2 × (main.db + main WAL + facts.db + facts WAL)`，否则不要启动候选镜像，实际写满时闸门也会 fail-closed。
 
+### 大表改造不得占用启动时间
+
+网页要等启动迁移全部完成才开始监听。对几 GB 的表新建索引、重算计数都要整表读一遍，线上磁盘上每一遍可能超过一分钟，足以让上线超时并退回。在 SQLite 迁到 PostgreSQL 之前，每个版本都按下面的规则处理：
+
+1. 启动阶段只做加列、建空表这类与数据量无关的改动。需要整表读取的改造放到启动之后，做法参照 `monitor/token_meter_upgrade.go`：先开放网页，只暂停依赖该表的功能，逐步提交，重启后从已完成的步骤继续，失败后自动重试。
+2. `TestStartupNeverReadsLargeTables` 用线上版本的结构执行一次真实升级，检查启动期间的每条 SQL。发现对大表新建索引或整表扫描就失败，CI 不通过。例外必须写明线上规模的实测耗时。
+3. 每次正式上线后，从该版本标签运行 `TestWriteReleaseSchema` 更新 `monitor/testdata/release_schema.sql`。线上新增超过 10 万行的表时，同步加入 `startupLargeTables`。
+4. 上线前在测试机用不少于线上行数的模拟数据做一次冷缓存升级，记录网页可用时间和后台改造时间，以此估算停机。
+5. 不在同一版删除上一版启动时会重建的索引，否则退回旧版时又要整表扫描。等上一版不再作为退回目标后再删除。
+
+后台升级期间，Token 采集、Token 页面和成套备份暂停，其余功能照常；日志逐步输出“Token 计量库升级步骤完成”，最后输出“Token 计量库升级完成”。
+
 ### 运行期在线备份
 
 默认启用在线备份：启动 5 分钟后检查，按间隔或指定的 UTC 时刻执行。只在主库和用量库顺序执行 `VACUUM INTO` 时同时持有成员变更和 facts 同步锁；两份快照生成后立即释放，独立 Token 计量库快照、文件校验和发布不占这两把锁。整套任务仍串行。每个成员在发布前计算 SHA-256 并执行完整 `quick_check`；主库与用量库还要交叉核对成员 revision 和发布签名，最后原子发布 `backup-set-<UTC纳秒>.json`。
@@ -487,6 +499,19 @@ published revision/fingerprint/generation 和 Portal 聚合；日志必须证明
 支持的镜像带标签 `newapi-monitor.snapshot-offload=1`。版本稳定、快照在短期备份机和 S3 都已核验后，`deploy/monitor_backup_bundle.py` 会删除快照里的两个数据库文件，只留 `manifest.json`、`READY` 和 `OFFLOADED` 记录；这类镜像重启时核对记录和线上两库，不再需要快照文件。没有记录而文件缺失，仍然拒绝启动。
 
 不带该标签的旧镜像必须先有快照文件才能启动。退回旧镜像前二选一：由发布脚本写入 `force_fresh_snapshot` 标记，重新生成快照；或用 `monitor_backup_bundle.py fetch` 取回，把 `snapshot__monitor.db`、`snapshot__usage-facts.db` 放回快照目录并改名为 `monitor.db`、`usage-facts.db`（属主、权限同目录内其他文件），再删除 `OFFLOADED`。
+
+### 上线前的空间检查与自动清理
+
+每次上线前在 Monitor 主机运行 `monitor_release_space.py check --config FILE`，退出码不为 0 就不上线。它要求三件事：本机放得下这次上线备份和下一次每日备份（合计不超过 70%）；短期备份机放得下接下来的备份；上一版的上线备份已送到短期备份机和 S3。紧急修复经负责人同意后可加 `--urgent`，只免去最后一条，空间要求不变。
+
+- 每日备份时间之前留下的成套备份（例如上线后补做的那套），由每日外传任务先送出并清理，避免当天的备份因空间不足被拒绝。
+- 上线备份因给每日备份让路而没有送出时，不清除已有的失败状态；让路累计超过 9 小时按失败处理。
+- 上线失败留下的迁移前快照不属于任何发布目录，不会单独外传。之后的版本稳定、且其上线备份已送到两处后，自动删除。
+- 短期备份机剩余空间不够接收下一套备份时，写入 `receiver.low`，由主机巡检提醒。接收程序须先于外传程序更新；接收程序较旧时只记录“空间未知”，不影响外传。
+- `monitor_release_space.py images --releases DIR` 只列出可以清理的旧镜像，不删除。保留正在使用的镜像和上一版。
+- `monitor_release_go.sh` 在预检前和切换前各运行一次上述检查，不通过就停止，不会停掉正在运行的服务。
+- 主机巡检脚本是 `deploy/nexus-hostcheck`。本机的容器名和网址写在 `/etc/nexus-ops/hostcheck.conf`，格式见 `nexus-hostcheck.conf.example`，真实内容不进仓库；先装配置，再换脚本。
+- S3 备份由桶的生命周期规则过期：每日 35 天、每月 730 天、上线备份 90 天。不在主机上运行 S3 删除任务。
 
 ### 迁移前快照回滚
 
