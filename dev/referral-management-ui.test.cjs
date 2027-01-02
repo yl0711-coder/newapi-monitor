@@ -82,6 +82,17 @@ async function fixture({list=listOf(base),accountsReply,detail=detailOf(base),ac
  f=await fixture({list:listOf(base,{automatic:{enabled:false,checked_at:'0',problem:''}})});assert.match(f.text('partner-automatic'),/未启动/);
  f=await fixture({list:listOf(base,{automatic:{enabled:true,checked_at:'1798100000',problem:'RECON_UNAVAILABLE'}})});assert.match(f.text('partner-automatic'),/连不上对账程序/);
 
+ // Every visit reads the amounts again and says when they were calculated.
+ let latest=listOf(running),broken=false;f=await fixture({list:()=>{if(broken)throw Error('offline');return latest;}});
+ const reads=()=>f.calls.filter(c=>c.url.includes('/agencies?')).length,first=f.text('partner-automatic');assert.match(first,/^未定稿金额更新于 .+ · 自动收益：上次检查 .+正常$/);
+ f.window.MonitorAgency.deactivate();latest=listOf({...running,recorded_at:'1798288144',estimate_fen:'6000'});let n=reads(),visit=f.window.MonitorAgency.activate();
+ assert.equal(f.text('partner-automatic'),'正在读取最新金额…');await visit;await flush();assert.equal(reads(),n+1);assert.match(f.text('partner-rows'),/¥60\.00/);assert.notEqual(f.text('partner-automatic'),first);
+ n=reads();f.window.MonitorAgency.mount();await flush();assert.equal(reads(),n,'the customer page reuses what is loaded');
+ broken=true;await f.window.MonitorAgency.activate();await flush();assert.equal(f.text('partner-automatic'),'');assert.doesNotMatch(f.text('partner-rows'),/¥/);assert.equal(f.el('partner-message').hidden,false);
+ broken=false;await f.window.MonitorAgency.activate();await flush();assert.match(f.text('partner-rows'),/¥60\.00/);assert.equal(f.el('partner-message').hidden,true);
+ const two=listOf({...running,recorded_at:'1798288144'});two.agencies.push({...two.agencies[0],id:'d'.repeat(32),earnings:{...running,recorded_at:'1798284544'}});f=await fixture({list:two});assert.equal(f.text('partner-automatic'),first,'the oldest amount counts');
+ f=await fixture();assert.match(f.text('partner-automatic'),/^金额已定稿 · /);f=await fixture({list:listOf(open)});assert.match(f.text('partner-automatic'),/^自动收益/);
+
  // Quarter, year and running totals add the months as each one shows them.
  const row=(month,v={})=>({...base,month,pending:0,cost_micro:'100000000',profit_micro:'400000000',estimate_fen:'10000',...v}),not=(month,state)=>row(month,{state,version:'0',revenue_micro:null,cost_micro:null,profit_micro:null,estimate_fen:'',customers:0});
  const history={currency:'CNY',months:['2027-01','2026-12','2026-11','2026-10'],agencies:{[agency]:[row('2027-01',{state:'provisional',version:'0',estimate_fen:'333'}),row('2026-12',{estimate_fen:'777'}),not('2026-11','not_generated'),row('2026-10',{state:'paused',estimate_fen:'1'})]}};

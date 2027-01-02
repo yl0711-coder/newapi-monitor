@@ -1,0 +1,168 @@
+#!/bin/bash
+# nexus-hostcheck: host-level health check for Ubuntu-Monitor.
+# Runs every 5 minutes from nexus-hostcheck.timer. Read-only: it never changes
+# containers or data. Results go to the journal (journalctl -t nexus-hostcheck).
+# If /etc/nexus-ops/feishu.webhook exists (mode 600), problems are pushed to that
+# Feishu bot: once when a check starts failing, at most hourly while it keeps
+# failing, and once when it recovers. Optional /etc/nexus-ops/feishu.secret
+# enables Feishu signature verification.
+# /etc/nexus-ops/hostcheck.conf names the containers and public addresses of this
+# host (see nexus-hostcheck.conf.example); they do not belong in the repository.
+set -u
+export LC_ALL=C
+
+STATE_DIR=${HOSTCHECK_STATE_DIR:-/var/lib/nexus-ops}
+STATE="$STATE_DIR/hostcheck.state"
+CONF=${HOSTCHECK_CONF_DIR:-/etc/nexus-ops}
+REMIND_SECONDS=3600
+
+DISK_WARN=70
+DISK_CRIT=85
+MEM_AVAIL_MIN_PCT=10
+# follow the volume the running Monitor really uses
+BACKUP_DIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/backup"}}{{.Source}}{{end}}{{end}}' nexusapi-monitor 2>/dev/null)
+BACKUP_DIR=${BACKUP_DIR:-/nonexistent}
+BACKUP_MAX_AGE_HOURS=26
+CERT_MIN_DAYS=14
+EXPECTED_CONTAINERS=""
+ENDPOINTS=""
+[ -r "$CONF/hostcheck.conf" ] && . "$CONF/hostcheck.conf"
+
+mkdir -p "$STATE_DIR"
+problems=()
+add() { problems+=("$1"); }
+if [ -z "$EXPECTED_CONTAINERS" ] || [ -z "$ENDPOINTS" ]; then add "config|巡检配置缺失，容器和网址没有检查 ($CONF/hostcheck.conf)"; fi
+
+# 1. disk
+used=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+if [ "$used" -ge "$DISK_CRIT" ]; then add "disk.root|紧急: 根分区已用 ${used}%"
+elif [ "$used" -ge "$DISK_WARN" ]; then add "disk.root|注意: 根分区已用 ${used}%"; fi
+
+# 2. memory
+avail_pct=$(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "%d", a*100/t}' /proc/meminfo)
+[ "$avail_pct" -lt "$MEM_AVAIL_MIN_PCT" ] && add "mem|可用内存只剩 ${avail_pct}%"
+
+# 3. containers: running, not unhealthy, not restarting
+for c in $EXPECTED_CONTAINERS; do
+  s=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}}' "$c" 2>/dev/null)
+  if [ -z "$s" ]; then add "ctr.$c|容器 $c 不存在"; continue; fi
+  set -- $s
+  [ "$1" != "running" ] && add "ctr.$c|容器 $c 状态 $1"
+  [ "$2" = "unhealthy" ] && add "ctr.$c.health|容器 $c 健康检查失败"
+  prev=$(grep -s "^restart.$c=" "$STATE.restarts" | cut -d= -f2)
+  if [ -n "$prev" ] && [ "$3" -gt "$prev" ]; then add "ctr.$c.restart|容器 $c 发生重启 (累计 $3 次)"; fi
+  grep -sv "^restart.$c=" "$STATE.restarts" > "$STATE.restarts.tmp"; echo "restart.$c=$3" >> "$STATE.restarts.tmp"; mv "$STATE.restarts.tmp" "$STATE.restarts"
+done
+
+# 4. monitor daily backup freshness
+newest=$(ls -t "$BACKUP_DIR"/backup-set-*.json 2>/dev/null | head -1)
+# The delivery job removes the local set once Ubuntu-Test and S3 both verified it;
+# checks 4b and 4c then cover freshness. No local set is a problem only without both.
+if [ -z "$newest" ]; then
+  if [ ! -f "$STATE_DIR/offsite.ok" ] || [ ! -f "$STATE_DIR/shortterm.ok" ]; then add "backup.monitor|找不到 monitor 每日备份"; fi
+else
+  age_h=$(( ( $(date +%s) - $(stat -c %Y "$newest") ) / 3600 ))
+  [ "$age_h" -ge "$BACKUP_MAX_AGE_HOURS" ] && add "backup.monitor|monitor 最新备份已是 ${age_h} 小时前"
+fi
+
+# 4b. off-host (S3) backup freshness, written by nexus-offsite-backup
+if [ ! -f "$STATE_DIR/offsite.ok" ]; then add "backup.offsite|S3 异地备份从未成功过"
+else
+  off_h=$(( ( $(date +%s) - $(stat -c %Y "$STATE_DIR/offsite.ok") ) / 3600 ))
+  [ "$off_h" -ge "$BACKUP_MAX_AGE_HOURS" ] && add "backup.offsite|S3 异地备份最近一次成功是 ${off_h} 小时前"
+fi
+if [ -f "$STATE_DIR/offsite.failed" ] && [ "$STATE_DIR/offsite.failed" -nt "$STATE_DIR/offsite.ok" ]; then
+  add "backup.offsite.failed|S3 异地备份最近一次运行失败 (journalctl -t nexus-offsite-backup)"
+fi
+
+# 4c. short-term copy on Ubuntu-Test, written by the same nexus-offsite-backup job
+if [ ! -f "$STATE_DIR/shortterm.ok" ]; then add "backup.shortterm|Ubuntu-Test 短期备份从未成功过"
+else
+  st_h=$(( ( $(date +%s) - $(stat -c %Y "$STATE_DIR/shortterm.ok") ) / 3600 ))
+  [ "$st_h" -ge "$BACKUP_MAX_AGE_HOURS" ] && add "backup.shortterm|Ubuntu-Test 短期备份最近一次成功是 ${st_h} 小时前"
+fi
+if [ -f "$STATE_DIR/shortterm.failed" ] && [ "$STATE_DIR/shortterm.failed" -nt "$STATE_DIR/shortterm.ok" ]; then
+  add "backup.shortterm.failed|Ubuntu-Test 短期备份最近一次运行失败 (journalctl -t nexus-offsite-backup)"
+fi
+
+# 4d. finished release backups moved to Ubuntu-Test and S3 by nexus-release-backup
+if [ -f "$STATE_DIR/release.failed" ]; then
+  if [ ! -f "$STATE_DIR/release.ok" ] || [ "$STATE_DIR/release.failed" -nt "$STATE_DIR/release.ok" ]; then
+    add "backup.release.failed|上线备份外传最近一次运行失败，本机备份未删除 (journalctl -t nexus-release-backup)"
+  fi
+fi
+if [ -f "$STATE_DIR/release.ok" ]; then
+  rel_h=$(( ( $(date +%s) - $(stat -c %Y "$STATE_DIR/release.ok") ) / 3600 ))
+  [ "$rel_h" -ge "$BACKUP_MAX_AGE_HOURS" ] && add "backup.release|上线备份外传任务已 ${rel_h} 小时没有成功运行"
+fi
+
+# 4e. room on Ubuntu-Test for the next backups, noted hourly by nexus-release-backup
+if [ -f "$STATE_DIR/receiver.low" ]; then
+  gb=$(jq -r '"还能接收 \(.room/1e9*10|floor/10) GB，接下来的备份约需 \(.need/1e9*10|floor/10) GB"' "$STATE_DIR/receiver.low" 2>/dev/null)
+  add "backup.receiver.space|Ubuntu-Test 空间不足，下次备份可能被拒收：${gb:-请检查磁盘}"
+fi
+
+# 5. public endpoints and certificates
+while IFS='|' read -r url codes; do
+  [ -z "$url" ] && continue
+  code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$url")
+  case ",$codes," in *",$code,"*) ;; *) add "http.$url|$url 返回 $code (期望 $codes)";; esac
+  host=${url#https://}; host=${host%%/*}
+  end=$(echo | timeout 10 openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+  if [ -n "$end" ]; then
+    days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+    [ "$days" -lt "$CERT_MIN_DAYS" ] && add "cert.$host|$host 证书 ${days} 天后到期"
+  fi
+done <<< "$ENDPOINTS"
+
+# 5b. compose layering of the monitor container (keep it consolidated)
+layers=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' nexusapi-monitor 2>/dev/null | tr ',' '\n' | grep -c . || true)
+[ "${layers:-0}" -gt 5 ] && add "compose.layers|monitor 运行配置叠加了 ${layers} 层 compose 文件，请按 /opt/nexus-tools/compose/README.md 整合"
+
+# 6. pending reboot for security updates (informational, reminded daily)
+[ -f /var/run/reboot-required ] && add "reboot|系统有安全更新等待重启"
+
+# ---- hand the result to Monitor, which mails backup problems (storage_alert.go) ----
+# Written next to Monitor's backups, whole or not at all, readable by its owner only.
+if [ -d "$BACKUP_DIR" ]; then
+  report="$BACKUP_DIR/.host-check.json"
+  if ( umask 077; for p in ${problems[@]+"${problems[@]}"}; do printf '%s\n' "$p"; done \
+       | jq -Rn --argjson at "$(date +%s)" '{at:$at,problems:[inputs|{key:(split("|")[0]),text:(split("|")[1:]|join("|"))}]}' > "$report.new" ) \
+     && chown --reference="$BACKUP_DIR" "$report.new" && mv -f "$report.new" "$report"; then :
+  else rm -f "$report.new"; logger -t nexus-hostcheck "could not write the report for Monitor"; fi
+fi
+
+# ---- state transitions and notification ----
+now=$(date +%s)
+touch "$STATE"
+declare -A last
+while IFS='=' read -r k v; do [ -n "$k" ] && last[$k]=$v; done < "$STATE"
+declare -A cur
+msgs=()
+for p in "${problems[@]}"; do
+  key=${p%%|*}; text=${p#*|}; cur[$key]=1
+  interval=$REMIND_SECONDS; [ "$key" = "reboot" ] && interval=86400
+  if [ -z "${last[$key]:-}" ] || [ $(( now - ${last[$key]} )) -ge $interval ]; then
+    msgs+=("[异常] $text"); last[$key]=$now
+  fi
+  logger -t nexus-hostcheck "PROBLEM $key: $text"
+done
+for key in "${!last[@]}"; do
+  if [ -z "${cur[$key]:-}" ]; then msgs+=("[恢复] $key"); unset "last[$key]"; logger -t nexus-hostcheck "RECOVERED $key"; fi
+done
+: > "$STATE.tmp"; for key in "${!last[@]}"; do echo "$key=${last[$key]}" >> "$STATE.tmp"; done; mv "$STATE.tmp" "$STATE"
+[ ${#problems[@]} -eq 0 ] && logger -t nexus-hostcheck "OK disk=${used}% mem_avail=${avail_pct}%"
+
+if [ ${#msgs[@]} -gt 0 ] && [ -s "$CONF/feishu.webhook" ]; then
+  text="Ubuntu-Monitor 巡检 $(date -u -d @$now '+%F %H:%M') UTC"
+  for m in "${msgs[@]}"; do text="$text"$'\n'"$m"; done
+  if [ -s "$CONF/feishu.secret" ]; then
+    sign=$(printf '' | openssl dgst -sha256 -hmac "${now}"$'\n'"$(cat "$CONF/feishu.secret")" -binary | base64)
+    body=$(jq -n --arg t "$text" --arg ts "$now" --arg s "$sign" '{timestamp:$ts,sign:$s,msg_type:"text",content:{text:$t}}')
+  else
+    body=$(jq -n --arg t "$text" '{msg_type:"text",content:{text:$t}}')
+  fi
+  curl -s -m 10 -H 'Content-Type: application/json' -d "$body" "$(cat "$CONF/feishu.webhook")" >/dev/null \
+    || logger -t nexus-hostcheck "feishu push failed"
+fi
+exit 0

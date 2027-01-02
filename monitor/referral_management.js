@@ -88,6 +88,12 @@
     catch{if(body)uncertain=true;throw Error(body?'保存结果暂无法确认，请勿重复提交。操作号：'+key:'读取失败，请稍后刷新');}
     if(!response.ok){if(body&&value.code==='RECONCILE')uncertain=true;const error=Error((response.status===401?'登录已过期，请重新登录':value.code==='AUTH_REQUIRED'||!body&&value.code==='DENIED'?'当前账号没有开通代理商管理。如果之前可以使用，请点右上角“退出登录”后重新登录':value.code==='STALE'?'内容刚被更新过，请关闭窗口、刷新后再改':value.error||'操作失败')+(uncertain?'；操作号：'+key:''));error.status=response.status;if(response.status===401&&!body)location.href='/login';throw error;}return value;
   };
+  // When the amounts on screen were calculated. A failed check leaves older
+  // amounts in place, so this is not the time of the last check.
+  function amountTime(){
+    const rows=(cache.view?cache.agencies.flatMap(a=>periodFigures(a.id).counted):cache.agencies.map(a=>a.earnings).filter(hasEarnings)),open=rows.filter(v=>v.state==='provisional'&&Number(v.recorded_at)>0);
+    return open.length?'未定稿金额更新于 '+stamp(Math.min(...open.map(v=>Number(v.recorded_at)))):rows.length&&rows.every(v=>v.state!=='provisional')?'金额已定稿':'';
+  }
   function draw(){
     if(!active||!cache)return;
     const q=el('partner-search').value.trim().toLocaleLowerCase(),items=cache.agencies.filter(a=>(a.name+' '+a.logins).toLocaleLowerCase().includes(q));
@@ -107,7 +113,7 @@
     el('partner-share-note').textContent=(share.some(v=>v.state==='provisional')?'未定稿，金额会变化':'全部代理商')+(waiting?' · '+waiting+' 家待确认未计入':'')+(undecided?' · '+undecided+' 位代理商分配规则待定，未计入':'');
     el('partner-income-period').textContent=cache.month+' · 人民币';
     }
-    const auto=cache.automatic;el('partner-automatic').textContent=!auto?'':!auto.enabled?'自动收益未启动：请检查代理商模块的对账和客户目录配置':auto.checked_at==='0'?'自动收益：等待首次检查对账数据':'自动收益：上次检查 '+stamp(auto.checked_at)+(auto.problem?' · '+(automaticText[auto.problem]||automaticText.RETRYING):' · 正常');
+    const auto=cache.automatic,at=amountTime();el('partner-automatic').textContent=(at&&auto?at+' · ':at)+(!auto?'':!auto.enabled?'自动收益未启动：请检查代理商模块的对账和客户目录配置':auto.checked_at==='0'?'自动收益：等待首次检查对账数据':'自动收益：上次检查 '+stamp(auto.checked_at)+(auto.problem?' · '+(automaticText[auto.problem]||automaticText.RETRYING):' · 正常'));
     el('partner-list-count').textContent=' · '+items.length+' 位';
     const tbody=el('partner-rows');tbody.replaceChildren();
     for(const a of items){const tr=node('tr'),name=node('td'),identity=node('div'),avatar=node('span',[...a.name][0]||'代');identity.className='partner-name-cell';avatar.className='partner-avatar';identity.append(avatar,node('b',a.name));if(!a.enabled){const tag=node('span','已停用');tag.className='partner-state-tag';identity.append(tag);tr.className='partner-stopped';}name.append(identity);tr.append(name,node('td',a.logins||(cache.can_grant?'未开通':'—')));
@@ -132,6 +138,7 @@
     if(!force&&cache?.key===key)return cache;
     if(!force&&loading?.key===key)return loading.promise;
     const n=++sequence;
+    if(cache)el('partner-automatic').textContent='正在读取最新金额…';
     const promise=(async()=>{try{
       const [value,history]=await Promise.all([request('/agencies?month='+selected),unit()==='month'?null:request('/months')]);
       if(!active||n!==sequence||key!==viewKey())return null;
@@ -141,7 +148,7 @@
       cache=value;message();draw();mountPickers();
       if(detail){const current=value.agencies.find(a=>a.id===detail.id);if(current)showDetail(current);else closeDetail();}
       return value;
-    }catch(e){if(active&&n===sequence){cache=null;el('partner-total').textContent='—';el('partner-customers').textContent='—';el('partner-income').textContent='—';el('partner-share').textContent='—';el('partner-rows').replaceChildren();message(e.message);closeDetail();closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){if([401,403,404].includes(e.status)){host.replaceChildren(node('span','—'));}else{for(const input of host.querySelectorAll('input,button'))input.disabled=true;const note=host.querySelector('.partner-picker-status');if(note)note.textContent='本次读取失败，已显示的关联未被清空；暂不允许保存';}}}return null;}
+    }catch(e){if(active&&n===sequence){cache=null;el('partner-automatic').textContent='';el('partner-total').textContent='—';el('partner-customers').textContent='—';el('partner-income').textContent='—';el('partner-share').textContent='—';el('partner-rows').replaceChildren();message(e.message);closeDetail();closePopup();for(const host of document.querySelectorAll('[data-partner-group]')){if([401,403,404].includes(e.status)){host.replaceChildren(node('span','—'));}else{for(const input of host.querySelectorAll('input,button'))input.disabled=true;const note=host.querySelector('.partner-picker-status');if(note)note.textContent='本次读取失败，已显示的关联未被清空；暂不允许保存';}}}return null;}
     finally{if(loading?.generation===n)loading=null;}})();
     loading={key,promise,generation:n};return promise;
   }
@@ -350,7 +357,7 @@
     if(e.key==='Tab'){const list=[...modal.querySelectorAll('button,input,select')].filter(n=>!n.disabled&&!n.hidden);if(!list.length)return;const first=list[0],last=list[list.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
   window.addEventListener('resize',positionPopup);window.addEventListener('scroll',e=>{if(popup&&!popup.menu.contains(e.target))positionPopup();},true);
-  window.MonitorAgency={activate:()=>load(),deactivate:()=>{closePopup();closeDetail();if(!saving)closeEditor();},groupCell:id=>'<div data-partner-group="'+String(id)+'"></div>',mount:()=>{if(!enabled())return;if(cache)mountPickers();else void load();},refresh:()=>load(true)};
+  window.MonitorAgency={activate:()=>load(true),deactivate:()=>{closePopup();closeDetail();if(!saving)closeEditor();},groupCell:id=>'<div data-partner-group="'+String(id)+'"></div>',mount:()=>{if(!enabled())return;if(cache)mountPickers();else void load();},refresh:()=>load(true)};
   window.addEventListener('pagehide',()=>{active=false;sequence++;cache=null;groupDrafts.clear();closePopup();el('partner-rows').replaceChildren();el('partner-detail-rows').replaceChildren();form.reset();el('partner-editor').hidden=true;el('partner-detail').hidden=true;clearSecret();});
   window.addEventListener('pageshow',e=>{if(e.persisted)window.location.reload();});
 })();

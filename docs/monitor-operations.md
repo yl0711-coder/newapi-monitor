@@ -509,6 +509,9 @@ published revision/fingerprint/generation 和 Portal 聚合；日志必须证明
 - 上线失败留下的迁移前快照不属于任何发布目录，不会单独外传。之后的版本稳定、且其上线备份已送到两处后，自动删除。
 - 短期备份机剩余空间不够接收下一套备份时，写入 `receiver.low`，由主机巡检提醒。接收程序须先于外传程序更新；接收程序较旧时只记录“空间未知”，不影响外传。
 - `monitor_release_space.py images --releases DIR` 只列出可以清理的旧镜像，不删除。保留正在使用的镜像和上一版。
+- `monitor_release_go.sh` 在预检前和切换前各运行一次上述检查，不通过就停止，不会停掉正在运行的服务。
+- 主机巡检脚本是 `deploy/nexus-hostcheck`。本机的容器名和网址写在 `/etc/nexus-ops/hostcheck.conf`，格式见 `nexus-hostcheck.conf.example`，真实内容不进仓库；先装配置，再换脚本。
+- S3 备份由桶的生命周期规则过期：每日 35 天、每月 730 天、上线备份 90 天。不在主机上运行 S3 删除任务。
 
 ### 迁移前快照回滚
 

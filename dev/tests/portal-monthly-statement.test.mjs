@@ -339,3 +339,15 @@ test('bills for other periods say 期初/期末/本期, monthly wording is uncha
  for(const text of ['月度消费账单','月初余额（元）','月末余额（元）','本月收支汇总'])assert.ok(month.includes(text),text);
  assert.doesNotMatch(month,/期初|期末|本期/);
 });
+
+test('subscription bill: a price not agreed yet shows 待确认, never an amount or 试用',()=>{
+ const order={id:21,user_id:1,name:'模型调用服务月卡',quantity:1,price_cents:0,start:1,end:2,active:true};
+ const render=orders=>{const ctx=context({d:structuredClone(sample),sub:{version:1,orders,users:[]}});return vm.runInContext('renderMonthlySubscription(sub,d)',ctx);};
+ const out=render([{...order,pending:true}]);
+ assert.match(out,/<td class="center">待确认<\/td>/);
+ assert.match(out,/金额待确认的项目未计入合计/);
+ assert.doesNotMatch(out,/试用|0\.00/);
+ const priced=render([{...order,price_cents:1000000}]);
+ assert.doesNotMatch(priced,/待确认/);
+ assert.match(priced,/class="money"/);
+});

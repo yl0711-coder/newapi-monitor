@@ -158,7 +158,7 @@
 | `MONITOR_PORTAL_MONTHLY_GENERATION_ENABLED` | 后台生成，默认 `false`；依赖 Usage 监听及页面开关 |
 | `MONITOR_PORTAL_MONTHLY_GENERATION_MODE` | 默认 `draft`，只准备草稿；本轮连续月份保存显式选 `automatic-series`，兼容原有 `automatic` 单月模式；`simple` 为简化生成（见下节），其余生成变量在该模式下被忽略 |
 | `MONITOR_PORTAL_SUBSCRIPTION_PLANS` | 仅 `simple` 模式：NewAPI 订阅套餐的对外名称和售价，JSON，键为套餐 ID，例如 `{"2":{"name":"GPT模型调用服务月卡","price":"10000.00"}}`。某月开通了未配置的套餐时，该月账单转人工复核 |
-| `MONITOR_PORTAL_SUBSCRIPTION_OVERRIDES` | 仅 `simple` 模式：按订阅记录 ID 覆盖，例如试用 `{"16":{"trial":true}}`（金额记 0，名称后加“（试用）”），也可单独覆盖 `name`/`price` |
+| `MONITOR_PORTAL_SUBSCRIPTION_OVERRIDES` | 仅 `simple` 模式：按订阅记录 ID 覆盖，例如试用 `{"16":{"trial":true}}`（金额记 0，名称后加“（试用）”），也可单独覆盖 `name`/`price`。已开始使用但售价未定时用 `{"21":{"name":"模型调用服务月卡","pending":true}}`：金额显示“待确认”、不计入合计，不能与 `price`/`trial` 同时设置。定价后只影响以后生成的账单，已生成的账单不变。不支持 `pending` 的旧版本读到它会报配置错误，退回旧版本前须先去掉 |
 | `MONITOR_PORTAL_MONTHLY_GENERATION_DISPLAY_SERIES_INDEX` | `automatic-series` 模式必填；私有资料根内的固定起点范围索引文件名，其他模式不得配置 |
 | `MONITOR_PORTAL_MONTHLY_GENERATION_TARGETS` | 明确的 `组织ID:YYYY-MM` 白名单，逗号分隔，最多 32 项；不是 NewAPI 用户 ID |
 | `MONITOR_PORTAL_MONTHLY_GENERATION_SCOPE_SOURCE` | `automatic` 模式必须设置的规范来源标识，与留存计划一致 |

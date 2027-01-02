@@ -539,6 +539,13 @@ func simpleTokenSheet(p monthlyStatement, ix simpleSubIndex) string {
 	return t.xml(widths, true, false)
 }
 
+// A subscription in use whose price is not agreed yet (simplePlan.Pending).
+// The customer page (portal.html) uses the same words.
+const (
+	simplePendingAmount = "待确认"
+	simplePendingNote   = "金额待确认的项目未计入合计"
+)
+
 // simpleSubscriptionSheet follows the subscription statement sent to
 // subscription customers: the subscriptions opened in this month.
 func simpleSubscriptionSheet(p monthlyStatement, sub *simpleSubscriptionBill) string {
@@ -568,6 +575,7 @@ func simpleSubscriptionSheet(p monthlyStatement, sub *simpleSubscriptionBill) st
 	t.row(32, hdr...)
 	first := t.n + 1
 	var qty, total int64
+	pending := 0
 	for _, o := range sub.Orders {
 		status := "已到期"
 		if o.Active {
@@ -577,21 +585,37 @@ func simpleSubscriptionSheet(p monthlyStatement, sub *simpleSubscriptionBill) st
 		if o.Trial {
 			name += "（试用）"
 		}
+		amount := tplCell{col: 'D', style: tplMoney, num: tplMoneyNum(o.PriceCents)}
+		if o.Pending {
+			amount = tplCell{col: 'D', style: tplText, text: simplePendingAmount}
+			pending++
+		}
 		t.row(38, tplCell{col: 'A', style: tplText, text: fmt.Sprintf("SUB-%d-%06d", o.UserID, o.ID)}, tplCell{col: 'B', style: tplLabel, text: name},
-			tplCell{col: 'C', style: tplText, num: strconv.FormatInt(o.Quantity, 10)}, tplCell{col: 'D', style: tplMoney, num: tplMoneyNum(o.PriceCents)},
+			tplCell{col: 'C', style: tplText, num: strconv.FormatInt(o.Quantity, 10)}, amount,
 			tplCell{col: 'E', style: tplTime, text: time.Unix(o.Start, 0).In(usageCST).Format("2006-01-02 15:04:05")},
 			tplCell{col: 'F', style: tplTime, text: time.Unix(o.End, 0).In(usageCST).Format("2006-01-02 15:04:05")}, tplCell{col: 'G', style: tplText, text: status})
 		qty += o.Quantity
 		total += o.PriceCents
 	}
 	lastRow := t.n
+	// A total of 0.00 would read as free when no price is agreed yet.
+	sum := tplCell{col: 'D', style: tplTotalMoney, num: tplMoneyNum(total), formula: fmt.Sprintf("ROUND(SUM(D%d:D%d),2)", first, lastRow)}
+	words := "人民币" + simpleChineseAmount(total)
+	if pending > 0 && pending == len(sub.Orders) {
+		sum, words = tplCell{col: 'D', style: tplHeader, text: simplePendingAmount}, simplePendingAmount
+	}
+	// tplHeader: the look of a total row without the ¥ number format.
 	t.row(35, tplCell{col: 'A', style: tplSection, text: "合计"}, tplCell{col: 'B', style: tplTotalBlank},
-		tplCell{col: 'C', style: tplTotalMoney, num: strconv.FormatInt(qty, 10), formula: fmt.Sprintf("SUM(C%d:C%d)", first, lastRow)},
-		tplCell{col: 'D', style: tplTotalMoney, num: tplMoneyNum(total), formula: fmt.Sprintf("ROUND(SUM(D%d:D%d),2)", first, lastRow)},
+		tplCell{col: 'C', style: tplHeader, num: strconv.FormatInt(qty, 10), formula: fmt.Sprintf("SUM(C%d:C%d)", first, lastRow)},
+		sum,
 		tplCell{col: 'E', style: tplTotalBlank}, tplCell{col: 'F', style: tplTotalBlank}, tplCell{col: 'G', style: tplTotalBlank})
 	t.merge('A', 'B')
-	t.row(32, span('A', 'G', tplSubtitle, tplCell{text: "合计金额大写：人民币" + simpleChineseAmount(total)})...)
+	t.row(32, span('A', 'G', tplSubtitle, tplCell{text: "合计金额大写：" + words})...)
 	t.merge('A', 'G')
+	if pending > 0 {
+		t.row(32, span('A', 'G', tplInfo2, tplCell{text: simplePendingNote})...)
+		t.merge('A', 'G')
+	}
 	return t.xml([]float64{20, 26, 12, 16, 21, 21, 12}, false, true)
 }
 

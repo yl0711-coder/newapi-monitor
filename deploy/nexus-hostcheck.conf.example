@@ -1,0 +1,5 @@
+# Install as /etc/nexus-ops/hostcheck.conf, owner root, mode 600. Read by bash.
+EXPECTED_CONTAINERS="nexusapi-monitor example-proxy"
+# one per line: url|accepted status codes
+ENDPOINTS="https://monitor.example.com/|401,200
+https://usage.example.com/|302,200"
