@@ -445,6 +445,21 @@ const volcengineSettlementLookbackDays = 35
 // on that last day failed, the day would stay provisional forever. The history
 // lane re-reads the oldest such day without moving its own cursor.
 func (m *Monitor) prioritizeCloudBillSettlement(ctx context.Context, row ChannelUpstreamAccount, now int64, plan upstreamUsageSyncPlan) (upstreamUsageSyncPlan, error) {
+	if row.Provider == upstreamProviderTencent {
+		from, to, due, err := m.tencentMonthClose(ctx, row.Domain, now)
+		if err != nil {
+			return plan, err
+		}
+		if due {
+			// Reading last month takes several rounds that share one saved
+			// position, so only the history lane does it, before its own window.
+			tailOnly := plan.tailTo > plan.tailFrom && plan.backfillTo <= plan.backfillFrom
+			if !tailOnly && (row.UsageBackfillNextSyncAt == 0 || row.UsageBackfillNextSyncAt <= now) {
+				plan.backfillFrom, plan.backfillTo, plan.recentOnly = from, to, true
+			}
+			return plan, nil
+		}
+	}
 	if (row.Provider != upstreamProviderVolcengine && row.Provider != upstreamProviderTencent) || plan.backfillTo > plan.backfillFrom ||
 		(row.UsageBackfillNextSyncAt > 0 && row.UsageBackfillNextSyncAt > now) {
 		return plan, nil

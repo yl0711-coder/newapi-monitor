@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +39,7 @@ type localWriteRequest struct {
 	queuedAt time.Time
 	sequence uint64
 	claimed  atomic.Bool
+	callers  [6]uintptr // Resolved only when the write was slow.
 	write    func(*gorm.DB) error
 	result   chan localWriteResult
 }
@@ -103,9 +107,34 @@ func (m *Monitor) localWriteLoop() {
 		result := m.guardedLocalWrite(req)
 		s := result.stats
 		if s.Begin+s.Body+s.Finish >= 500*time.Millisecond {
-			slog.Warn("Shared SQLite writer elapsed", "phase", m.tokenBackupPhase(), "priority", req.priority, "stage", s.Stage, "begin_us", s.Begin.Microseconds(), "body_us", s.Body.Microseconds(), "finish_us", s.Finish.Microseconds(), "attempts", s.Attempts, "failure", localWriteFailureType(result.err))
+			slog.Warn("Shared SQLite writer elapsed", "task", req.task(), "phase", m.tokenBackupPhase(), "priority", req.priority, "stage", s.Stage, "begin_us", s.Begin.Microseconds(), "body_us", s.Body.Microseconds(), "finish_us", s.Finish.Microseconds(), "attempts", s.Attempts, "failure", localWriteFailureType(result.err))
 		}
 		req.result <- result
+	}
+}
+
+// task names the functions that queued the write, nearest first.
+func (r *localWriteRequest) task() string {
+	var names []string
+	n := 0
+	for n < len(r.callers) && r.callers[n] != 0 {
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	frames := runtime.CallersFrames(r.callers[:n])
+	for {
+		f, more := frames.Next()
+		name := filepath.Base(f.Function)
+		name = name[strings.LastIndex(name, ")")+1:]
+		name = strings.TrimPrefix(strings.TrimPrefix(name, "monitor"), ".")
+		if name != "" && name != "runLocalWrite" && len(names) < 3 {
+			names = append(names, name)
+		}
+		if !more {
+			return strings.Join(names, "<")
+		}
 	}
 }
 
@@ -237,6 +266,7 @@ func (m *Monitor) runLocalWriteWithStats(ctx context.Context, priority localWrit
 		return localWriteRetryStats{Stage: "queue"}, errors.New("本地写入调度未初始化")
 	}
 	req := &localWriteRequest{ctx: ctx, priority: priority, queuedAt: time.Now(), write: write, result: make(chan localWriteResult, 1)}
+	runtime.Callers(2, req.callers[:])
 	select {
 	case m.localWriteRequests <- req:
 	case <-ctx.Done():

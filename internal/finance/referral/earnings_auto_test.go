@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	ident "github.com/yl0711-coder/newapi-monitor/internal/finance/referral/identity"
 	"github.com/yl0711-coder/newapi-monitor/internal/finance/referral/portal"
 	"github.com/yl0711-coder/newapi-monitor/internal/finance/referral/source"
+	"github.com/yl0711-coder/newapi-monitor/internal/finance/referral/source/recon"
 	"github.com/yl0711-coder/newapi-monitor/internal/finance/referral/store"
 )
 
@@ -447,6 +449,20 @@ func TestAutomaticWorkerStartsAndStopsWithRuntime(t *testing.T) {
 	}
 	if e := f.Close(); e != nil {
 		t.Fatal(e)
+	}
+}
+
+// Recon restarts with Monitor. The first checks come quickly; a long outage and
+// every other problem keep the normal pace.
+func TestEarningsRetryAfterRestart(t *testing.T) {
+	down := fmt.Errorf("x: %w", recon.ErrUnavailable)
+	var got []time.Duration
+	for n := 1; n <= 6; n++ {
+		got = append(got, earningsWait(down, n))
+	}
+	want := []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, earningsRetry, earningsRetry}
+	if !slices.Equal(got, want) || earningsWait(nil, 0) != earningsInterval || earningsWait(store.ErrEarningsUnready, 1) != earningsRetry {
+		t.Fatal(got)
 	}
 }
 

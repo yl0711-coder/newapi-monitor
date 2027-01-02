@@ -68,3 +68,25 @@ func TestAlertSourceReadStaysBounded(t *testing.T) {
 		t.Fatal("slow query not stopped", err, time.Since(started))
 	}
 }
+
+// The ranking rule reads the source itself. In production a Token page almost
+// always holds the turn, so its rule budget must cover the wait and the query.
+func TestAlertRankRuleSurvivesSourceWait(t *testing.T) {
+	ts := time.Date(2026, 12, 20, 0, 1, 0, 0, cstLocation).Unix()
+	m := newLogChainExecMonitor(t, zoneRows(ts))
+	m.cfg.AlertCenter = AlertCenterSettings{Enabled: true, Evaluate: true, Environment: "test"}
+	m.cfg.UsageFactsHistorySourceEpoch = "fixture"
+	z := acZoneDefault("troubleshoot")
+	z.Enabled, z.Triggers.Page.Enabled = true, true
+	r := zoneTestRule(t, m, z, "troubleshoot", ts)["errors/rank"]
+	m.cfg.BackgroundSourceMinStartIntervalMS = 2500
+	release, err := m.acquireBackgroundSourceLow(t.Context())
+	rvCheck(t, err)
+	release()
+	m.acEvaluateWindows(t.Context(), r, acCursor{}, time.Unix(ts, 0), &acInputs{})
+	c, err := acCursorFor(m.storeDB, r)
+	rvCheck(t, err)
+	if c.Status != "ok" || rvActive(t, m, r) == 0 {
+		t.Fatalf("ranking rule did not evaluate: %+v", c)
+	}
+}

@@ -19,6 +19,21 @@ const (
 	earningsMonths   = 12
 )
 
+// Recon restarts together with Monitor and needs a little longer.
+var earningsOutageRetry = []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
+
+// earningsWait returns the time to the next check after failures consecutive
+// failed ones, including the one that returned e.
+func earningsWait(e error, failures int) time.Duration {
+	switch {
+	case e == nil:
+		return earningsInterval
+	case errors.Is(e, recon.ErrUnavailable) && failures <= len(earningsOutageRetry):
+		return earningsOutageRetry[failures-1]
+	}
+	return earningsRetry
+}
+
 // closeSource provides finalized months and, separately, the running calculation
 // of a month that is still open. An open month answers Latest with
 // recon.ErrNoClose; its Current amounts are never stored as a close.
@@ -81,17 +96,18 @@ func (r *Runtime) startEarnings() {
 		defer close(s.done)
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
+		failures := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
 			}
-			wait := earningsInterval
-			if r.updateEarnings(ctx, time.Now()) != nil {
-				wait = earningsRetry
+			e := r.updateEarnings(ctx, time.Now())
+			if failures++; e == nil {
+				failures = 0
 			}
-			timer.Reset(wait)
+			timer.Reset(earningsWait(e, failures))
 		}
 	}()
 }

@@ -378,7 +378,7 @@ func (m *Monitor) acPrepareSources(ctx context.Context, now time.Time, rules []a
 func (m *Monitor) acEvaluateWindows(ctx context.Context, r acRule, cursor acCursor, now time.Time, in *acInputs) {
 	count := r.Zone == "troubleshoot" && r.Group != "rank"
 	w := in.Problems[r.Window]
-	read, stop := context.WithTimeout(ctx, 2*time.Second)
+	read, stop := context.WithTimeout(ctx, acRuleBudget(r, false))
 	defer stop()
 	latest := acMinute(now.Unix())
 	for range 4 {

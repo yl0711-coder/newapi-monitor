@@ -29,8 +29,7 @@ const (
 	// The December bill included charges more than seven hours after usage.
 	// Wait eight hours before the first publish; recent hours can still change.
 	tencentBillDelaySeconds = 8 * 3600
-	// Recent days are re-read and stay provisional until 24 hours after the hour.
-	tencentTailDays      = 2
+	// Hours are re-read and stay provisional until 24 hours after the hour.
 	tencentSettleSeconds = 86400
 	// Every read costs a whole bill month and charges arrive once an hour.
 	tencentUsageSyncMinutes = 60
@@ -443,12 +442,37 @@ func tencentPublishThrough(now int64) int64 {
 	return settled - settled%3600
 }
 
-// tencentTailFrom starts at the first day of the bill month that has to be read
-// for the recent days anyway. Tencent can reprice any earlier hour of the month,
-// so all of them are refreshed; this costs no additional request.
-func tencentTailFrom(today int64) int64 {
-	day := time.Unix(today-tencentTailDays*86400, 0).In(cstLocation)
+// tencentTailFrom starts at the first day of the bill month being read. Tencent can
+// reprice any earlier hour of the month, so all of them are refreshed; this
+// costs no additional request. Last month stays in the tail only until this
+// month's first hour can be published; prioritizeCloudBillSettlement then reads
+// it once more when its last hour is settled.
+func tencentTailFrom(now int64) int64 {
+	month := tencentMonthStart(now)
+	if tencentPublishThrough(now) <= month {
+		month = tencentMonthStart(month - 1)
+	}
+	return month
+}
+
+func tencentMonthStart(ts int64) int64 {
+	day := time.Unix(ts, 0).In(cstLocation)
 	return time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, cstLocation).Unix()
+}
+
+// tencentMonthClose returns last month while it still has provisional hours and
+// its last hour has settled.
+func (m *Monitor) tencentMonthClose(ctx context.Context, domain string, now int64) (from, to int64, due bool, err error) {
+	to = tencentMonthStart(now)
+	from = tencentMonthStart(to - 1)
+	if now < to+tencentSettleSeconds {
+		return from, to, false, nil
+	}
+	var hours []ChannelUpstreamUsageHour
+	err = m.storeDB.WithContext(ctx).Where("domain = ? AND source_kind = ? AND provisional = ? AND hour_ts >= ? AND hour_ts < ?",
+		domain, upstreamUsageAdapterTencent, true, from, to).
+		Limit(1).Find(&hours).Error
+	return from, to, len(hours) > 0, err
 }
 
 // tencentBackfillEnd extends a history window to the end of its bill month:
