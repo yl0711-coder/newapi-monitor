@@ -50,7 +50,9 @@ func (s *S3) Put(ctx context.Context, key, name string, body io.Reader) error {
 	if err != nil {
 		return err
 	}
-	up, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: s.key(key),
+	// The client checksums every part with CRC32. S3 joins them only if the
+	// upload was started with the same checksum type.
+	up, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: s.key(key), ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
 		ContentDisposition: save, ContentType: kind, CacheControl: cache, ServerSideEncryption: types.ServerSideEncryptionAes256})
 	if err != nil {
 		return err
